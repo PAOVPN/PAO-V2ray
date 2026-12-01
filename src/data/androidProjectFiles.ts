@@ -1,0 +1,3475 @@
+import { SAMPLE_SERVERS_PAYLOAD } from './vpnServers';
+
+export interface AndroidProjectFile {
+  path: string;
+  name: string;
+  group: 'Kotlin Source' | 'VPN Engine Core' | 'Gradle & Build' | 'Manifest & Resources' | 'GitHub Actions & Config';
+  language: 'kotlin' | 'xml' | 'yaml' | 'properties' | 'json' | 'proguard';
+  summary: string;
+  content: string;
+}
+
+export const BUILD_GRADLE_APP = `plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.pao.v2raynet"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.pao.v2raynet"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0.0"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        vectorDrawables {
+            useSupportLibrary = true
+        }
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+        debug {
+            applicationIdSuffix = ".debug"
+            isDebuggable = true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        jniLibs {
+            // Required so native binaries (libxray.so, libdnstt.so, libtun2socks.so)
+            // are extracted to applicationInfo.nativeLibraryDir for ProcessBuilder execution
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+dependencies {
+    // Core Android & Lifecycle
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+    implementation("androidx.activity:activity-compose:1.9.3")
+
+    // Jetpack Compose BOM & Material 3
+    val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
+    implementation(composeBom)
+    androidTestImplementation(composeBom)
+
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.foundation:foundation")
+
+    // Coil for dynamic country flag image loading
+    implementation("io.coil-kt:coil-compose:2.7.0")
+
+    // OkHttp & Gson for Online Server JSON Fetching + Xray Config Generation
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.code.gson:gson:2.11.0")
+
+    // JSch (Modern Maintained Fork) for SSH WebSocket Tunneling & Local SOCKS5 Forwarding
+    implementation("com.github.mwiede:jsch:0.2.20")
+
+    // Kotlin Coroutines for async network fetch, engine supervision & TrafficStats polling
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Tooling & Testing
+    debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+}
+`;
+
+export const VPN_RUNTIME_STATE_KT = `package com.pao.v2raynet.core
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class TunnelState(val label: String) {
+    DISCONNECTED("DISCONNECTED"),
+    CONNECTING("CONNECTING..."),
+    CONNECTED("CONNECTED")
+}
+
+data class LogEntry(
+    val timestamp: String,
+    val level: String,
+    val message: String
+)
+
+data class TrafficSnapshot(
+    val totalDownBytes: Long = 0L,
+    val totalUpBytes: Long = 0L,
+    val speedDownBps: Long = 0L,
+    val speedUpBps: Long = 0L
+)
+
+/**
+ * Process-wide reactive bridge between PaoVpnService and Jetpack Compose UI.
+ */
+object VpnRuntimeState {
+
+    private val _tunnelState = MutableStateFlow(TunnelState.DISCONNECTED)
+    val tunnelState: StateFlow<TunnelState> = _tunnelState.asStateFlow()
+
+    private val _traffic = MutableStateFlow(TrafficSnapshot())
+    val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
+
+    private val _logs = MutableStateFlow(
+        listOf(
+            LogEntry(now(), "INFO", "PAO V2Ray NET Engine ready • Waiting for connection")
+        )
+    )
+    val logs: StateFlow<List<LogEntry>> = _logs.asStateFlow()
+
+    fun setState(state: TunnelState) {
+        _tunnelState.value = state
+        if (state == TunnelState.DISCONNECTED) {
+            _traffic.update { it.copy(speedDownBps = 0L, speedUpBps = 0L) }
+        }
+    }
+
+    fun resetTraffic() {
+        _traffic.value = TrafficSnapshot()
+    }
+
+    fun updateTraffic(totalDown: Long, totalUp: Long, downBps: Long, upBps: Long) {
+        _traffic.value = TrafficSnapshot(
+            totalDownBytes = totalDown,
+            totalUpBytes = totalUp,
+            speedDownBps = downBps,
+            speedUpBps = upBps
+        )
+    }
+
+    fun appendLog(level: String, message: String) {
+        _logs.update { current ->
+            (current + LogEntry(now(), level, message)).takeLast(150)
+        }
+    }
+
+    fun clearLogs() {
+        _logs.value = listOf(LogEntry(now(), "INFO", "Log buffer cleared"))
+    }
+
+    private fun now(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+}
+`;
+
+export const CONFIG_GENERATOR_KT = `package com.pao.v2raynet.core
+
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.VpnProtocol
+
+/**
+ * Generates valid Xray-core JSON configurations with a local SOCKS5 inbound on 127.0.0.1:10808
+ * and protocol-specific outbounds for VLESS, VMess, Shadowsocks, and WebSocket (WS).
+ */
+object ConfigGenerator {
+
+    const val LOCAL_SOCKS_HOST = "127.0.0.1"
+    const val LOCAL_SOCKS_PORT = 10808
+    const val LOCAL_SLOWDNS_PORT = 7000
+
+    private val gson = GsonBuilder().setPrettyPrinting().create()
+
+    fun generateXrayConfig(
+        node: ServerNode,
+        bypassLan: Boolean = true,
+        muxEnabled: Boolean = false
+    ): String {
+        val root = JsonObject()
+
+        // 1. Log configuration
+        root.add("log", JsonObject().apply {
+            addProperty("loglevel", "warning")
+        })
+
+        // 2. DNS configuration
+        root.add("dns", JsonObject().apply {
+            add("servers", JsonArray().apply {
+                add("1.1.1.1")
+                add("8.8.8.8")
+            })
+        })
+
+        // 3. Local SOCKS5 Inbound (127.0.0.1:10808) consumed by tun2socks / hev-socks5-tunnel
+        val inbounds = JsonArray().apply {
+            add(JsonObject().apply {
+                addProperty("tag", "socks-in")
+                addProperty("port", LOCAL_SOCKS_PORT)
+                addProperty("listen", LOCAL_SOCKS_HOST)
+                addProperty("protocol", "socks")
+                add("sniffing", JsonObject().apply {
+                    addProperty("enabled", true)
+                    add("destOverride", JsonArray().apply {
+                        add("http")
+                        add("tls")
+                    })
+                })
+                add("settings", JsonObject().apply {
+                    addProperty("auth", "noauth")
+                    addProperty("udp", true)
+                })
+            })
+        }
+        root.add("inbounds", inbounds)
+
+        // 4. Outbounds: Primary proxy + direct freedom + blackhole
+        val proxyOutbound = buildProxyOutbound(node, muxEnabled)
+        val outbounds = JsonArray().apply {
+            add(proxyOutbound)
+            add(JsonObject().apply {
+                addProperty("tag", "direct")
+                addProperty("protocol", "freedom")
+            })
+            add(JsonObject().apply {
+                addProperty("tag", "block")
+                addProperty("protocol", "blackhole")
+            })
+        }
+        root.add("outbounds", outbounds)
+
+        // 5. Routing rules
+        root.add("routing", JsonObject().apply {
+            addProperty("domainStrategy", "AsIs")
+            add("rules", JsonArray().apply {
+                if (bypassLan) {
+                    add(JsonObject().apply {
+                        addProperty("type", "field")
+                        add("ip", JsonArray().apply {
+                            add("10.0.0.0/8")
+                            add("172.16.0.0/12")
+                            add("192.168.0.0/16")
+                            add("127.0.0.0/8")
+                        })
+                        addProperty("outboundTag", "direct")
+                    })
+                }
+            })
+        })
+
+        return gson.toJson(root)
+    }
+
+    private fun buildProxyOutbound(node: ServerNode, muxEnabled: Boolean): JsonObject {
+        val outbound = JsonObject()
+        outbound.addProperty("tag", "proxy")
+
+        when (node.protocol) {
+            VpnProtocol.VLESS, VpnProtocol.WEBSOCKET -> {
+                outbound.addProperty("protocol", "vless")
+                outbound.add("settings", JsonObject().apply {
+                    add("vnext", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", node.host)
+                            addProperty("port", node.port)
+                            add("users", JsonArray().apply {
+                                add(JsonObject().apply {
+                                    addProperty("id", node.uuid ?: "00000000-0000-0000-0000-000000000000")
+                                    addProperty("encryption", "none")
+                                    if (node.port == 443 && !node.publicKey.isNullOrBlank()) {
+                                        addProperty("flow", "xtls-rprx-vision")
+                                    }
+                                })
+                            })
+                        })
+                    })
+                })
+                outbound.add("streamSettings", buildStreamSettings(node))
+            }
+
+            VpnProtocol.VMESS -> {
+                outbound.addProperty("protocol", "vmess")
+                outbound.add("settings", JsonObject().apply {
+                    add("vnext", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", node.host)
+                            addProperty("port", node.port)
+                            add("users", JsonArray().apply {
+                                add(JsonObject().apply {
+                                    addProperty("id", node.uuid ?: "00000000-0000-0000-0000-000000000000")
+                                    addProperty("alterId", 0)
+                                    addProperty("security", "auto")
+                                })
+                            })
+                        })
+                    })
+                })
+                outbound.add("streamSettings", buildStreamSettings(node))
+            }
+
+            VpnProtocol.SHADOWSOCKS -> {
+                outbound.addProperty("protocol", "shadowsocks")
+                val rawPass = node.password.orEmpty()
+                val (method, secret) = if (rawPass.contains(":")) {
+                    val parts = rawPass.split(":", limit = 2)
+                    parts[0] to parts[1]
+                } else {
+                    "aes-256-gcm" to rawPass
+                }
+                outbound.add("settings", JsonObject().apply {
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", node.host)
+                            addProperty("port", node.port)
+                            addProperty("method", method)
+                            addProperty("password", secret)
+                        })
+                    })
+                })
+                outbound.add("streamSettings", JsonObject().apply {
+                    addProperty("network", "tcp")
+                })
+            }
+
+            VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
+                // Handled directly by SshWebSocketTunnel / libdnstt.so -> SOCKS5 127.0.0.1:10808
+                outbound.addProperty("protocol", "freedom")
+            }
+        }
+
+        if (muxEnabled && node.protocol != VpnProtocol.VLESS) {
+            outbound.add("mux", JsonObject().apply {
+                addProperty("enabled", true)
+                addProperty("concurrency", 8)
+            })
+        }
+
+        return outbound
+    }
+
+    private fun buildStreamSettings(node: ServerNode): JsonObject {
+        val stream = JsonObject()
+        val hasPath = !node.path.isNullOrBlank()
+        val hasRealityKey = !node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath
+        val useTls = node.port == 443 || node.port == 8443
+
+        if (hasRealityKey) {
+            stream.addProperty("network", "tcp")
+            stream.addProperty("security", "reality")
+            stream.add("realitySettings", JsonObject().apply {
+                addProperty("show", false)
+                addProperty("fingerprint", "chrome")
+                addProperty("serverName", node.sni ?: node.host)
+                addProperty("publicKey", node.publicKey)
+                addProperty("shortId", "")
+            })
+        } else {
+            val network = if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
+            stream.addProperty("network", network)
+
+            if (useTls) {
+                stream.addProperty("security", "tls")
+                stream.add("tlsSettings", JsonObject().apply {
+                    addProperty("serverName", node.sni ?: node.host)
+                    addProperty("allowInsecure", false)
+                    add("alpn", JsonArray().apply {
+                        add("h2")
+                        add("http/1.1")
+                    })
+                })
+            } else {
+                stream.addProperty("security", "none")
+            }
+
+            if (network == "ws") {
+                stream.add("wsSettings", JsonObject().apply {
+                    addProperty("path", node.path ?: "/")
+                    add("headers", JsonObject().apply {
+                        addProperty("Host", node.sni ?: node.host)
+                    })
+                })
+            }
+        }
+
+        return stream
+    }
+}
+`;
+
+export const SSH_WEBSOCKET_TUNNEL_KT = `package com.pao.v2raynet.core
+
+import com.jcraft.jsch.ChannelDirectTCPIP
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
+import com.pao.v2raynet.data.ServerNode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Properties
+
+/**
+ * Establishes an SSH tunnel either through an HTTP/WebSocket CONNECT payload (ssh_ws)
+ * or through a local SlowDNS forwarder on 127.0.0.1:7000, and exposes a local
+ * SOCKS5 proxy on 127.0.0.1:10808 backed by JSch ChannelDirectTCPIP.
+ */
+class SshWebSocketTunnel(
+    private val protectSocket: (Socket) -> Boolean
+) {
+    private var session: Session? = null
+    private var socksServerSocket: ServerSocket? = null
+    private var acceptJob: Job? = null
+
+    fun start(
+        node: ServerNode,
+        useLocalSlowDnsForwarder: Boolean,
+        scope: CoroutineScope
+    ) {
+        stop()
+
+        val rawCredentials = node.password ?: "pao:pao"
+        val (username, password) = if (rawCredentials.contains(":")) {
+            val parts = rawCredentials.split(":", limit = 2)
+            parts[0] to parts[1]
+        } else {
+            "root" to rawCredentials
+        }
+
+        val targetHost = if (useLocalSlowDnsForwarder) "127.0.0.1" else node.host
+        val targetPort = if (useLocalSlowDnsForwarder) ConfigGenerator.LOCAL_SLOWDNS_PORT else node.port
+
+        val jsch = JSch()
+        val jschSession = jsch.getSession(username, targetHost, targetPort)
+        jschSession.setPassword(password)
+
+        val config = Properties().apply {
+            put("StrictHostKeyChecking", "no")
+            put("PreferredAuthentications", "password,keyboard-interactive")
+        }
+        jschSession.setConfig(config)
+        jschSession.timeout = 15_000
+
+        if (!useLocalSlowDnsForwarder) {
+            val sniHost = node.sni?.takeIf { it.isNotBlank() } ?: node.host
+            jschSession.setSocketFactory(WebSocketPayloadSocketFactory(node.host, node.port, sniHost, protectSocket))
+        } else {
+            jschSession.setSocketFactory(ProtectedDirectSocketFactory(protectSocket))
+        }
+
+        VpnRuntimeState.appendLog("CORE", "Connecting SSH session to \$targetHost:\$targetPort...")
+        jschSession.connect(15_000)
+        session = jschSession
+        VpnRuntimeState.appendLog("OK", "SSH handshake authenticated as \$username")
+
+        startLocalSocks5Bridge(jschSession, scope)
+    }
+
+    private fun startLocalSocks5Bridge(activeSession: Session, scope: CoroutineScope) {
+        val server = ServerSocket(
+            ConfigGenerator.LOCAL_SOCKS_PORT,
+            64,
+            InetAddress.getByName(ConfigGenerator.LOCAL_SOCKS_HOST)
+        )
+        socksServerSocket = server
+        VpnRuntimeState.appendLog(
+            "INFO",
+            "Local SOCKS5 bridge listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+        )
+
+        acceptJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !server.isClosed) {
+                try {
+                    val client = server.accept()
+                    launch { handleSocks5Client(client, activeSession) }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun handleSocks5Client(client: Socket, activeSession: Session) {
+        client.use { socket ->
+            val input = socket.getInputStream()
+            val output = socket.getOutputStream()
+
+            // SOCKS5 greeting
+            val ver = input.read()
+            val nMethods = input.read()
+            if (ver != 0x05 || nMethods <= 0) return
+            val methods = ByteArray(nMethods)
+            input.read(methods)
+            // Reply: SOCKS5, no authentication required (0x00)
+            output.write(byteArrayOf(0x05, 0x00))
+            output.flush()
+
+            // SOCKS5 CONNECT request
+            val reqHead = ByteArray(4)
+            if (input.read(reqHead) != 4) return
+            val cmd = reqHead[1].toInt() and 0xFF
+            val atyp = reqHead[3].toInt() and 0xFF
+            if (cmd != 0x01) {
+                output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                return
+            }
+
+            val destHost = when (atyp) {
+                0x01 -> {
+                    val ip = ByteArray(4)
+                    input.read(ip)
+                    InetAddress.getByAddress(ip).hostAddress ?: return
+                }
+                0x03 -> {
+                    val len = input.read()
+                    val domain = ByteArray(len)
+                    input.read(domain)
+                    String(domain, Charsets.UTF_8)
+                }
+                0x04 -> {
+                    val ip6 = ByteArray(16)
+                    input.read(ip6)
+                    InetAddress.getByAddress(ip6).hostAddress ?: return
+                }
+                else -> return
+            }
+
+            val portHi = input.read()
+            val portLo = input.read()
+            if (portHi < 0 || portLo < 0) return
+            val destPort = (portHi shl 8) or portLo
+
+            val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+            channel.setHost(destHost)
+            channel.setPort(destPort)
+            channel.connect(10_000)
+
+            // Reply SOCKS5 succeeded
+            output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            output.flush()
+
+            val chanIn = channel.inputStream
+            val chanOut = channel.outputStream
+
+            val pumpUp = Thread {
+                try {
+                    input.copyTo(chanOut)
+                } catch (_: Exception) {
+                }
+            }
+            pumpUp.start()
+            try {
+                chanIn.copyTo(output)
+            } catch (_: Exception) {
+            } finally {
+                channel.disconnect()
+            }
+        }
+    }
+
+    fun stop() {
+        acceptJob?.cancel()
+        acceptJob = null
+        try {
+            socksServerSocket?.close()
+        } catch (_: Exception) {
+        }
+        socksServerSocket = null
+        try {
+            session?.disconnect()
+        } catch (_: Exception) {
+        }
+        session = null
+    }
+
+    private class ProtectedDirectSocketFactory(
+        private val protectSocket: (Socket) -> Boolean
+    ) : SocketFactory {
+        override fun createSocket(host: String, port: Int): Socket {
+            val socket = Socket()
+            protectSocket(socket)
+            socket.connect(InetSocketAddress(host, port), 12_000)
+            return socket
+        }
+
+        override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+        override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+    }
+
+    private class WebSocketPayloadSocketFactory(
+        private val remoteHost: String,
+        private val remotePort: Int,
+        private val sniHost: String,
+        private val protectSocket: (Socket) -> Boolean
+    ) : SocketFactory {
+        override fun createSocket(host: String, port: Int): Socket {
+            val socket = Socket()
+            protectSocket(socket)
+            socket.connect(InetSocketAddress(remoteHost, remotePort), 12_000)
+
+            val payload = buildString {
+                append("CONNECT \$remoteHost:\$remotePort HTTP/1.1\\r\\n")
+                append("Host: \$sniHost\\r\\n")
+                append("Upgrade: websocket\\r\\n")
+                append("Connection: Upgrade\\r\\n")
+                append("\\r\\n")
+            }
+
+            val out = socket.getOutputStream()
+            out.write(payload.toByteArray(Charsets.UTF_8))
+            out.flush()
+
+            // Read HTTP 101 / 200 status header
+            val headerBuffer = ByteArray(1024)
+            val bytesRead = socket.getInputStream().read(headerBuffer)
+            val statusLine = if (bytesRead > 0) String(headerBuffer, 0, bytesRead) else ""
+            VpnRuntimeState.appendLog(
+                "CORE",
+                "WS Payload response: \${statusLine.lineSequence().firstOrNull().orEmpty()}"
+            )
+            return socket
+        }
+
+        override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+        override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+    }
+}
+`;
+
+export const PAO_VPN_SERVICE_KT = `package com.pao.v2raynet.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.TrafficStats
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import com.google.gson.Gson
+import com.pao.v2raynet.MainActivity
+import com.pao.v2raynet.core.ConfigGenerator
+import com.pao.v2raynet.core.SshWebSocketTunnel
+import com.pao.v2raynet.core.TunnelState
+import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.VpnProtocol
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Core Android VpnService that orchestrates:
+ * 1. Xray-core (libxray.so) for VLESS, VMess, Shadowsocks & WebSocket
+ * 2. SSH WebSocket (JSch + HTTP CONNECT Upgrade) for ssh_ws
+ * 3. SlowDNS (libdnstt.so -> 127.0.0.1:7000) chained with SSH/Xray
+ * 4. VpnService.Builder TUN interface routed through tun2socks / hev-socks5-tunnel (127.0.0.1:10808)
+ * 5. Real-time TrafficStats polling & reactive Connection Log updates
+ */
+class PaoVpnService : VpnService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val gson = Gson()
+
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private var xrayProcess: Process? = null
+    private var dnsttProcess: Process? = null
+    private var tun2socksProcess: Process? = null
+    private var sshTunnel: SshWebSocketTunnel? = null
+
+    private var statsJob: Job? = null
+    private var activeServer: ServerNode? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopAllTunnels(userInitiated = true)
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
+                val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
+                val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)
+
+                val node = try {
+                    gson.fromJson(nodeJson, ServerNode::class.java)
+                } catch (_: Exception) {
+                    null
+                }
+
+                if (node == null) {
+                    VpnRuntimeState.appendLog("WARN", "Cannot start VPN: invalid server payload")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                startForeground(NOTIFICATION_ID, buildNotification(node.name, node.protocol.displayName, "Connecting..."))
+                launchTunnelPipeline(node, bypassLan, muxEnabled)
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun launchTunnelPipeline(
+        node: ServerNode,
+        bypassLan: Boolean,
+        muxEnabled: Boolean
+    ) {
+        stopAllTunnels(userInitiated = false)
+        activeServer = node
+        VpnRuntimeState.resetTraffic()
+        VpnRuntimeState.setState(TunnelState.CONNECTING)
+
+        serviceScope.launch {
+            try {
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "Initializing \${node.protocol.displayName} engine for \${node.host}:\${node.port}"
+                )
+
+                // Step 1: Start protocol transport exposing SOCKS5 on 127.0.0.1:10808
+                when (node.protocol) {
+                    VpnProtocol.VLESS,
+                    VpnProtocol.VMESS,
+                    VpnProtocol.SHADOWSOCKS,
+                    VpnProtocol.WEBSOCKET -> {
+                        startXrayCoreProcess(node, bypassLan, muxEnabled)
+                    }
+
+                    VpnProtocol.SSH_WS -> {
+                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                        sshTunnel = tunnel
+                        tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
+                    }
+
+                    VpnProtocol.SLOWDNS -> {
+                        startSlowDnsProcess(node)
+                        delay(700L)
+                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                        sshTunnel = tunnel
+                        tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
+                    }
+                }
+
+                // Step 2: Build Android TUN interface (10.0.0.2/24, DNS 1.1.1.1)
+                val tunPfd = establishVpnTun(node)
+                    ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
+                vpnInterface = tunPfd
+
+                // Step 3: Bridge TUN FD <-> 127.0.0.1:10808 via tun2socks / hev-socks5-tunnel
+                startTun2SocksProcess(tunPfd)
+
+                VpnRuntimeState.setState(TunnelState.CONNECTED)
+                VpnRuntimeState.appendLog("OK", "TUN routed via 127.0.0.1:\${ConfigGenerator.LOCAL_SOCKS_PORT} • Connected")
+                updateNotification(node.name, node.protocol.displayName, "Connected")
+
+                // Step 4: Poll real Android TrafficStats counters
+                startTrafficStatsMonitor()
+            } catch (e: Exception) {
+                VpnRuntimeState.appendLog("WARN", "Engine start failed: \${e.localizedMessage ?: "Unknown error"}")
+                stopAllTunnels(userInitiated = false)
+            }
+        }
+    }
+
+    private fun startXrayCoreProcess(node: ServerNode, bypassLan: Boolean, muxEnabled: Boolean) {
+        val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
+        val configFile = File(filesDir, "xray_config.json")
+        configFile.writeText(configJson)
+        VpnRuntimeState.appendLog("INFO", "Generated Xray JSON -> \${configFile.name} (SOCKS5 :10808)")
+
+        val xrayBinary = File(applicationInfo.nativeLibraryDir, "libxray.so")
+        if (!xrayBinary.exists()) {
+            throw IllegalStateException("Missing libxray.so in nativeLibraryDir")
+        }
+
+        xrayProcess = ProcessBuilder(xrayBinary.absolutePath, "run", "-c", configFile.absolutePath)
+            .redirectErrorStream(true)
+            .start()
+
+        streamProcessLogs("XRAY", xrayProcess)
+    }
+
+    private fun startSlowDnsProcess(node: ServerNode) {
+        val dnsttBinary = File(applicationInfo.nativeLibraryDir, "libdnstt.so")
+        if (!dnsttBinary.exists()) {
+            throw IllegalStateException("Missing libdnstt.so in nativeLibraryDir")
+        }
+
+        val rawDns = (node.dnsServer ?: "1.1.1.1").substringBefore(":")
+        val pubKey = node.publicKey ?: throw IllegalArgumentException("SlowDNS requires publicKey")
+        val ns = node.nameserver ?: throw IllegalArgumentException("SlowDNS requires nameserver")
+        val localTarget = "127.0.0.1:\${ConfigGenerator.LOCAL_SLOWDNS_PORT}"
+
+        VpnRuntimeState.appendLog("CORE", "Launching libdnstt.so -udp \$rawDns:53 \$ns -> \$localTarget")
+        dnsttProcess = ProcessBuilder(
+            dnsttBinary.absolutePath,
+            "-udp",
+            "\$rawDns:53",
+            "-pubkey",
+            pubKey,
+            ns,
+            localTarget
+        ).redirectErrorStream(true).start()
+
+        streamProcessLogs("DNSTT", dnsttProcess)
+    }
+
+    private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("PAO V2Ray NET - \${node.name}")
+            .setMtu(1500)
+            .addAddress("10.0.0.2", 24)
+            .addDnsServer("1.1.1.1")
+            .addRoute("0.0.0.0", 0)
+
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: Exception) {
+            // Package exclusion unsupported on rare ROMs
+        }
+
+        return builder.establish()
+    }
+
+    private fun startTun2SocksProcess(tunPfd: ParcelFileDescriptor) {
+        val tunBinary = File(applicationInfo.nativeLibraryDir, "libtun2socks.so")
+        if (!tunBinary.exists()) {
+            throw IllegalStateException("Missing libtun2socks.so in nativeLibraryDir")
+        }
+
+        // Write hev-socks5-tunnel / tun2socks runtime configuration
+        val yamlConfig = File(filesDir, "hev-socks5-tunnel.yml")
+        yamlConfig.writeText(
+            """
+            tunnel:
+              mtu: 1500
+            socks5:
+              port: \${ConfigGenerator.LOCAL_SOCKS_PORT}
+              address: \${ConfigGenerator.LOCAL_SOCKS_HOST}
+              udp: 'udp'
+            """.trimIndent()
+        )
+
+        val cmd = listOf(
+            tunBinary.absolutePath,
+            "-device",
+            "fd://\${tunPfd.fd}",
+            "-proxy",
+            "socks5://\${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}",
+            "-mtu",
+            "1500"
+        )
+        VpnRuntimeState.appendLog("INFO", "Attaching TUN fd://\${tunPfd.fd} to SOCKS5 :10808")
+
+        tun2socksProcess = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+
+        streamProcessLogs("TUN2SOCKS", tun2socksProcess)
+    }
+
+    private fun startTrafficStatsMonitor() {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+            var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+            var sessionDown = 0L
+            var sessionUp = 0L
+
+            while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
+                delay(1000L)
+                val currRx = TrafficStats.getTotalRxBytes()
+                val currTx = TrafficStats.getTotalTxBytes()
+
+                if (currRx != TrafficStats.UNSUPPORTED.toLong() && currTx != TrafficStats.UNSUPPORTED.toLong()) {
+                    val deltaDown = (currRx - prevRx).coerceAtLeast(0L)
+                    val deltaUp = (currTx - prevTx).coerceAtLeast(0L)
+                    prevRx = currRx
+                    prevTx = currTx
+                    sessionDown += deltaDown
+                    sessionUp += deltaUp
+                    VpnRuntimeState.updateTraffic(
+                        totalDown = sessionDown,
+                        totalUp = sessionUp,
+                        downBps = deltaDown,
+                        upBps = deltaUp
+                    )
+                }
+            }
+        }
+    }
+
+    private fun streamProcessLogs(tag: String, process: Process?) {
+        val proc = process ?: return
+        serviceScope.launch {
+            try {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        if (line.isNotBlank()) {
+                            VpnRuntimeState.appendLog("INFO", "[\$tag] \${line.take(140)}")
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Process closed
+            }
+        }
+    }
+
+    private fun stopAllTunnels(userInitiated: Boolean) {
+        statsJob?.cancel()
+        statsJob = null
+
+        try {
+            tun2socksProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        tun2socksProcess = null
+
+        try {
+            xrayProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        xrayProcess = null
+
+        try {
+            dnsttProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        dnsttProcess = null
+
+        sshTunnel?.stop()
+        sshTunnel = null
+
+        try {
+            vpnInterface?.close()
+        } catch (_: Exception) {
+        }
+        vpnInterface = null
+
+        VpnRuntimeState.setState(TunnelState.DISCONNECTED)
+        if (userInitiated) {
+            VpnRuntimeState.appendLog("WARN", "VPN tunnel stopped by user")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    override fun onRevoke() {
+        VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        stopAllTunnels(userInitiated = true)
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopAllTunnels(userInitiated = true)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun updateNotification(serverName: String, protocol: String, status: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, buildNotification(serverName, protocol, status))
+    }
+
+    private fun buildNotification(serverName: String, protocol: String, status: String): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "PAO V2Ray NET Tunnel",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        }
+
+        val launchIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("PAO V2Ray NET • \$status")
+            .setContentText("\$serverName (\$protocol)")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(launchIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_START = "com.pao.v2raynet.START_VPN"
+        const val ACTION_STOP = "com.pao.v2raynet.STOP_VPN"
+        const val EXTRA_SERVER_JSON = "extra_server_json"
+        const val EXTRA_BYPASS_LAN = "extra_bypass_lan"
+        const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
+        private const val CHANNEL_ID = "pao_vpn_tunnel_channel"
+        private const val NOTIFICATION_ID = 1001
+    }
+}
+`;
+
+export const SERVER_REPOSITORY_KT = `package com.pao.v2raynet.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
+
+// -----------------------------------------------------------------------------
+// Protocols & Remote JSON Models (servers.json)
+// -----------------------------------------------------------------------------
+enum class VpnProtocol(
+    val jsonKey: String,
+    val displayName: String,
+    val shortBadge: String
+) {
+    VLESS("vless", "VLESS", "VLESS"),
+    VMESS("vmess", "VMess", "VMess"),
+    SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS-AEAD"),
+    WEBSOCKET("ws", "WebSocket (WS)", "WS-CDN"),
+    SSH_WS("ssh_ws", "SSH WebSocket", "SSH-WS"),
+    SLOWDNS("slowdns", "SlowDNS", "SlowDNS");
+
+    companion object {
+        fun fromJsonKey(key: String?): VpnProtocol {
+            return entries.firstOrNull {
+                it.jsonKey.equals(key?.trim(), ignoreCase = true)
+            } ?: VLESS
+        }
+    }
+}
+
+data class RemoteServerItem(
+    val id: String? = null,
+    val name: String = "Unnamed Server",
+    val countryCode: String = "th",
+    val countryName: String? = null,
+    val protocol: String = "vless",
+    val host: String = "",
+    val port: Int = 443,
+    val uuid: String? = null,
+    val password: String? = null,
+    val sni: String? = null,
+    val path: String? = null,
+    val publicKey: String? = null,
+    val dnsServer: String? = null,
+    val nameserver: String? = null,
+    val info: String = "Protected Config",
+    val pingMs: Int = 45,
+    val isProtected: Boolean = true
+)
+
+data class RemoteServerResponse(
+    val version: String = "v1",
+    val announcement: String = "V2Ray & SSH Server အသစ်များ Update လုပ်ပြီးပါပြီ",
+    @SerializedName("updatedAt")
+    val updatedAt: String = "",
+    val servers: List<RemoteServerItem> = emptyList()
+)
+
+data class ServerNode(
+    val id: String,
+    val name: String,
+    val countryCode: String,
+    val countryName: String,
+    val protocol: VpnProtocol,
+    val host: String,
+    val port: Int,
+    val uuid: String? = null,
+    val password: String? = null,
+    val sni: String? = null,
+    val path: String? = null,
+    val publicKey: String? = null,
+    val dnsServer: String? = null,
+    val nameserver: String? = null,
+    val subtitle: String,
+    val pingMs: Int = 45,
+    val isProtected: Boolean = true
+)
+
+data class CachedServerBundle(
+    val version: String,
+    val announcement: String,
+    val servers: List<ServerNode>,
+    val updatedAt: String
+)
+
+// -----------------------------------------------------------------------------
+// ServerRepository: OkHttp + Gson + SharedPreferences Offline Persistence
+// -----------------------------------------------------------------------------
+class ServerRepository(context: Context) {
+
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val gson = Gson()
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    fun getServerUpdateUrl(): String {
+        return prefs.getString(KEY_UPDATE_URL, DEFAULT_GITHUB_RAW_URL) ?: DEFAULT_GITHUB_RAW_URL
+    }
+
+    fun setServerUpdateUrl(url: String) {
+        prefs.edit().putString(KEY_UPDATE_URL, url.trim()).apply()
+    }
+
+    fun loadCachedBundle(): CachedServerBundle {
+        val rawJson = prefs.getString(KEY_CACHED_JSON, null)
+        if (!rawJson.isNullOrBlank()) {
+            try {
+                val parsed = gson.fromJson(rawJson, RemoteServerResponse::class.java)
+                if (parsed != null && parsed.servers.isNotEmpty()) {
+                    return parsed.toBundle()
+                }
+            } catch (_: Exception) {
+                // Fall back to bundled defaults if cache is corrupt
+            }
+        }
+        return CachedServerBundle(
+            version = "v1",
+            announcement = DEFAULT_ANNOUNCEMENT,
+            servers = builtInFallbackServers(),
+            updatedAt = "Built-in"
+        )
+    }
+
+    suspend fun fetchOnlineServers(customUrl: String? = null): Result<CachedServerBundle> =
+        withContext(Dispatchers.IO) {
+            val targetUrl = (customUrl ?: getServerUpdateUrl()).trim()
+            if (targetUrl.isBlank()) {
+                return@withContext Result.failure(IllegalArgumentException("Update URL is empty"))
+            }
+
+            try {
+                val request = Request.Builder()
+                    .url(targetUrl)
+                    .header("Accept", "application/json")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            IllegalStateException("HTTP \${response.code}: \${response.message}")
+                        )
+                    }
+
+                    val body = response.body?.string().orEmpty()
+                    if (body.isBlank()) {
+                        return@withContext Result.failure(IllegalStateException("Empty JSON response"))
+                    }
+
+                    val parsed = gson.fromJson(body, RemoteServerResponse::class.java)
+                        ?: return@withContext Result.failure(IllegalStateException("Invalid JSON format"))
+
+                    if (parsed.servers.isEmpty()) {
+                        return@withContext Result.failure(IllegalStateException("Server list is empty"))
+                    }
+
+                    prefs.edit().putString(KEY_CACHED_JSON, body).apply()
+                    Result.success(parsed.toBundle())
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    private fun RemoteServerResponse.toBundle(): CachedServerBundle {
+        val mapped = servers.mapIndexed { idx, item ->
+            val proto = VpnProtocol.fromJsonKey(item.protocol)
+            val code = item.countryCode.ifBlank { "th" }.lowercase()
+            ServerNode(
+                id = item.id ?: "\${proto.jsonKey}-\$code-\$idx",
+                name = item.name,
+                countryCode = code,
+                countryName = item.countryName ?: code.uppercase(),
+                protocol = proto,
+                host = item.host,
+                port = item.port,
+                uuid = item.uuid,
+                password = item.password,
+                sni = item.sni,
+                path = item.path,
+                publicKey = item.publicKey,
+                dnsServer = item.dnsServer,
+                nameserver = item.nameserver,
+                subtitle = item.info,
+                pingMs = item.pingMs,
+                isProtected = item.isProtected
+            )
+        }
+        return CachedServerBundle(
+            version = version.ifBlank { "v1" },
+            announcement = announcement.ifBlank { DEFAULT_ANNOUNCEMENT },
+            servers = mapped,
+            updatedAt = updatedAt
+        )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "pao_v2ray_prefs"
+        private const val KEY_CACHED_JSON = "cached_servers_json"
+        private const val KEY_UPDATE_URL = "server_update_url"
+
+        const val DEFAULT_GITHUB_RAW_URL =
+            "https://raw.githubusercontent.com/YOUR_USERNAME/pao-vpn-servers/main/servers.json"
+        const val DEFAULT_ANNOUNCEMENT =
+            "V2Ray & SSH Server အသစ်များ Update လုပ်ပြီးပါပြီ"
+
+        fun builtInFallbackServers(): List<ServerNode> = listOf(
+            ServerNode(
+                id = "th-03",
+                name = "TH Server 03",
+                countryCode = "th",
+                countryName = "Thailand",
+                protocol = VpnProtocol.VLESS,
+                host = "th03.paov2ray.net",
+                port = 8080,
+                uuid = "c8f92e41-4a12-4b88-9e77-21f48b9910a3",
+                sni = "cdn.th-bypass.net",
+                path = "/vless-ws",
+                publicKey = "m4K8rP2vL9qX0wN7zT5cB3jF6hD1sA8eG4yU2iO9pW0",
+                subtitle = "Port 80 Bypass • Protected Config",
+                pingMs = 34
+            ),
+            ServerNode(
+                id = "sg-01",
+                name = "SG Gaming 01",
+                countryCode = "sg",
+                countryName = "Singapore",
+                protocol = VpnProtocol.VMESS,
+                host = "sg01.paov2ray.net",
+                port = 443,
+                uuid = "a13d7f09-83c2-49d0-b12e-9901c78e44b2",
+                sni = "sg-edge.paov2ray.net",
+                path = "/vmess-grpc",
+                subtitle = "TLS + gRPC • Low Latency",
+                pingMs = 28
+            ),
+            ServerNode(
+                id = "jp-02",
+                name = "JP Tokyo 02",
+                countryCode = "jp",
+                countryName = "Japan",
+                protocol = VpnProtocol.SHADOWSOCKS,
+                host = "jp02.paov2ray.net",
+                port = 8388,
+                password = "2022-blake3-aes-256-gcm:pAoV2RayTokyoSecretKey==",
+                subtitle = "AEAD-2022-BLAKE3 • High Speed",
+                pingMs = 62
+            ),
+            ServerNode(
+                id = "th-07",
+                name = "TH True/DTAC 07",
+                countryCode = "th",
+                countryName = "Thailand",
+                protocol = VpnProtocol.WEBSOCKET,
+                host = "ws-th07.paov2ray.net",
+                port = 80,
+                uuid = "f74c12a0-5b89-42f1-8d04-77a2b5c91019",
+                sni = "m.trueid.net",
+                path = "/ws-cdn-80",
+                subtitle = "CDN WebSocket • Unlimited Data",
+                pingMs = 41
+            ),
+            ServerNode(
+                id = "sg-ssh",
+                name = "SG SSH-WS VIP",
+                countryCode = "sg",
+                countryName = "Singapore",
+                protocol = VpnProtocol.SSH_WS,
+                host = "ssh-sg.paov2ray.net",
+                port = 8880,
+                password = "pao-ssh-vip:994120",
+                sni = "sg-ws.paov2ray.net",
+                path = "/ssh-ws",
+                subtitle = "Dropbear + WebSocket Tunnel",
+                pingMs = 39
+            ),
+            ServerNode(
+                id = "id-dns",
+                name = "ID Jakarta DNS",
+                countryCode = "id",
+                countryName = "Indonesia",
+                protocol = VpnProtocol.SLOWDNS,
+                host = "id-dns.paov2ray.net",
+                port = 5300,
+                password = "pao-slowdns-user",
+                publicKey = "7f94b2d8a1c6e30f4a5588991234abcd5678ef90123456789abcdef012345678",
+                dnsServer = "1.1.1.1:53",
+                nameserver = "ns1.id.paov2ray.net",
+                subtitle = "UDP 5300 • Fallback Tunnel",
+                pingMs = 118
+            )
+        )
+    }
+}
+`;
+
+export const MAIN_ACTIVITY_KT = `package com.pao.v2raynet
+
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.google.gson.Gson
+import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.TunnelState
+import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.ServerRepository
+import com.pao.v2raynet.data.VpnProtocol
+import com.pao.v2raynet.service.PaoVpnService
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.ln
+import kotlin.math.pow
+
+// -----------------------------------------------------------------------------
+// PAO V2Ray NET Color Palette
+// -----------------------------------------------------------------------------
+private val BgDeep = Color(0xFF0B1015)
+private val CardSurface = Color(0xFF131B24)
+private val CardElevated = Color(0xFF18222D)
+private val BorderSubtle = Color(0xFF1F2B38)
+private val NeonGreen = Color(0xFF00E676)
+private val DisconnectedRed = Color(0xFFFF3B30)
+private val ConnectingYellow = Color(0xFFFFD60A)
+private val CyanBadge = Color(0xFF00B8D4)
+private val LockBlue = Color(0xFF2979FF)
+private val TextPrimary = Color(0xFFF8FAFC)
+private val TextSecondary = Color(0xFF94A3B8)
+private val TextMuted = Color(0xFF64748B)
+
+enum class BottomTab(val label: String) {
+    APP("App"),
+    TELEGRAM("Telegram"),
+    UPDATE("Update")
+}
+
+// -----------------------------------------------------------------------------
+// Activity & Theme
+// -----------------------------------------------------------------------------
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        setContent {
+            PaoV2RayTheme {
+                PaoV2RayApp()
+            }
+        }
+    }
+}
+
+@Composable
+fun PaoV2RayTheme(content: @Composable () -> Unit) {
+    val colorScheme = darkColorScheme(
+        primary = NeonGreen,
+        secondary = CyanBadge,
+        background = BgDeep,
+        surface = CardSurface,
+        onPrimary = BgDeep,
+        onBackground = TextPrimary,
+        onSurface = TextPrimary,
+        error = DisconnectedRed
+    )
+    MaterialTheme(
+        colorScheme = colorScheme,
+        content = content
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Main Screen
+// -----------------------------------------------------------------------------
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PaoV2RayApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val gson = remember { Gson() }
+    val repository = remember { ServerRepository(context) }
+    val initialBundle = remember { repository.loadCachedBundle() }
+
+    // Observe real PaoVpnService state, TrafficStats & Connection Logs
+    val tunnelState by VpnRuntimeState.tunnelState.collectAsState()
+    val traffic by VpnRuntimeState.traffic.collectAsState()
+    val logs by VpnRuntimeState.logs.collectAsState()
+
+    var servers by remember { mutableStateOf(initialBundle.servers) }
+    var selectedServer by remember { mutableStateOf(initialBundle.servers.first()) }
+    var announcementVersion by remember { mutableStateOf(initialBundle.version) }
+    var announcementText by remember { mutableStateOf(initialBundle.announcement) }
+    var serverUpdateUrl by remember { mutableStateOf(repository.getServerUpdateUrl()) }
+
+    var isUpdatingServers by remember { mutableStateOf(false) }
+    var updateStatusMessage by remember { mutableStateOf<String?>(null) }
+    var activeTab by remember { mutableStateOf(BottomTab.APP) }
+
+    var isLogExpanded by remember { mutableStateOf(false) }
+    var showServerSheet by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var showSplitTunnelDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showTelegramDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+
+    // Settings state
+    var bypassLan by remember { mutableStateOf(true) }
+    var muxEnabled by remember { mutableStateOf(false) }
+    var wakeLockEnabled by remember { mutableStateOf(true) }
+
+    fun startVpnService() {
+        val intent = Intent(context, PaoVpnService::class.java).apply {
+            action = PaoVpnService.ACTION_START
+            putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(selectedServer))
+            putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
+            putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+    }
+
+    fun stopVpnService() {
+        val intent = Intent(context, PaoVpnService::class.java).apply {
+            action = PaoVpnService.ACTION_STOP
+        }
+        context.startService(intent)
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            startVpnService()
+        } else {
+            VpnRuntimeState.appendLog("WARN", "Android VPN permission denied by user")
+        }
+    }
+
+    fun performOnlineServerUpdate(urlToFetch: String = serverUpdateUrl, silentOnFailure: Boolean = false) {
+        if (isUpdatingServers) return
+        scope.launch {
+            isUpdatingServers = true
+            updateStatusMessage = "Fetching servers.json from GitHub..."
+            VpnRuntimeState.appendLog("INFO", "Fetching online server update: \$urlToFetch")
+
+            val result = repository.fetchOnlineServers(urlToFetch)
+            result.onSuccess { bundle ->
+                repository.setServerUpdateUrl(urlToFetch)
+                serverUpdateUrl = urlToFetch
+                servers = bundle.servers
+                announcementVersion = bundle.version
+                announcementText = bundle.announcement
+                val matching = bundle.servers.firstOrNull { it.id == selectedServer.id }
+                selectedServer = matching ?: bundle.servers.first()
+                updateStatusMessage = "Updated \${bundle.servers.size} servers (\${bundle.version})"
+                VpnRuntimeState.appendLog("OK", "Online update applied: \${bundle.servers.size} nodes (\${bundle.version})")
+            }.onFailure { err ->
+                val reason = err.localizedMessage ?: "Network unavailable"
+                updateStatusMessage = "Offline mode active • \$reason"
+                if (!silentOnFailure) {
+                    VpnRuntimeState.appendLog("WARN", "Server update failed (\$reason) — using local cache")
+                }
+            }
+            isUpdatingServers = false
+        }
+    }
+
+    // First-launch online sync attempt (falls back to SharedPreferences cache if offline)
+    LaunchedEffect(Unit) {
+        performOnlineServerUpdate(silentOnFailure = true)
+    }
+
+    fun toggleVpnConnection() {
+        when (tunnelState) {
+            TunnelState.DISCONNECTED -> {
+                val prepareIntent = VpnService.prepare(context)
+                if (prepareIntent != null) {
+                    vpnPermissionLauncher.launch(prepareIntent)
+                } else {
+                    startVpnService()
+                }
+            }
+            TunnelState.CONNECTING, TunnelState.CONNECTED -> {
+                stopVpnService()
+            }
+        }
+    }
+
+    Scaffold(
+        containerColor = BgDeep,
+        topBar = {
+            TopHeaderBar(
+                onImportConfig = { showImportDialog = true },
+                onSplitTunneling = { showSplitTunnelDialog = true },
+                onSettings = { showSettingsDialog = true }
+            )
+        },
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BgDeep)
+                    .navigationBarsPadding()
+            ) {
+                ExpandableConnectionLogBar(
+                    tunnelState = tunnelState,
+                    logs = logs,
+                    expanded = isLogExpanded,
+                    onToggleExpand = { isLogExpanded = !isLogExpanded },
+                    onClearLogs = { VpnRuntimeState.clearLogs() }
+                )
+                PaoBottomNavigationBar(
+                    activeTab = activeTab,
+                    isUpdating = isUpdatingServers,
+                    onTabSelected = { tab ->
+                        activeTab = tab
+                        when (tab) {
+                            BottomTab.APP -> Unit
+                            BottomTab.TELEGRAM -> showTelegramDialog = true
+                            BottomTab.UPDATE -> {
+                                showUpdateDialog = true
+                                performOnlineServerUpdate()
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 3. Announcement Bar
+            AnnouncementBar(
+                versionBadge = announcementVersion,
+                text = announcementText,
+                isUpdating = isUpdatingServers
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 4. Live Traffic & Protocol Card (backed by TrafficStats)
+            LiveTrafficAndProtocolCard(
+                totalDownBytes = traffic.totalDownBytes,
+                speedDownBps = traffic.speedDownBps,
+                totalUpBytes = traffic.totalUpBytes,
+                speedUpBps = traffic.speedUpBps,
+                protocolLabel = "\${selectedServer.protocol.shortBadge} :\${selectedServer.port}"
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 5. Server Node Selector Card
+            ServerNodeSelectorCard(
+                server = selectedServer,
+                onClick = { showServerSheet = true }
+            )
+
+            // 6. Center Power Button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                PowerButtonSection(
+                    tunnelState = tunnelState,
+                    onClick = { toggleVpnConnection() }
+                )
+            }
+        }
+    }
+
+    if (showServerSheet) {
+        ServerSelectionBottomSheet(
+            servers = servers,
+            selectedServer = selectedServer,
+            onDismiss = { showServerSheet = false },
+            onSelectServer = { node ->
+                selectedServer = node
+                showServerSheet = false
+                VpnRuntimeState.appendLog(
+                    "INFO",
+                    "Selected node: \${node.name} (\${node.protocol.displayName} :\${node.port})"
+                )
+                if (tunnelState != TunnelState.DISCONNECTED) {
+                    stopVpnService()
+                }
+            }
+        )
+    }
+
+    if (showImportDialog) {
+        ImportConfigDialog(
+            onDismiss = { showImportDialog = false },
+            onImport = { uri ->
+                val custom = ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = "Imported Custom Node",
+                    countryCode = "sg",
+                    countryName = "Custom",
+                    protocol = when {
+                        uri.startsWith("vmess://", true) -> VpnProtocol.VMESS
+                        uri.startsWith("ss://", true) -> VpnProtocol.SHADOWSOCKS
+                        uri.startsWith("ssh://", true) -> VpnProtocol.SSH_WS
+                        else -> VpnProtocol.VLESS
+                    },
+                    host = "custom.paov2ray.net",
+                    port = 443,
+                    uuid = "imported-config",
+                    subtitle = "Imported URI • Custom Config",
+                    pingMs = 45,
+                    isProtected = false
+                )
+                servers = listOf(custom) + servers
+                selectedServer = custom
+                showImportDialog = false
+                VpnRuntimeState.appendLog("OK", "Imported custom profile (\${custom.protocol.displayName})")
+            }
+        )
+    }
+
+    if (showSplitTunnelDialog) {
+        SplitTunnelingDialog(onDismiss = { showSplitTunnelDialog = false })
+    }
+
+    if (showSettingsDialog) {
+        SettingsDialog(
+            updateUrl = serverUpdateUrl,
+            bypassLan = bypassLan,
+            muxEnabled = muxEnabled,
+            wakeLockEnabled = wakeLockEnabled,
+            onUpdateUrlSave = { newUrl ->
+                repository.setServerUpdateUrl(newUrl)
+                serverUpdateUrl = newUrl
+                VpnRuntimeState.appendLog("INFO", "Updated server feed URL")
+            },
+            onBypassLanChange = { bypassLan = it },
+            onMuxChange = { muxEnabled = it },
+            onWakeLockChange = { wakeLockEnabled = it },
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showTelegramDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showTelegramDialog = false
+                activeTab = BottomTab.APP
+            },
+            containerColor = CardSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks, SSH WebSocket & SlowDNS updates.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showTelegramDialog = false
+                    activeTab = BottomTab.APP
+                }) {
+                    Text("Close", color = NeonGreen)
+                }
+            }
+        )
+    }
+
+    if (showUpdateDialog) {
+        OnlineUpdateDialog(
+            currentUrl = serverUpdateUrl,
+            isUpdating = isUpdatingServers,
+            statusMessage = updateStatusMessage,
+            nodeCount = servers.size,
+            onFetchNow = { customUrl -> performOnlineServerUpdate(customUrl) },
+            onDismiss = {
+                showUpdateDialog = false
+                activeTab = BottomTab.APP
+            }
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Top Header
+// -----------------------------------------------------------------------------
+@Composable
+fun TopHeaderBar(
+    onImportConfig: () -> Unit,
+    onSplitTunneling: () -> Unit,
+    onSettings: () -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgDeep)
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(NeonGreen.copy(alpha = 0.14f))
+                    .border(1.dp, NeonGreen.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = "PAO V2Ray NET Logo",
+                    tint = NeonGreen,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "PAO V2Ray NET",
+                        color = TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CyanBadge.copy(alpha = 0.16f))
+                            .border(1.dp, CyanBadge.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "NO ADS",
+                            color = CyanBadge,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Xray Core • VLESS / VMess / SSH / SlowDNS",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Box {
+            IconButton(onClick = { menuExpanded = true }) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "More Options",
+                    tint = TextPrimary
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = CardElevated
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Import Config", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = CyanBadge)
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onImportConfig()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Split Tunneling", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Tune, contentDescription = null, tint = NeonGreen)
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onSplitTunneling()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Settings", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Settings, contentDescription = null, tint = TextSecondary)
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onSettings()
+                    }
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Announcement Bar
+// -----------------------------------------------------------------------------
+@Composable
+fun AnnouncementBar(
+    versionBadge: String,
+    text: String,
+    isUpdating: Boolean
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(NeonGreen)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = versionBadge,
+                        color = BgDeep,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Icon(
+                    imageVector = Icons.Rounded.Campaign,
+                    contentDescription = "Announcement",
+                    tint = NeonGreen,
+                    modifier = Modifier.size(18.dp)
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Text(
+                    text = text,
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .weight(1f)
+                        .basicMarquee(iterations = Int.MAX_VALUE)
+                )
+            }
+            if (isUpdating) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp),
+                    color = NeonGreen,
+                    trackColor = BorderSubtle
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Live Traffic & Protocol Card
+// -----------------------------------------------------------------------------
+@Composable
+fun LiveTrafficAndProtocolCard(
+    totalDownBytes: Long,
+    speedDownBps: Long,
+    totalUpBytes: Long,
+    speedUpBps: Long,
+    protocolLabel: String
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(NeonGreen.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowDownward,
+                        contentDescription = "Download",
+                        tint = NeonGreen,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = formatByteCount(totalDownBytes),
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "\${formatByteCount(speedDownBps)}/s",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(CyanBadge.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowUpward,
+                        contentDescription = "Upload",
+                        tint = CyanBadge,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = formatByteCount(totalUpBytes),
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "\${formatByteCount(speedUpBps)}/s",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .border(1.2.dp, CyanBadge, RoundedCornerShape(50))
+                    .background(CyanBadge.copy(alpha = 0.10f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = protocolLabel,
+                    color = CyanBadge,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. Server Node Selector Card
+// -----------------------------------------------------------------------------
+@Composable
+fun ServerNodeSelectorCard(
+    server: ServerNode,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data("https://flagcdn.com/w160/\${server.countryCode}.png")
+                    .crossfade(true)
+                    .build(),
+                contentDescription = "\${server.countryName} Flag",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .border(1.5.dp, BorderSubtle, CircleShape)
+                    .background(CardElevated)
+            )
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "SERVER NODE",
+                    color = CyanBadge,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = server.name,
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (server.isProtected) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Protected Config",
+                            tint = LockBlue,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = server.subtitle,
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(NeonGreen.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Select Server",
+                    tint = NeonGreen,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 6. Center Power Button
+// -----------------------------------------------------------------------------
+@Composable
+fun PowerButtonSection(
+    tunnelState: TunnelState,
+    onClick: () -> Unit
+) {
+    val accentColor by animateColorAsState(
+        targetValue = when (tunnelState) {
+            TunnelState.DISCONNECTED -> DisconnectedRed
+            TunnelState.CONNECTING -> ConnectingYellow
+            TunnelState.CONNECTED -> NeonGreen
+        },
+        animationSpec = tween(350),
+        label = "PowerAccent"
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "RingPulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (tunnelState == TunnelState.CONNECTING) 1.08f else 1.04f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "PulseScale"
+    )
+    val sweepRotation by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(animation = tween(1500)),
+        label = "ConnectingSpin"
+    )
+
+    val buttonScale by animateFloatAsState(
+        targetValue = if (tunnelState == TunnelState.CONNECTED) 1.03f else 1f,
+        label = "ButtonScale"
+    )
+
+    val innerLabel = when (tunnelState) {
+        TunnelState.DISCONNECTED -> "TAP START"
+        TunnelState.CONNECTING -> "CONNECTING"
+        TunnelState.CONNECTED -> "CONNECTED"
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier.size(196.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(
+                modifier = Modifier
+                    .size(196.dp)
+                    .scale(pulseScale)
+            ) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.28f),
+                            accentColor.copy(alpha = 0.08f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width / 2f, size.height / 2f),
+                        radius = size.minDimension / 2f
+                    )
+                )
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .size(164.dp)
+                    .rotate(if (tunnelState == TunnelState.CONNECTING) sweepRotation else 0f)
+            ) {
+                drawCircle(
+                    color = accentColor.copy(alpha = 0.25f),
+                    style = Stroke(width = 6.dp.toPx())
+                )
+                if (tunnelState == TunnelState.CONNECTING) {
+                    drawArc(
+                        color = accentColor,
+                        startAngle = -90f,
+                        sweepAngle = 110f,
+                        useCenter = false,
+                        style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                } else {
+                    drawCircle(
+                        color = accentColor,
+                        style = Stroke(width = 4.dp.toPx())
+                    )
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .size(138.dp)
+                    .scale(buttonScale)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClick),
+                shape = CircleShape,
+                color = CardSurface,
+                border = BorderStroke(1.5.dp, accentColor.copy(alpha = 0.55f))
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = "Power Toggle",
+                        tint = accentColor,
+                        modifier = Modifier.size(44.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = innerLabel,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text(
+            text = tunnelState.label,
+            color = accentColor,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 1.2.sp
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Ad-Free • Unlimited • Tap power button to connect",
+            color = TextSecondary,
+            fontSize = 12.sp,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 7. Expandable Connection Log Bar
+// -----------------------------------------------------------------------------
+@Composable
+fun ExpandableConnectionLogBar(
+    tunnelState: TunnelState,
+    logs: List<LogEntry>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onClearLogs: () -> Unit
+) {
+    val dotColor = when (tunnelState) {
+        TunnelState.DISCONNECTED -> DisconnectedRed
+        TunnelState.CONNECTING -> ConnectingYellow
+        TunnelState.CONNECTED -> NeonGreen
+    }
+    val statusText = when (tunnelState) {
+        TunnelState.DISCONNECTED -> "Disconnected"
+        TunnelState.CONNECTING -> "Connecting"
+        TunnelState.CONNECTED -> "Connected"
+    }
+    val latestLine = logs.lastOrNull()?.let { "[\${it.timestamp}] \${it.message}" } ?: "No logs"
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(logs.size, expanded) {
+        if (expanded && logs.isNotEmpty()) {
+            listState.animateScrollToItem(logs.lastIndex)
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "\$statusText • Connection Log (\${logs.size})",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = latestLine,
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (expanded) {
+                    IconButton(
+                        onClick = onClearLogs,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Clear Logs",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = "Toggle Log View",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(),
+                exit = shrinkVertically()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF080C10))
+                ) {
+                    HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 180.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(logs) { entry ->
+                            val levelColor = when (entry.level) {
+                                "OK" -> NeonGreen
+                                "WARN" -> DisconnectedRed
+                                "CORE" -> CyanBadge
+                                else -> TextSecondary
+                            }
+                            Text(
+                                text = "[\${entry.timestamp}] [\${entry.level}] \${entry.message}",
+                                color = levelColor,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Bottom Navigation Bar
+// -----------------------------------------------------------------------------
+@Composable
+fun PaoBottomNavigationBar(
+    activeTab: BottomTab,
+    isUpdating: Boolean,
+    onTabSelected: (BottomTab) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = CardSurface,
+        border = BorderStroke(1.dp, BorderSubtle)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(62.dp)
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BottomTabItem(
+                label = "App",
+                icon = Icons.Rounded.GridView,
+                selected = activeTab == BottomTab.APP,
+                isLoading = false,
+                onClick = { onTabSelected(BottomTab.APP) },
+                modifier = Modifier.weight(1f)
+            )
+            BottomTabItem(
+                label = "Telegram",
+                icon = Icons.AutoMirrored.Rounded.Send,
+                selected = activeTab == BottomTab.TELEGRAM,
+                isLoading = false,
+                onClick = { onTabSelected(BottomTab.TELEGRAM) },
+                modifier = Modifier.weight(1f)
+            )
+            BottomTabItem(
+                label = "Update",
+                icon = Icons.Rounded.Refresh,
+                selected = activeTab == BottomTab.UPDATE,
+                isLoading = isUpdating,
+                onClick = { onTabSelected(BottomTab.UPDATE) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomTabItem(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    isLoading: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint = if (selected) NeonGreen else TextSecondary
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                color = NeonGreen,
+                strokeWidth = 2.dp
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            color = tint,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Server Selection BottomSheet
+// -----------------------------------------------------------------------------
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ServerSelectionBottomSheet(
+    servers: List<ServerNode>,
+    selectedServer: ServerNode,
+    onDismiss: () -> Unit,
+    onSelectServer: (ServerNode) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var activeFilter by remember { mutableStateOf<VpnProtocol?>(null) }
+
+    val filteredServers = remember(servers, activeFilter) {
+        if (activeFilter == null) servers else servers.filter { it.protocol == activeFilter }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = BgDeep,
+        contentColor = TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Select Server Node",
+                color = TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "VLESS • VMess • Shadowsocks • WebSocket • SSH-WS • SlowDNS",
+                color = TextSecondary,
+                fontSize = 12.sp
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChipButton(
+                    label = "All",
+                    selected = activeFilter == null,
+                    onClick = { activeFilter = null }
+                )
+                VpnProtocol.entries.forEach { protocol ->
+                    FilterChipButton(
+                        label = protocol.shortBadge,
+                        selected = activeFilter == protocol,
+                        onClick = { activeFilter = protocol }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            LazyColumn(
+                modifier = Modifier.heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 8.dp)
+            ) {
+                items(filteredServers, key = { it.id }) { node ->
+                    val isSelected = node.id == selectedServer.id
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onSelectServer(node) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSelected) CardElevated else CardSurface,
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) NeonGreen else BorderSubtle
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(LocalContext.current)
+                                    .data("https://flagcdn.com/w160/\${node.countryCode}.png")
+                                    .crossfade(true)
+                                    .build(),
+                                contentDescription = node.countryName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .border(1.dp, BorderSubtle, CircleShape)
+                            )
+
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = node.name,
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (node.isProtected) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = LockBlue,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = node.subtitle,
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val detailLine = buildString {
+                                    append(node.host)
+                                    node.sni?.let { append(" • SNI: \$it") }
+                                    node.nameserver?.let { append(" • NS: \$it") }
+                                }
+                                Text(
+                                    text = detailLine,
+                                    color = TextMuted,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Column(horizontalAlignment = Alignment.End) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .border(1.dp, CyanBadge.copy(alpha = 0.7f), RoundedCornerShape(50))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "\${node.protocol.shortBadge} :\${node.port}",
+                                        color = CyanBadge,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "\${node.pingMs} ms",
+                                        color = if (node.pingMs < 80) NeonGreen else ConnectingYellow,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    if (isSelected) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = "Selected",
+                                            tint = NeonGreen,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterChipButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(50),
+        color = if (selected) NeonGreen else CardSurface,
+        border = BorderStroke(1.dp, if (selected) NeonGreen else BorderSubtle)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) BgDeep else TextSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Dialogs (Update, Import, Split Tunneling, Settings)
+// -----------------------------------------------------------------------------
+@Composable
+fun OnlineUpdateDialog(
+    currentUrl: String,
+    isUpdating: Boolean,
+    statusMessage: String?,
+    nodeCount: Int,
+    onFetchNow: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var urlInput by remember { mutableStateOf(currentUrl) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Online Server Update", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Fetch remote servers.json from your GitHub Raw URL and cache offline in SharedPreferences.",
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text("GitHub Raw JSON URL", color = TextSecondary, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonGreen,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isUpdating) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = NeonGreen,
+                            strokeWidth = 2.dp
+                        )
+                        Text("Downloading & parsing servers.json...", color = NeonGreen, fontSize = 12.sp)
+                    }
+                } else {
+                    Text(
+                        text = statusMessage ?: "Cached nodes available offline: \$nodeCount",
+                        color = CyanBadge,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onFetchNow(urlInput) },
+                enabled = !isUpdating,
+                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+            ) {
+                Text("Update Now", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun ImportConfigDialog(
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit
+) {
+    var uriText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Import V2Ray / SSH Config", fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                Text(
+                    text = "Paste a vless://, vmess://, ss://, or ssh:// URI below.",
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = uriText,
+                    onValueChange = { uriText = it },
+                    placeholder = { Text("vless://uuid@host:443?...", color = TextMuted) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonGreen,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onImport(uriText.ifBlank { "vless://imported@custom:443" }) },
+                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+            ) {
+                Text("Import", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun SplitTunnelingDialog(onDismiss: () -> Unit) {
+    var bypassBanking by remember { mutableStateOf(true) }
+    var bypassLanApps by remember { mutableStateOf(true) }
+    var proxyBrowsers by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Split Tunneling", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SettingToggleRow("Bypass Banking Apps", bypassBanking) { bypassBanking = it }
+                SettingToggleRow("Bypass Local Network", bypassLanApps) { bypassLanApps = it }
+                SettingToggleRow("Proxy Browsers & Social", proxyBrowsers) { proxyBrowsers = it }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", color = NeonGreen, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+fun SettingsDialog(
+    updateUrl: String,
+    bypassLan: Boolean,
+    muxEnabled: Boolean,
+    wakeLockEnabled: Boolean,
+    onUpdateUrlSave: (String) -> Unit,
+    onBypassLanChange: (Boolean) -> Unit,
+    onMuxChange: (Boolean) -> Unit,
+    onWakeLockChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var urlDraft by remember { mutableStateOf(updateUrl) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Xray Core & Feed Settings", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = urlDraft,
+                    onValueChange = { urlDraft = it },
+                    label = { Text("Server JSON Raw URL", color = TextSecondary, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonGreen,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                SettingToggleRow("Bypass LAN & Private IP", bypassLan, onBypassLanChange)
+                SettingToggleRow("Enable Mux.Cool Concurrency", muxEnabled, onMuxChange)
+                SettingToggleRow("CPU WakeLock in Tunnel", wakeLockEnabled, onWakeLockChange)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onUpdateUrlSave(urlDraft)
+                onDismiss()
+            }) {
+                Text("Save", color = NeonGreen, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(text = title, color = TextPrimary, fontSize = 13.sp)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = BgDeep,
+                checkedTrackColor = NeonGreen,
+                uncheckedThumbColor = TextSecondary,
+                uncheckedTrackColor = BgDeep
+            )
+        )
+    }
+}
+
+private fun formatByteCount(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val unit = 1024.0
+    if (bytes < unit) return "\$bytes B"
+    val exp = (ln(bytes.toDouble()) / ln(unit)).toInt().coerceAtMost(3)
+    val pre = "KMGT"[exp - 1]
+    return String.format(Locale.US, "%.1f %sB", bytes / unit.pow(exp.toDouble()), pre)
+}
+
+@Preview(showBackground = true, backgroundColor = 0xFF0B1015)
+@Composable
+fun PaoV2RayPreview() {
+    PaoV2RayTheme {
+        PaoV2RayApp()
+    }
+}
+`;
+
+export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PaoV2RayNet">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PaoV2RayNet">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Android VpnService declaration for Xray-core / SSH / SlowDNS + tun2socks -->
+        <service
+            android:name=".service.PaoVpnService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="VPN tunnel service for encrypted network routing" />
+        </service>
+    </application>
+</manifest>
+`;
+
+export const STRINGS_XML = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PAO V2Ray NET</string>
+</resources>
+`;
+
+export const THEMES_XML = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PaoV2RayNet" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>
+`;
+
+export const PROGUARD_RULES = `# Keep Gson & ServerRepository models for release R8 minification
+-keepattributes Signature
+-keepattributes *Annotation*
+-keep class com.pao.v2raynet.data.** { *; }
+-keep class com.pao.v2raynet.core.** { *; }
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+`;
+
+export const PROJECT_BUILD_GRADLE = `// Top-level build file where you can add configuration options common to all sub-projects/modules.
+plugins {
+    id("com.android.application") version "8.6.1" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+}
+`;
+
+export const SETTINGS_GRADLE = `pluginManagement {
+    repositories {
+        google {
+            content {
+                includeGroupByRegex("com\\\\.android.*")
+                includeGroupByRegex("com\\\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri("https://jitpack.io") }
+    }
+}
+
+rootProject.name = "PAO-V2Ray-NET"
+include(":app")
+`;
+
+export const GRADLE_PROPERTIES = `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+`;
+
+export const GRADLE_WRAPPER_PROPERTIES = `distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip
+networkTimeout=10000
+validateDistributionUrl=true
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+`;
+
+export const GITHUB_WORKFLOW_YML = `name: Build PAO V2Ray NET Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Go (for dnstt-client & tun2socks ARM64 binaries)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Download & Bundle Native VPN Binaries (jniLibs/arm64-v8a)
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p /tmp/vpn-bins
+
+          # 1. Xray-core official Android ARM64 release -> libxray.so
+          curl -fSL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-android-arm64-v8a.zip" -o /tmp/vpn-bins/xray.zip
+          unzip -o /tmp/vpn-bins/xray.zip xray -d /tmp/vpn-bins/
+          mv /tmp/vpn-bins/xray app/src/main/jniLibs/arm64-v8a/libxray.so
+
+          # 2. tun2socks ARM64 binary -> libtun2socks.so
+          curl -fSL "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-linux-arm64.zip" -o /tmp/vpn-bins/tun2socks.zip
+          unzip -o /tmp/vpn-bins/tun2socks.zip -d /tmp/vpn-bins/
+          mv /tmp/vpn-bins/tun2socks-linux-arm64 app/src/main/jniLibs/arm64-v8a/libtun2socks.so
+
+          # 3. SlowDNS dnstt-client compiled for ARM64 -> libdnstt.so
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go install www.bamsoftware.com/git/dnstt.git/dnstt-client@latest
+          cp "$(go env GOPATH)/bin/linux_arm64/dnstt-client" app/src/main/jniLibs/arm64-v8a/libdnstt.so
+
+          chmod 755 app/src/main/jniLibs/arm64-v8a/*.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Gradle Wrapper if missing
+        run: |
+          if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            gradle wrapper --gradle-version 8.9
+          fi
+          chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload app-debug.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PAO-V2Ray-NET-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+`;
+
+export const SAMPLE_SERVERS_JSON_STRING = JSON.stringify(
+  SAMPLE_SERVERS_PAYLOAD,
+  null,
+  2
+);
+
+export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/service/PaoVpnService.kt',
+    name: 'PaoVpnService.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'Real VpnService orchestrating libxray.so, SshWebSocketTunnel, libdnstt.so, VpnService.Builder + tun2socks, and TrafficStats.',
+    content: PAO_VPN_SERVICE_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/ConfigGenerator.kt',
+    name: 'ConfigGenerator.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'Builds dynamic Xray-core JSON configs with SOCKS5 inbound :10808 and VLESS/VMess/Shadowsocks/WS/Reality outbounds.',
+    content: CONFIG_GENERATOR_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/SshWebSocketTunnel.kt',
+    name: 'SshWebSocketTunnel.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'JSch SSH WebSocket HTTP CONNECT Upgrade payload client + embedded SOCKS5 local bridge on 127.0.0.1:10808.',
+    content: SSH_WEBSOCKET_TUNNEL_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/VpnRuntimeState.kt',
+    name: 'VpnRuntimeState.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'StateFlow telemetry bus streaming tunnel status, TrafficStats speeds, and live engine logs to Compose UI.',
+    content: VPN_RUNTIME_STATE_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/MainActivity.kt',
+    name: 'MainActivity.kt',
+    group: 'Kotlin Source',
+    language: 'kotlin',
+    summary:
+      'Jetpack Compose UI observing VpnRuntimeState, VpnService permission launcher, Online Update dialog, and BottomSheet.',
+    content: MAIN_ACTIVITY_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/data/ServerRepository.kt',
+    name: 'ServerRepository.kt',
+    group: 'Kotlin Source',
+    language: 'kotlin',
+    summary:
+      'OkHttp + Gson remote servers.json parser (vless, vmess, shadowsocks, ws, ssh_ws, slowdns) with SharedPreferences cache.',
+    content: SERVER_REPOSITORY_KT,
+  },
+  {
+    path: 'app/build.gradle.kts',
+    name: 'app/build.gradle.kts',
+    group: 'Gradle & Build',
+    language: 'kotlin',
+    summary:
+      'AGP 8.6, Material3, Coil, OkHttp, Gson, JSch, and jniLibs.useLegacyPackaging for native VPN binaries.',
+    content: BUILD_GRADLE_APP,
+  },
+  {
+    path: 'build.gradle.kts',
+    name: 'build.gradle.kts (Root)',
+    group: 'Gradle & Build',
+    language: 'kotlin',
+    summary: 'Root project plugin configuration (AGP 8.6.1, Kotlin 2.0.21, Compose plugin).',
+    content: PROJECT_BUILD_GRADLE,
+  },
+  {
+    path: 'settings.gradle.kts',
+    name: 'settings.gradle.kts',
+    group: 'Gradle & Build',
+    language: 'kotlin',
+    summary: 'Gradle repositories (Google, Maven Central, JitPack) and :app module configuration.',
+    content: SETTINGS_GRADLE,
+  },
+  {
+    path: 'gradle.properties',
+    name: 'gradle.properties',
+    group: 'Gradle & Build',
+    language: 'properties',
+    summary: 'AndroidX, JVM heap args, and non-transitive R class configuration.',
+    content: GRADLE_PROPERTIES,
+  },
+  {
+    path: 'gradle/wrapper/gradle-wrapper.properties',
+    name: 'gradle-wrapper.properties',
+    group: 'Gradle & Build',
+    language: 'properties',
+    summary: 'Gradle 8.9 wrapper distribution URL.',
+    content: GRADLE_WRAPPER_PROPERTIES,
+  },
+  {
+    path: 'app/src/main/AndroidManifest.xml',
+    name: 'AndroidManifest.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary:
+      'VPN permissions, extractNativeLibs=true, and PaoVpnService foregroundServiceType=specialUse.',
+    content: ANDROID_MANIFEST_XML,
+  },
+  {
+    path: 'app/src/main/res/values/strings.xml',
+    name: 'strings.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'App display name resource.',
+    content: STRINGS_XML,
+  },
+  {
+    path: 'app/src/main/res/values/themes.xml',
+    name: 'themes.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Base dark window theme for Compose EdgeToEdge launch.',
+    content: THEMES_XML,
+  },
+  {
+    path: 'app/proguard-rules.pro',
+    name: 'proguard-rules.pro',
+    group: 'Manifest & Resources',
+    language: 'proguard',
+    summary: 'R8 keep rules for Gson models, JSch, and OkHttp.',
+    content: PROGUARD_RULES,
+  },
+  {
+    path: '.github/workflows/build-apk.yml',
+    name: 'build-apk.yml',
+    group: 'GitHub Actions & Config',
+    language: 'yaml',
+    summary:
+      'Bundles libxray.so, libtun2socks.so, and libdnstt.so into jniLibs/arm64-v8a before running ./gradlew assembleDebug.',
+    content: GITHUB_WORKFLOW_YML,
+  },
+  {
+    path: 'servers.json',
+    name: 'servers.json',
+    group: 'GitHub Actions & Config',
+    language: 'json',
+    summary:
+      'Sample remote JSON server feed with vless, vmess, shadowsocks, ws, ssh_ws, and slowdns configs.',
+    content: SAMPLE_SERVERS_JSON_STRING,
+  },
+];

@@ -157,23 +157,22 @@ class PaoVpnService : VpnService() {
                     waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
                 }
 
-                // Detach TUN FD and pass directly into Libv2ray CoreController.startLoop(configJson, tunFd)
-                val tunFd = tunPfd.detachFd()
-                vpnInterface = null
+                // Pass vpnInterface.fd directly into Libv2ray CoreController.startLoop(configJson, vpnInterface.fd)
+                val tunFd = tunPfd.fd
                 if (tunFd <= 0) {
-                    throw IllegalStateException("Invalid detached TUN fd: $tunFd")
+                    throw IllegalStateException("Invalid TUN fd: $tunFd")
                 }
 
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting Libv2ray direct TUN loop (tunFd=$tunFd) -> ${node.protocol.displayName}"
+                    "[3/3] Starting Libv2ray direct TUN loop (xray0, tunFd=$tunFd) -> ${node.protocol.displayName}"
                 )
                 startXrayDirectTun(node, bypassLan, muxEnabled, tunFd)
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "Connected • Libv2ray direct TUN active (tunFd=$tunFd, ${node.protocol.displayName})"
+                    "Connected • Libv2ray direct TUN active (xray0, tunFd=$tunFd, ${node.protocol.displayName})"
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
@@ -253,12 +252,12 @@ class PaoVpnService : VpnService() {
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
         val builder = Builder()
-            .setSession("PAO V2Ray NET - ${node.name}")
+            .setSession("PAO V2Ray NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
+            .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
-            .addRoute("0.0.0.0", 0)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
@@ -270,7 +269,7 @@ class PaoVpnService : VpnService() {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
                 "INFO",
-                "Socket protection: addDisallowedApplication($packageName) active"
+                "Socket protection: addDisallowedApplication($packageName) active (${node.name})"
             )
         } catch (e: Exception) {
             VpnRuntimeState.appendLog(

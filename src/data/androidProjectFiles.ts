@@ -216,9 +216,9 @@ import com.pao.v2raynet.data.VpnProtocol
 
 /**
  * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Uses Xray's native "tun" inbound driven directly via CoreController.startLoop(configJson, tunFd),
- * with stats + policy enabled for queryAllOutboundTrafficStats() and routing for all protocols:
- * VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP (Hysteria2), and local SOCKS5 (SSH-WS / SlowDNS).
+ * Includes the required "tun-in" inbound ("name": "xray0", "mtu": 1500, "userLevel": 8) for
+ * CoreController.startLoop(configJson, vpnInterface.fd), plus local SOCKS5 on 127.0.0.1:10808,
+ * stats + policy, and protocol-specific DNS & routing rules.
  */
 object ConfigGenerator {
 
@@ -235,6 +235,7 @@ object ConfigGenerator {
         muxEnabled: Boolean = false
     ): String {
         val root = JsonObject()
+        val isLocalSocksBridge = node.protocol == VpnProtocol.SSH_WS || node.protocol == VpnProtocol.SLOWDNS
 
         root.add("log", JsonObject().apply {
             addProperty("loglevel", "warning")
@@ -244,9 +245,11 @@ object ConfigGenerator {
         root.add("stats", JsonObject())
         root.add("policy", JsonObject().apply {
             add("levels", JsonObject().apply {
-                add("0", JsonObject().apply {
-                    addProperty("statsUserUplink", true)
-                    addProperty("statsUserDownlink", true)
+                add("8", JsonObject().apply {
+                    addProperty("connIdle", 300)
+                    addProperty("downlinkOnly", 1)
+                    addProperty("handshake", 4)
+                    addProperty("uplinkOnly", 1)
                 })
             })
             add("system", JsonObject().apply {
@@ -255,27 +258,33 @@ object ConfigGenerator {
             })
         })
 
-        // DNS configuration for Xray dns-out (port 53 interception from TUN)
+        // DNS configuration: TCP-only DNS for SSH/SlowDNS (tunneled via dns-out),
+        // standard 1.1.1.1 / 8.8.8.8 / localhost for VLESS / VMess / Shadowsocks / Trojan / ZIVPN.
         root.add("dns", JsonObject().apply {
             addProperty("tag", "dns-module")
             addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
-                add("1.1.1.1")
-                add("8.8.8.8")
-                add("tcp://1.1.1.1")
-                add("localhost")
+                if (isLocalSocksBridge) {
+                    add("tcp://1.1.1.1")
+                    add("tcp://8.8.8.8")
+                } else {
+                    add("1.1.1.1")
+                    add("8.8.8.8")
+                    add("localhost")
+                }
             })
         })
 
-        // Native Xray TUN inbound reading directly from xray.tun.fd set by Libv2ray.startLoop(configJson, tunFd)
+        // Inbounds: ALWAYS include "tun-in" named "xray0" required by Libv2ray.startLoop(configJson, tunFd).
+        // Keep local "socks-in" on 127.0.0.1:10808 when not running SshWebSocketTunnel on :10808.
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
                 addProperty("tag", "tun-in")
                 addProperty("protocol", "tun")
                 add("settings", JsonObject().apply {
-                    addProperty("name", "tun0")
-                    addProperty("MTU", 1500)
-                    addProperty("userLevel", 0)
+                    addProperty("name", "xray0")
+                    addProperty("mtu", 1500)
+                    addProperty("userLevel", 8)
                 })
                 add("sniffing", JsonObject().apply {
                     addProperty("enabled", true)
@@ -284,9 +293,33 @@ object ConfigGenerator {
                         add("tls")
                         add("quic")
                     })
-                    addProperty("routeOnly", false)
+                    addProperty("routeOnly", true)
                 })
             })
+
+            if (!isLocalSocksBridge) {
+                add(JsonObject().apply {
+                    addProperty("tag", "socks-in")
+                    addProperty("port", LOCAL_SOCKS_PORT)
+                    addProperty("listen", LOCAL_SOCKS_HOST)
+                    addProperty("protocol", "socks")
+                    add("sniffing", JsonObject().apply {
+                        addProperty("enabled", true)
+                        add("destOverride", JsonArray().apply {
+                            add("http")
+                            add("tls")
+                            add("quic")
+                        })
+                        addProperty("routeOnly", true)
+                    })
+                    add("settings", JsonObject().apply {
+                        addProperty("auth", "noauth")
+                        addProperty("udp", true)
+                        addProperty("ip", LOCAL_SOCKS_HOST)
+                        addProperty("userLevel", 8)
+                    })
+                })
+            }
         })
 
         root.add("outbounds", JsonArray().apply {
@@ -298,10 +331,12 @@ object ConfigGenerator {
                     addProperty("domainStrategy", "UseIPv4")
                 })
             })
-            add(JsonObject().apply {
-                addProperty("tag", "dns-out")
-                addProperty("protocol", "dns")
-            })
+            if (isLocalSocksBridge) {
+                add(JsonObject().apply {
+                    addProperty("tag", "dns-out")
+                    addProperty("protocol", "dns")
+                })
+            }
             add(JsonObject().apply {
                 addProperty("tag", "block")
                 addProperty("protocol", "blackhole")
@@ -311,15 +346,17 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
-                // 1. Intercept device DNS queries (port 53) from TUN -> dns-out
-                add(JsonObject().apply {
-                    addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("tun-in") })
-                    addProperty("port", "53")
-                    addProperty("outboundTag", "dns-out")
-                })
+                // For SSH / SlowDNS (TCP-only SOCKS5 bridge), route port 53 from tun-in -> dns-out (tcp://1.1.1.1)
+                if (isLocalSocksBridge) {
+                    add(JsonObject().apply {
+                        addProperty("type", "field")
+                        add("inboundTag", JsonArray().apply { add("tun-in") })
+                        addProperty("port", "53")
+                        addProperty("outboundTag", "dns-out")
+                    })
+                }
 
-                // 2. Prevent DNS bootstrap deadlock if dns-module resolves the proxy host domain
+                // Prevent DNS bootstrap deadlock if dns-module resolves the proxy host domain
                 val cleanHost = node.host.trim()
                 if (cleanHost.isNotBlank() && !isIpAddressLiteral(cleanHost)) {
                     add(JsonObject().apply {
@@ -330,7 +367,7 @@ object ConfigGenerator {
                     })
                 }
 
-                // 3. Bypass local & private LAN subnets if enabled
+                // Route private/LAN IP ranges to "direct"
                 if (bypassLan) {
                     add(JsonObject().apply {
                         addProperty("type", "field")
@@ -339,18 +376,20 @@ object ConfigGenerator {
                             add("172.16.0.0/12")
                             add("192.168.0.0/16")
                             add("127.0.0.0/8")
-                            add("169.254.0.0/16")
-                            add("224.0.0.0/4")
-                            add("255.255.255.255/32")
                         })
                         addProperty("outboundTag", "direct")
                     })
                 }
 
-                // 4. Route all remaining TUN TCP & UDP traffic explicitly through proxy outbound
+                // Route all remaining tun-in & socks-in traffic explicitly through "proxy"
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("tun-in") })
+                    add("inboundTag", JsonArray().apply {
+                        add("tun-in")
+                        if (!isLocalSocksBridge) {
+                            add("socks-in")
+                        }
+                    })
                     addProperty("network", "tcp,udp")
                     addProperty("outboundTag", "proxy")
                 })
@@ -1503,23 +1542,22 @@ class PaoVpnService : VpnService() {
                     waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
                 }
 
-                // Detach TUN FD and pass directly into Libv2ray CoreController.startLoop(configJson, tunFd)
-                val tunFd = tunPfd.detachFd()
-                vpnInterface = null
+                // Pass vpnInterface.fd directly into Libv2ray CoreController.startLoop(configJson, vpnInterface.fd)
+                val tunFd = tunPfd.fd
                 if (tunFd <= 0) {
-                    throw IllegalStateException("Invalid detached TUN fd: $tunFd")
+                    throw IllegalStateException("Invalid TUN fd: $tunFd")
                 }
 
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting Libv2ray direct TUN loop (tunFd=$tunFd) -> \${node.protocol.displayName}"
+                    "[3/3] Starting Libv2ray direct TUN loop (xray0, tunFd=$tunFd) -> \${node.protocol.displayName}"
                 )
                 startXrayDirectTun(node, bypassLan, muxEnabled, tunFd)
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "Connected • Libv2ray direct TUN active (tunFd=$tunFd, \${node.protocol.displayName})"
+                    "Connected • Libv2ray direct TUN active (xray0, tunFd=$tunFd, \${node.protocol.displayName})"
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
@@ -1599,12 +1637,12 @@ class PaoVpnService : VpnService() {
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
         val builder = Builder()
-            .setSession("PAO V2Ray NET - \${node.name}")
+            .setSession("PAO V2Ray NET")
             .setMtu(1500)
             .addAddress("10.0.0.2", 24)
+            .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
-            .addRoute("0.0.0.0", 0)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
@@ -1616,7 +1654,7 @@ class PaoVpnService : VpnService() {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
                 "INFO",
-                "Socket protection: addDisallowedApplication($packageName) active"
+                "Socket protection: addDisallowedApplication($packageName) active (\${node.name})"
             )
         } catch (e: Exception) {
             VpnRuntimeState.appendLog(

@@ -14,6 +14,8 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -30,7 +32,8 @@ import javax.net.ssl.SSLSocketFactory
  * 2. SSH over HTTP Proxy (IP:Port) with optional custom HTTP Payload injection
  * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
  *
- * Exposes a full SOCKS5 proxy on 127.0.0.1:10808.
+ * Exposes a full SOCKS5 proxy on 127.0.0.1:10808 supporting both TCP CONNECT (0x01)
+ * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding so hev-socks5-tunnel DNS works natively.
  * All outbound sockets are explicitly passed to VpnService.protect(socket).
  */
 class SshWebSocketTunnel(
@@ -117,14 +120,14 @@ class SshWebSocketTunnel(
         socksServerSocket = server
         VpnRuntimeState.appendLog(
             "INFO",
-            "SOCKS5 dynamic tunnel listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+            "SOCKS5 dynamic tunnel listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT} (TCP + UDP DNS)"
         )
 
         acceptJob = scope.launch(Dispatchers.IO) {
             while (isActive && !server.isClosed) {
                 try {
                     val client = server.accept()
-                    launch { handleSocks5Client(client, activeSession) }
+                    launch { handleSocks5Client(client, activeSession, scope) }
                 } catch (_: Exception) {
                     break
                 }
@@ -132,7 +135,11 @@ class SshWebSocketTunnel(
         }
     }
 
-    private fun handleSocks5Client(client: Socket, activeSession: Session) {
+    private fun handleSocks5Client(
+        client: Socket,
+        activeSession: Session,
+        scope: CoroutineScope
+    ) {
         client.use { socket ->
             socket.soTimeout = 30_000
             val input = socket.getInputStream()
@@ -147,15 +154,11 @@ class SshWebSocketTunnel(
             output.write(byteArrayOf(0x05, 0x00))
             output.flush()
 
-            // 2. SOCKS5 Request Header (CONNECT only)
+            // 2. SOCKS5 Request Header
             val reqHead = ByteArray(4)
             if (readFully(input, reqHead) < 4) return
             val cmd = reqHead[1].toInt() and 0xFF
             val atyp = reqHead[3].toInt() and 0xFF
-            if (cmd != 0x01) {
-                output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                return
-            }
 
             val destHost = when (atyp) {
                 0x01 -> {
@@ -183,44 +186,202 @@ class SshWebSocketTunnel(
             if (portHi < 0 || portLo < 0) return
             val destPort = (portHi shl 8) or portLo
 
-            // 3. Forward over JSch direct-tcpip channel
-            val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
-            channel.setHost(destHost)
-            channel.setPort(destPort)
-            channel.connect(12_000)
-
-            output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-            output.flush()
-
-            val chanIn = channel.inputStream
-            val chanOut = channel.outputStream
-
-            val pumpUp = Thread {
-                try {
-                    val buf = ByteArray(16_384)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        chanOut.write(buf, 0, n)
-                        chanOut.flush()
-                    }
-                } catch (_: Exception) {
+            when (cmd) {
+                0x01 -> handleTcpConnect(input, output, activeSession, destHost, destPort)
+                0x03 -> handleUdpAssociate(socket, input, output, activeSession, scope)
+                else -> {
+                    output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    output.flush()
                 }
             }
-            pumpUp.start()
+        }
+    }
 
+    private fun handleTcpConnect(
+        input: InputStream,
+        output: OutputStream,
+        activeSession: Session,
+        destHost: String,
+        destPort: Int
+    ) {
+        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        channel.setHost(destHost)
+        channel.setPort(destPort)
+        channel.connect(12_000)
+
+        output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+        output.flush()
+
+        val chanIn = channel.inputStream
+        val chanOut = channel.outputStream
+
+        val pumpUp = Thread {
             try {
                 val buf = ByteArray(16_384)
                 while (true) {
-                    val n = chanIn.read(buf)
+                    val n = input.read(buf)
                     if (n < 0) break
-                    output.write(buf, 0, n)
-                    output.flush()
+                    chanOut.write(buf, 0, n)
+                    chanOut.flush()
                 }
             } catch (_: Exception) {
-            } finally {
-                channel.disconnect()
             }
+        }
+        pumpUp.start()
+
+        try {
+            val buf = ByteArray(16_384)
+            while (true) {
+                val n = chanIn.read(buf)
+                if (n < 0) break
+                output.write(buf, 0, n)
+                output.flush()
+            }
+        } catch (_: Exception) {
+        } finally {
+            channel.disconnect()
+        }
+    }
+
+    /**
+     * Handles SOCKS5 UDP ASSOCIATE (0x03) from hev-socks5-tunnel by relaying DNS queries
+     * (port 53) over SSH direct-tcpip TCP DNS (RFC 1035 2-byte length prefix).
+     */
+    private fun handleUdpAssociate(
+        controlSocket: Socket,
+        input: InputStream,
+        output: OutputStream,
+        activeSession: Session,
+        scope: CoroutineScope
+    ) {
+        val udpSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val localPort = udpSocket.localPort
+        controlSocket.soTimeout = 0
+
+        output.write(
+            byteArrayOf(
+                0x05,
+                0x00,
+                0x00,
+                0x01,
+                127,
+                0,
+                0,
+                1,
+                ((localPort ushr 8) and 0xFF).toByte(),
+                (localPort and 0xFF).toByte()
+            )
+        )
+        output.flush()
+
+        val relayJob = scope.launch(Dispatchers.IO) {
+            val buf = ByteArray(4096)
+            while (isActive && !udpSocket.isClosed && !controlSocket.isClosed) {
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    udpSocket.receive(packet)
+                    val len = packet.length
+                    if (len < 10) continue
+
+                    val data = packet.data
+                    val frag = data[2].toInt() and 0xFF
+                    if (frag != 0) continue
+
+                    val atyp = data[3].toInt() and 0xFF
+                    var offset = 4
+                    val dstHost: String = when (atyp) {
+                        0x01 -> {
+                            if (len < offset + 6) continue
+                            val ip = InetAddress.getByAddress(data.copyOfRange(offset, offset + 4)).hostAddress
+                            offset += 4
+                            ip ?: continue
+                        }
+                        0x03 -> {
+                            val dLen = data[offset].toInt() and 0xFF
+                            offset += 1
+                            if (len < offset + dLen + 2) continue
+                            val host = String(data, offset, dLen, Charsets.UTF_8)
+                            offset += dLen
+                            host
+                        }
+                        0x04 -> {
+                            if (len < offset + 18) continue
+                            val ip6 = InetAddress.getByAddress(data.copyOfRange(offset, offset + 16)).hostAddress
+                            offset += 16
+                            ip6 ?: continue
+                        }
+                        else -> continue
+                    }
+
+                    val dstPort = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+                    offset += 2
+                    val payload = data.copyOfRange(offset, len)
+                    val headerPrefix = data.copyOfRange(0, offset)
+                    val clientSockAddr = packet.socketAddress
+
+                    if (dstPort == 53 && payload.isNotEmpty()) {
+                        launch(Dispatchers.IO) {
+                            runCatching {
+                                val dnsReply = queryDnsOverSshTcp(activeSession, dstHost, 53, payload)
+                                if (dnsReply != null && dnsReply.isNotEmpty() && !udpSocket.isClosed) {
+                                    val respBytes = ByteArray(headerPrefix.size + dnsReply.size)
+                                    System.arraycopy(headerPrefix, 0, respBytes, 0, headerPrefix.size)
+                                    System.arraycopy(dnsReply, 0, respBytes, headerPrefix.size, dnsReply.size)
+                                    udpSocket.send(DatagramPacket(respBytes, respBytes.size, clientSockAddr))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        try {
+            // Per RFC 1928, UDP association stays open until the TCP control connection closes
+            val sink = ByteArray(64)
+            while (input.read(sink) >= 0) {
+                // Keepalive loop
+            }
+        } catch (_: Exception) {
+        } finally {
+            relayJob.cancel()
+            runCatching { udpSocket.close() }
+        }
+    }
+
+    private fun queryDnsOverSshTcp(
+        activeSession: Session,
+        dnsHost: String,
+        dnsPort: Int,
+        query: ByteArray
+    ): ByteArray? {
+        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        return try {
+            channel.setHost(dnsHost)
+            channel.setPort(dnsPort)
+            channel.connect(8_000)
+
+            val out = channel.outputStream
+            val input = channel.inputStream
+            val framed = ByteArray(2 + query.size)
+            framed[0] = ((query.size ushr 8) and 0xFF).toByte()
+            framed[1] = (query.size and 0xFF).toByte()
+            System.arraycopy(query, 0, framed, 2, query.size)
+            out.write(framed)
+            out.flush()
+
+            val lenBytes = ByteArray(2)
+            if (readFully(input, lenBytes) < 2) return null
+            val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
+            if (respLen <= 0 || respLen > 4096) return null
+
+            val resp = ByteArray(respLen)
+            if (readFully(input, resp) < respLen) return null
+            resp
+        } finally {
+            runCatching { channel.disconnect() }
         }
     }
 

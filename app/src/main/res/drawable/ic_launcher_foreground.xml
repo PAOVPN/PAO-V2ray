@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Neon Aura Behind Shield -->
+    <path
+        android:fillAlpha="0.22"
+        android:fillColor="#00E676"
+        android:pathData="M54,23.5 L78.5,33.5 V52.5 C78.5,68.8 68.1,81.3 54,86.5 C39.9,81.3 29.5,68.8 29.5,52.5 V33.5 Z" />
+
+    <!-- Outer Glowing Emerald-to-Cyan Shield Shell -->
+    <path
+        android:pathData="M54,26 L75.5,35 V52.2 C75.5,66.6 66.4,77.7 54,82.4 C41.6,77.7 32.5,66.6 32.5,52.2 V35 Z"
+        android:strokeColor="#69F0AE"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.6">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="75.5"
+                android:endY="82.4"
+                android:startX="32.5"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#00E676"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00D4A8"
+                    android:offset="0.55" />
+                <item
+                    android:color="#00B8D4"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner Dark Navy Shield Core for High-Contrast Depth -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M54,30.5 L71.2,37.8 V52.0 C71.2,63.9 63.8,73.1 54,77.2 C44.2,73.1 36.8,63.9 36.8,52.0 V37.8 Z"
+        android:strokeAlpha="0.65"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="1.1" />
+
+    <!-- Center Glowing Lightning Bolt -->
+    <path
+        android:pathData="M56.8,37.2 L44.2,54.8 H52.4 L49.6,69.8 L63.8,51.2 H55.1 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="0.8">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="56"
+                android:endY="69.8"
+                android:startX="52"
+                android:startY="37.2"
+                android:type="linear">
+                <item
+                    android:color="#E8FFF5"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00E676"
+                    android:offset="0.55" />
+                <item
+                    android:color="#00B8D4"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

@@ -8,8 +8,9 @@ import com.pao.v2raynet.data.VpnProtocol
 
 /**
  * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Listens on local SOCKS5 127.0.0.1:10808 and routes outbound through VLESS, VMess, Shadowsocks,
- * Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
+ * Listens on local SOCKS5 127.0.0.1:10808, intercepts DNS (port 53) via dns-out -> tcp://1.1.1.1
+ * over the proxy tunnel (preventing UDP DNS drops & bootstrap loops), and routes all TCP/UDP
+ * traffic through VLESS, VMess, Shadowsocks, Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
  */
 object ConfigGenerator {
 
@@ -31,14 +32,22 @@ object ConfigGenerator {
             addProperty("loglevel", "warning")
         })
 
+        // Internal Xray DNS client used by dns-out (device port 53 queries).
+        // Prioritizing tcp://1.1.1.1 & tcp://8.8.8.8 ensures DNS resolves reliably
+        // even on WebSocket/CDN nodes that do not forward raw UDP datagrams.
         root.add("dns", JsonObject().apply {
+            addProperty("tag", "dns-module")
+            addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
+                add("tcp://1.1.1.1")
+                add("tcp://8.8.8.8")
                 add("1.1.1.1")
-                add("8.8.8.8")
+                add("localhost")
             })
         })
 
-        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel
+        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel.
+        // Setting settings.ip = "127.0.0.1" guarantees valid SOCKS5 UDP ASSOCIATE replies.
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
                 addProperty("tag", "socks-in")
@@ -52,10 +61,13 @@ object ConfigGenerator {
                         add("tls")
                         add("quic")
                     })
+                    addProperty("routeOnly", false)
                 })
                 add("settings", JsonObject().apply {
                     addProperty("auth", "noauth")
                     addProperty("udp", true)
+                    addProperty("ip", LOCAL_SOCKS_HOST)
+                    addProperty("userLevel", 0)
                 })
             })
         })
@@ -65,6 +77,13 @@ object ConfigGenerator {
             add(JsonObject().apply {
                 addProperty("tag", "direct")
                 addProperty("protocol", "freedom")
+                add("settings", JsonObject().apply {
+                    addProperty("domainStrategy", "UseIPv4")
+                })
+            })
+            add(JsonObject().apply {
+                addProperty("tag", "dns-out")
+                addProperty("protocol", "dns")
             })
             add(JsonObject().apply {
                 addProperty("tag", "block")
@@ -75,6 +94,26 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
+                // 1. Intercept device DNS queries (port 53) entering socks-in -> dns-out
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    addProperty("port", "53")
+                    addProperty("outboundTag", "dns-out")
+                })
+
+                // 2. Prevent DNS bootstrap deadlock if dns-module resolves the proxy host domain
+                val cleanHost = node.host.trim()
+                if (cleanHost.isNotBlank() && !isIpAddressLiteral(cleanHost)) {
+                    add(JsonObject().apply {
+                        addProperty("type", "field")
+                        add("inboundTag", JsonArray().apply { add("dns-module") })
+                        add("domain", JsonArray().apply { add("full:$cleanHost") })
+                        addProperty("outboundTag", "direct")
+                    })
+                }
+
+                // 3. Bypass local & private LAN subnets if enabled
                 if (bypassLan) {
                     add(JsonObject().apply {
                         addProperty("type", "field")
@@ -83,14 +122,30 @@ object ConfigGenerator {
                             add("172.16.0.0/12")
                             add("192.168.0.0/16")
                             add("127.0.0.0/8")
+                            add("169.254.0.0/16")
+                            add("224.0.0.0/4")
+                            add("255.255.255.255/32")
                         })
                         addProperty("outboundTag", "direct")
                     })
                 }
+
+                // 4. Route all remaining socks-in TCP & UDP traffic explicitly through proxy outbound
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    addProperty("network", "tcp,udp")
+                    addProperty("outboundTag", "proxy")
+                })
             })
         })
 
         return gson.toJson(root)
+    }
+
+    private fun isIpAddressLiteral(host: String): Boolean {
+        val ipv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        return ipv4.matches(host) || host.contains(":")
     }
 
     private fun buildProxyOutbound(node: ServerNode, muxEnabled: Boolean): JsonObject {
@@ -270,7 +325,7 @@ object ConfigGenerator {
                     ?: node.wsHost?.trim()?.takeIf { it.isNotBlank() }
                     ?: node.host.trim()
                 addProperty("serverName", sniHost)
-                addProperty("allowInsecure", false)
+                addProperty("allowInsecure", node.allowInsecure)
                 val fp = node.fingerprint?.trim()?.takeIf { it.isNotBlank() }
                 if (fp != null) {
                     addProperty("fingerprint", fp)

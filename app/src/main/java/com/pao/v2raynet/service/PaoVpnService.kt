@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
+import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.SlowDnsTunnel
 import com.pao.v2raynet.core.SshWebSocketTunnel
@@ -32,14 +33,16 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
- * Production Android VpnService implementing all 5 tunneling engines:
- * 1. VLESS, VMess, Shadowsocks, WebSocket -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
- * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808
+ * Production Android VpnService implementing all tunneling engines:
+ * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
+ * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808 (TCP + UDP DNS)
  * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (127.0.0.1:7000) -> JSch SOCKS5 :10808
- * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + hev-socks5-tunnel
- * 5. Socket Protection -> addDisallowedApplication(packageName) + explicit VpnService.protect()
+ * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + detached FD -> hev-socks5-tunnel
+ * 5. Loop Prevention -> addDisallowedApplication(packageName) for Xray-core & dnstt + explicit VpnService.protect() for SSH/UDP
  */
 class PaoVpnService : VpnService() {
 
@@ -51,6 +54,7 @@ class PaoVpnService : VpnService() {
     private var sshTunnel: SshWebSocketTunnel? = null
     private var slowDnsTunnel: SlowDnsTunnel? = null
 
+    private var connectJob: Job? = null
     private var statsJob: Job? = null
     private var tproxyRunning = false
 
@@ -62,6 +66,8 @@ class PaoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                connectJob?.cancel()
+                connectJob = null
                 stopAllTunnels(userInitiated = true)
                 return START_NOT_STICKY
             }
@@ -97,24 +103,29 @@ class PaoVpnService : VpnService() {
         bypassLan: Boolean,
         muxEnabled: Boolean
     ) {
+        connectJob?.cancel()
         stopAllTunnels(userInitiated = false)
         VpnRuntimeState.resetTraffic()
         VpnRuntimeState.setState(TunnelState.CONNECTING)
 
-        serviceScope.launch {
+        connectJob = serviceScope.launch {
             try {
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "Starting ${node.protocol.displayName} engine -> ${node.host}:${node.port}"
+                    "[1/4] Establishing TUN interface (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8)..."
                 )
 
-                // Step 1: Establish TUN interface first with addDisallowedApplication(packageName)
-                // so all Xray / SSH / dnstt outbound sockets bypass the VPN interface cleanly.
+                // Step 1: Establish TUN interface with addDisallowedApplication(packageName)
+                // so all Xray-core / dnstt / JSch outbound sockets bypass the VPN interface cleanly.
                 val tunPfd = establishVpnTun(node)
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 vpnInterface = tunPfd
 
                 // Step 2: Start protocol-specific engine listening on SOCKS5 127.0.0.1:10808
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "[2/4] Starting ${node.protocol.displayName} engine -> ${node.host}:${node.port}"
+                )
                 when (node.protocol) {
                     VpnProtocol.VLESS,
                     VpnProtocol.VMESS,
@@ -148,18 +159,28 @@ class PaoVpnService : VpnService() {
                     }
                 }
 
-                // Step 3: Route TUN FD <-> 127.0.0.1:10808 via hev-socks5-tunnel (JNI)
+                // Step 3: Verify SOCKS5 proxy port 127.0.0.1:10808 is accepting connections
+                waitForLocalSocksPort(
+                    ConfigGenerator.LOCAL_SOCKS_HOST,
+                    ConfigGenerator.LOCAL_SOCKS_PORT
+                )
+                VpnRuntimeState.appendLog(
+                    "INFO",
+                    "[3/4] Verified SOCKS5 listener ready on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
+
+                // Step 4: Detach TUN FD ownership to hev-socks5-tunnel (JNI)
                 startHevSocks5Tunnel(tunPfd)
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "TUN 10.0.0.2/24 routed to 127.0.0.1:${ConfigGenerator.LOCAL_SOCKS_PORT} • Connected"
+                    "Connected • TUN 10.0.0.2/24 -> 127.0.0.1:${ConfigGenerator.LOCAL_SOCKS_PORT} (${node.protocol.displayName})"
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
-                // Step 4: Poll real tunnel/device TrafficStats
-                startTrafficStatsMonitor()
+                // Step 5: Poll real tunnel/device TrafficStats and verify RX/TX flow
+                startTrafficStatsMonitor(node.protocol.displayName)
             } catch (e: Exception) {
                 val fullError = buildString {
                     append(e.message ?: e.localizedMessage ?: e.toString())
@@ -180,7 +201,7 @@ class PaoVpnService : VpnService() {
         val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
         VpnRuntimeState.appendLog(
             "INFO",
-            "ConfigGenerator built ${node.protocol.displayName} JSON (SOCKS5 127.0.0.1:10808)"
+            "ConfigGenerator built ${node.protocol.displayName} JSON (DNS dns-out -> tcp://1.1.1.1, SOCKS5 127.0.0.1:10808)"
         )
 
         val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -204,7 +225,7 @@ class PaoVpnService : VpnService() {
         coreController = controller
 
         // Passing tunFd = 0 keeps Xray as a local SOCKS5 proxy on 127.0.0.1:10808
-        // while hev-socks5-tunnel drives the TUN file descriptor.
+        // while hev-socks5-tunnel drives the detached TUN file descriptor.
         try {
             controller.startLoop(configJson, 0)
         } catch (e: Exception) {
@@ -212,6 +233,21 @@ class PaoVpnService : VpnService() {
             VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
             throw e
         }
+    }
+
+    private suspend fun waitForLocalSocksPort(host: String, port: Int) {
+        repeat(20) {
+            val ready = runCatching {
+                Socket().use { probe ->
+                    protect(probe)
+                    probe.connect(InetSocketAddress(host, port), 250)
+                }
+                true
+            }.getOrDefault(false)
+            if (ready) return
+            delay(150L)
+        }
+        throw IllegalStateException("Local SOCKS5 proxy $host:$port did not start listening")
     }
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
@@ -223,11 +259,23 @@ class PaoVpnService : VpnService() {
             .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
 
-        // Crucial: Exclude this app's UID from the VPN TUN so Xray, SSH, and SlowDNS
-        // outbound sockets never loop infinitely back into tun0.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        // Crucial: Exclude this app's UID from the VPN TUN so Xray-core (Go sockets),
+        // dnstt, and JSch outbound sockets never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
-        } catch (_: Exception) {
+            VpnRuntimeState.appendLog(
+                "INFO",
+                "Loop prevention: excluded $packageName from TUN routing"
+            )
+        } catch (e: Exception) {
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "addDisallowedApplication failed: ${e.message ?: e.toString()}"
+            )
         }
 
         return builder.establish()
@@ -240,31 +288,42 @@ class PaoVpnService : VpnService() {
             tunnel:
               name: tun0
               mtu: 1500
+              multi-queue: false
               ipv4: 10.0.0.2
             socks5:
               port: ${ConfigGenerator.LOCAL_SOCKS_PORT}
-              address: '${ConfigGenerator.LOCAL_SOCKS_HOST}'
+              address: ${ConfigGenerator.LOCAL_SOCKS_HOST}
               udp: 'udp'
             misc:
               task-stack-size: 81920
+              log-level: warn
             """.trimIndent()
         )
 
+        // Transfer native TUN fd ownership via detachFd() to hev-socks5-tunnel
+        val detachedFd = tunPfd.detachFd()
+        vpnInterface = null
+        if (detachedFd <= 0) {
+            throw IllegalStateException("Invalid detached TUN fd: $detachedFd")
+        }
+
         VpnRuntimeState.appendLog(
             "INFO",
-            "Starting hev-socks5-tunnel (fd=${tunPfd.fd}) -> 127.0.0.1:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+            "[4/4] Starting hev-socks5-tunnel (detachedFd=$detachedFd, ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}, udp='udp')"
         )
-        TProxyService.TProxyStartService(configFile.absolutePath, tunPfd.fd)
+        TProxyService.TProxyStartService(configFile.absolutePath, detachedFd)
         tproxyRunning = true
     }
 
-    private fun startTrafficStatsMonitor() {
+    private fun startTrafficStatsMonitor(protocolName: String) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var prevDown = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
             var prevUp = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var sessionDown = 0L
             var sessionUp = 0L
+            var loggedActiveRx = false
+            var txWithoutRxSeconds = 0
 
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
@@ -279,6 +338,22 @@ class PaoVpnService : VpnService() {
                     sessionDown = currDown
                     sessionUp = currUp
                     VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+
+                    if (!loggedActiveRx && sessionDown > 0L) {
+                        loggedActiveRx = true
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "Packet flow confirmed via $protocolName (TX=${tproxyStats[0]} pkts, RX=${tproxyStats[2]} pkts)"
+                        )
+                    } else if (sessionUp > 0L && sessionDown == 0L) {
+                        txWithoutRxSeconds++
+                        if (txWithoutRxSeconds == 6) {
+                            VpnRuntimeState.appendLog(
+                                "WARN",
+                                "TUN TX active (${tproxyStats[0]} pkts) with 0 RX yet — verify remote server credentials, host/SNI, or port reachability"
+                            )
+                        }
+                    }
                 } else {
                     val currRx = TrafficStats.getTotalRxBytes()
                     val currTx = TrafficStats.getTotalTxBytes()
@@ -314,6 +389,7 @@ class PaoVpnService : VpnService() {
         slowDnsTunnel?.stop()
         slowDnsTunnel = null
 
+        // Only close vpnInterface if detachFd() was not yet handed to hev-socks5-tunnel
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -327,11 +403,15 @@ class PaoVpnService : VpnService() {
 
     override fun onRevoke() {
         VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        connectJob?.cancel()
+        connectJob = null
         stopAllTunnels(userInitiated = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        connectJob?.cancel()
+        connectJob = null
         stopAllTunnels(userInitiated = true)
         serviceScope.cancel()
         super.onDestroy()
@@ -362,7 +442,7 @@ class PaoVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("PAO V2Ray NET • $status")
             .setContentText("$serverName ($protocol)")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(launchIntent)
             .setOngoing(true)
             .build()

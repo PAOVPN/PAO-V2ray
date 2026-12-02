@@ -71,6 +71,7 @@ data class RemoteServerItem(
     val flow: String? = null,
     val fingerprint: String? = null,
     val shortId: String? = null,
+    val allowInsecure: Boolean = false,
     val info: String = "Protected Config",
     val pingMs: Int = 45,
     val isProtected: Boolean = true
@@ -108,6 +109,7 @@ data class ServerNode(
     val flow: String? = null,
     val fingerprint: String? = null,
     val shortId: String? = null,
+    val allowInsecure: Boolean = false,
     val subtitle: String,
     val pingMs: Int = 45,
     val isProtected: Boolean = true,
@@ -333,6 +335,7 @@ class ServerRepository(context: Context) {
                 flow = flow,
                 fingerprint = fingerprint,
                 shortId = shortId,
+                allowInsecure = allowInsecure,
                 subtitle = info.ifBlank { "${proto.displayName} • :$port" },
                 pingMs = pingMs,
                 isProtected = isProtected,
@@ -578,6 +581,10 @@ class ServerRepository(context: Context) {
             val shortId = params["sid"]?.takeIf { it.isNotBlank() }
             val fingerprint = params["fp"]?.takeIf { it.isNotBlank() }
             val flow = params["flow"]?.takeIf { it.isNotBlank() }
+            val allowInsecure = params["allowInsecure"] == "1" ||
+                params["allowInsecure"].equals("true", ignoreCase = true) ||
+                params["insecure"] == "1" ||
+                params["insecure"].equals("true", ignoreCase = true)
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -597,6 +604,7 @@ class ServerRepository(context: Context) {
                     shortId = shortId,
                     fingerprint = fingerprint,
                     flow = flow,
+                    allowInsecure = allowInsecure,
                     transport = network,
                     security = security,
                     subtitle = "Custom Import • ${network.uppercase()} / ${security.uppercase()}",
@@ -725,6 +733,10 @@ class ServerRepository(context: Context) {
             val path = params["path"]?.takeIf { it.isNotBlank() }
                 ?: params["serviceName"]?.takeIf { it.isNotBlank() }
             val fp = params["fp"]?.takeIf { it.isNotBlank() }
+            val allowInsecure = params["allowInsecure"] == "1" ||
+                params["allowInsecure"].equals("true", ignoreCase = true) ||
+                params["insecure"] == "1" ||
+                params["insecure"].equals("true", ignoreCase = true)
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -741,6 +753,7 @@ class ServerRepository(context: Context) {
                     wsHost = wsHost,
                     path = path,
                     fingerprint = fp,
+                    allowInsecure = allowInsecure,
                     transport = network,
                     security = security,
                     subtitle = "Custom Trojan • ${network.uppercase()} / ${security.uppercase()}",

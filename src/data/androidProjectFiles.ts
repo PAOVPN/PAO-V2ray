@@ -233,8 +233,9 @@ import com.pao.v2raynet.data.VpnProtocol
 
 /**
  * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Listens on local SOCKS5 127.0.0.1:10808 and routes outbound through VLESS, VMess, Shadowsocks,
- * Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
+ * Listens on local SOCKS5 127.0.0.1:10808, intercepts DNS (port 53) via dns-out -> tcp://1.1.1.1
+ * over the proxy tunnel (preventing UDP DNS drops & bootstrap loops), and routes all TCP/UDP
+ * traffic through VLESS, VMess, Shadowsocks, Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
  */
 object ConfigGenerator {
 
@@ -256,14 +257,22 @@ object ConfigGenerator {
             addProperty("loglevel", "warning")
         })
 
+        // Internal Xray DNS client used by dns-out (device port 53 queries).
+        // Prioritizing tcp://1.1.1.1 & tcp://8.8.8.8 ensures DNS resolves reliably
+        // even on WebSocket/CDN nodes that do not forward raw UDP datagrams.
         root.add("dns", JsonObject().apply {
+            addProperty("tag", "dns-module")
+            addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
+                add("tcp://1.1.1.1")
+                add("tcp://8.8.8.8")
                 add("1.1.1.1")
-                add("8.8.8.8")
+                add("localhost")
             })
         })
 
-        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel
+        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel.
+        // Setting settings.ip = "127.0.0.1" guarantees valid SOCKS5 UDP ASSOCIATE replies.
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
                 addProperty("tag", "socks-in")
@@ -277,10 +286,13 @@ object ConfigGenerator {
                         add("tls")
                         add("quic")
                     })
+                    addProperty("routeOnly", false)
                 })
                 add("settings", JsonObject().apply {
                     addProperty("auth", "noauth")
                     addProperty("udp", true)
+                    addProperty("ip", LOCAL_SOCKS_HOST)
+                    addProperty("userLevel", 0)
                 })
             })
         })
@@ -290,6 +302,13 @@ object ConfigGenerator {
             add(JsonObject().apply {
                 addProperty("tag", "direct")
                 addProperty("protocol", "freedom")
+                add("settings", JsonObject().apply {
+                    addProperty("domainStrategy", "UseIPv4")
+                })
+            })
+            add(JsonObject().apply {
+                addProperty("tag", "dns-out")
+                addProperty("protocol", "dns")
             })
             add(JsonObject().apply {
                 addProperty("tag", "block")
@@ -300,6 +319,26 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
+                // 1. Intercept device DNS queries (port 53) entering socks-in -> dns-out
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    addProperty("port", "53")
+                    addProperty("outboundTag", "dns-out")
+                })
+
+                // 2. Prevent DNS bootstrap deadlock if dns-module resolves the proxy host domain
+                val cleanHost = node.host.trim()
+                if (cleanHost.isNotBlank() && !isIpAddressLiteral(cleanHost)) {
+                    add(JsonObject().apply {
+                        addProperty("type", "field")
+                        add("inboundTag", JsonArray().apply { add("dns-module") })
+                        add("domain", JsonArray().apply { add("full:$cleanHost") })
+                        addProperty("outboundTag", "direct")
+                    })
+                }
+
+                // 3. Bypass local & private LAN subnets if enabled
                 if (bypassLan) {
                     add(JsonObject().apply {
                         addProperty("type", "field")
@@ -308,14 +347,30 @@ object ConfigGenerator {
                             add("172.16.0.0/12")
                             add("192.168.0.0/16")
                             add("127.0.0.0/8")
+                            add("169.254.0.0/16")
+                            add("224.0.0.0/4")
+                            add("255.255.255.255/32")
                         })
                         addProperty("outboundTag", "direct")
                     })
                 }
+
+                // 4. Route all remaining socks-in TCP & UDP traffic explicitly through proxy outbound
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    addProperty("network", "tcp,udp")
+                    addProperty("outboundTag", "proxy")
+                })
             })
         })
 
         return gson.toJson(root)
+    }
+
+    private fun isIpAddressLiteral(host: String): Boolean {
+        val ipv4 = Regex("^\\\\d{1,3}(\\\\.\\\\d{1,3}){3}$")
+        return ipv4.matches(host) || host.contains(":")
     }
 
     private fun buildProxyOutbound(node: ServerNode, muxEnabled: Boolean): JsonObject {
@@ -495,7 +550,7 @@ object ConfigGenerator {
                     ?: node.wsHost?.trim()?.takeIf { it.isNotBlank() }
                     ?: node.host.trim()
                 addProperty("serverName", sniHost)
-                addProperty("allowInsecure", false)
+                addProperty("allowInsecure", node.allowInsecure)
                 val fp = node.fingerprint?.trim()?.takeIf { it.isNotBlank() }
                 if (fp != null) {
                     addProperty("fingerprint", fp)
@@ -579,6 +634,8 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -595,7 +652,8 @@ import javax.net.ssl.SSLSocketFactory
  * 2. SSH over HTTP Proxy (IP:Port) with optional custom HTTP Payload injection
  * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
  *
- * Exposes a full SOCKS5 proxy on 127.0.0.1:10808.
+ * Exposes a full SOCKS5 proxy on 127.0.0.1:10808 supporting both TCP CONNECT (0x01)
+ * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding so hev-socks5-tunnel DNS works natively.
  * All outbound sockets are explicitly passed to VpnService.protect(socket).
  */
 class SshWebSocketTunnel(
@@ -682,14 +740,14 @@ class SshWebSocketTunnel(
         socksServerSocket = server
         VpnRuntimeState.appendLog(
             "INFO",
-            "SOCKS5 dynamic tunnel listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+            "SOCKS5 dynamic tunnel listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT} (TCP + UDP DNS)"
         )
 
         acceptJob = scope.launch(Dispatchers.IO) {
             while (isActive && !server.isClosed) {
                 try {
                     val client = server.accept()
-                    launch { handleSocks5Client(client, activeSession) }
+                    launch { handleSocks5Client(client, activeSession, scope) }
                 } catch (_: Exception) {
                     break
                 }
@@ -697,7 +755,11 @@ class SshWebSocketTunnel(
         }
     }
 
-    private fun handleSocks5Client(client: Socket, activeSession: Session) {
+    private fun handleSocks5Client(
+        client: Socket,
+        activeSession: Session,
+        scope: CoroutineScope
+    ) {
         client.use { socket ->
             socket.soTimeout = 30_000
             val input = socket.getInputStream()
@@ -712,15 +774,11 @@ class SshWebSocketTunnel(
             output.write(byteArrayOf(0x05, 0x00))
             output.flush()
 
-            // 2. SOCKS5 Request Header (CONNECT only)
+            // 2. SOCKS5 Request Header
             val reqHead = ByteArray(4)
             if (readFully(input, reqHead) < 4) return
             val cmd = reqHead[1].toInt() and 0xFF
             val atyp = reqHead[3].toInt() and 0xFF
-            if (cmd != 0x01) {
-                output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                return
-            }
 
             val destHost = when (atyp) {
                 0x01 -> {
@@ -748,44 +806,202 @@ class SshWebSocketTunnel(
             if (portHi < 0 || portLo < 0) return
             val destPort = (portHi shl 8) or portLo
 
-            // 3. Forward over JSch direct-tcpip channel
-            val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
-            channel.setHost(destHost)
-            channel.setPort(destPort)
-            channel.connect(12_000)
-
-            output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-            output.flush()
-
-            val chanIn = channel.inputStream
-            val chanOut = channel.outputStream
-
-            val pumpUp = Thread {
-                try {
-                    val buf = ByteArray(16_384)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        chanOut.write(buf, 0, n)
-                        chanOut.flush()
-                    }
-                } catch (_: Exception) {
+            when (cmd) {
+                0x01 -> handleTcpConnect(input, output, activeSession, destHost, destPort)
+                0x03 -> handleUdpAssociate(socket, input, output, activeSession, scope)
+                else -> {
+                    output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    output.flush()
                 }
             }
-            pumpUp.start()
+        }
+    }
 
+    private fun handleTcpConnect(
+        input: InputStream,
+        output: OutputStream,
+        activeSession: Session,
+        destHost: String,
+        destPort: Int
+    ) {
+        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        channel.setHost(destHost)
+        channel.setPort(destPort)
+        channel.connect(12_000)
+
+        output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+        output.flush()
+
+        val chanIn = channel.inputStream
+        val chanOut = channel.outputStream
+
+        val pumpUp = Thread {
             try {
                 val buf = ByteArray(16_384)
                 while (true) {
-                    val n = chanIn.read(buf)
+                    val n = input.read(buf)
                     if (n < 0) break
-                    output.write(buf, 0, n)
-                    output.flush()
+                    chanOut.write(buf, 0, n)
+                    chanOut.flush()
                 }
             } catch (_: Exception) {
-            } finally {
-                channel.disconnect()
             }
+        }
+        pumpUp.start()
+
+        try {
+            val buf = ByteArray(16_384)
+            while (true) {
+                val n = chanIn.read(buf)
+                if (n < 0) break
+                output.write(buf, 0, n)
+                output.flush()
+            }
+        } catch (_: Exception) {
+        } finally {
+            channel.disconnect()
+        }
+    }
+
+    /**
+     * Handles SOCKS5 UDP ASSOCIATE (0x03) from hev-socks5-tunnel by relaying DNS queries
+     * (port 53) over SSH direct-tcpip TCP DNS (RFC 1035 2-byte length prefix).
+     */
+    private fun handleUdpAssociate(
+        controlSocket: Socket,
+        input: InputStream,
+        output: OutputStream,
+        activeSession: Session,
+        scope: CoroutineScope
+    ) {
+        val udpSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val localPort = udpSocket.localPort
+        controlSocket.soTimeout = 0
+
+        output.write(
+            byteArrayOf(
+                0x05,
+                0x00,
+                0x00,
+                0x01,
+                127,
+                0,
+                0,
+                1,
+                ((localPort ushr 8) and 0xFF).toByte(),
+                (localPort and 0xFF).toByte()
+            )
+        )
+        output.flush()
+
+        val relayJob = scope.launch(Dispatchers.IO) {
+            val buf = ByteArray(4096)
+            while (isActive && !udpSocket.isClosed && !controlSocket.isClosed) {
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    udpSocket.receive(packet)
+                    val len = packet.length
+                    if (len < 10) continue
+
+                    val data = packet.data
+                    val frag = data[2].toInt() and 0xFF
+                    if (frag != 0) continue
+
+                    val atyp = data[3].toInt() and 0xFF
+                    var offset = 4
+                    val dstHost: String = when (atyp) {
+                        0x01 -> {
+                            if (len < offset + 6) continue
+                            val ip = InetAddress.getByAddress(data.copyOfRange(offset, offset + 4)).hostAddress
+                            offset += 4
+                            ip ?: continue
+                        }
+                        0x03 -> {
+                            val dLen = data[offset].toInt() and 0xFF
+                            offset += 1
+                            if (len < offset + dLen + 2) continue
+                            val host = String(data, offset, dLen, Charsets.UTF_8)
+                            offset += dLen
+                            host
+                        }
+                        0x04 -> {
+                            if (len < offset + 18) continue
+                            val ip6 = InetAddress.getByAddress(data.copyOfRange(offset, offset + 16)).hostAddress
+                            offset += 16
+                            ip6 ?: continue
+                        }
+                        else -> continue
+                    }
+
+                    val dstPort = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+                    offset += 2
+                    val payload = data.copyOfRange(offset, len)
+                    val headerPrefix = data.copyOfRange(0, offset)
+                    val clientSockAddr = packet.socketAddress
+
+                    if (dstPort == 53 && payload.isNotEmpty()) {
+                        launch(Dispatchers.IO) {
+                            runCatching {
+                                val dnsReply = queryDnsOverSshTcp(activeSession, dstHost, 53, payload)
+                                if (dnsReply != null && dnsReply.isNotEmpty() && !udpSocket.isClosed) {
+                                    val respBytes = ByteArray(headerPrefix.size + dnsReply.size)
+                                    System.arraycopy(headerPrefix, 0, respBytes, 0, headerPrefix.size)
+                                    System.arraycopy(dnsReply, 0, respBytes, headerPrefix.size, dnsReply.size)
+                                    udpSocket.send(DatagramPacket(respBytes, respBytes.size, clientSockAddr))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        try {
+            // Per RFC 1928, UDP association stays open until the TCP control connection closes
+            val sink = ByteArray(64)
+            while (input.read(sink) >= 0) {
+                // Keepalive loop
+            }
+        } catch (_: Exception) {
+        } finally {
+            relayJob.cancel()
+            runCatching { udpSocket.close() }
+        }
+    }
+
+    private fun queryDnsOverSshTcp(
+        activeSession: Session,
+        dnsHost: String,
+        dnsPort: Int,
+        query: ByteArray
+    ): ByteArray? {
+        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        return try {
+            channel.setHost(dnsHost)
+            channel.setPort(dnsPort)
+            channel.connect(8_000)
+
+            val out = channel.outputStream
+            val input = channel.inputStream
+            val framed = ByteArray(2 + query.size)
+            framed[0] = ((query.size ushr 8) and 0xFF).toByte()
+            framed[1] = (query.size and 0xFF).toByte()
+            System.arraycopy(query, 0, framed, 2, query.size)
+            out.write(framed)
+            out.flush()
+
+            val lenBytes = ByteArray(2)
+            if (readFully(input, lenBytes) < 2) return null
+            val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
+            if (respLen <= 0 || respLen > 4096) return null
+
+            val resp = ByteArray(respLen)
+            if (readFully(input, resp) < respLen) return null
+            resp
+        } finally {
+            runCatching { channel.disconnect() }
         }
     }
 
@@ -1140,6 +1356,7 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
+import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.SlowDnsTunnel
 import com.pao.v2raynet.core.SshWebSocketTunnel
@@ -1160,14 +1377,16 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
- * Production Android VpnService implementing all 5 tunneling engines:
- * 1. VLESS, VMess, Shadowsocks, WebSocket -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
- * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808
+ * Production Android VpnService implementing all tunneling engines:
+ * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
+ * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808 (TCP + UDP DNS)
  * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (127.0.0.1:7000) -> JSch SOCKS5 :10808
- * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + hev-socks5-tunnel
- * 5. Socket Protection -> addDisallowedApplication(packageName) + explicit VpnService.protect()
+ * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + detached FD -> hev-socks5-tunnel
+ * 5. Loop Prevention -> addDisallowedApplication(packageName) for Xray-core & dnstt + explicit VpnService.protect() for SSH/UDP
  */
 class PaoVpnService : VpnService() {
 
@@ -1179,6 +1398,7 @@ class PaoVpnService : VpnService() {
     private var sshTunnel: SshWebSocketTunnel? = null
     private var slowDnsTunnel: SlowDnsTunnel? = null
 
+    private var connectJob: Job? = null
     private var statsJob: Job? = null
     private var tproxyRunning = false
 
@@ -1190,6 +1410,8 @@ class PaoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                connectJob?.cancel()
+                connectJob = null
                 stopAllTunnels(userInitiated = true)
                 return START_NOT_STICKY
             }
@@ -1225,24 +1447,29 @@ class PaoVpnService : VpnService() {
         bypassLan: Boolean,
         muxEnabled: Boolean
     ) {
+        connectJob?.cancel()
         stopAllTunnels(userInitiated = false)
         VpnRuntimeState.resetTraffic()
         VpnRuntimeState.setState(TunnelState.CONNECTING)
 
-        serviceScope.launch {
+        connectJob = serviceScope.launch {
             try {
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "Starting \${node.protocol.displayName} engine -> \${node.host}:\${node.port}"
+                    "[1/4] Establishing TUN interface (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8)..."
                 )
 
-                // Step 1: Establish TUN interface first with addDisallowedApplication(packageName)
-                // so all Xray / SSH / dnstt outbound sockets bypass the VPN interface cleanly.
+                // Step 1: Establish TUN interface with addDisallowedApplication(packageName)
+                // so all Xray-core / dnstt / JSch outbound sockets bypass the VPN interface cleanly.
                 val tunPfd = establishVpnTun(node)
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 vpnInterface = tunPfd
 
                 // Step 2: Start protocol-specific engine listening on SOCKS5 127.0.0.1:10808
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "[2/4] Starting \${node.protocol.displayName} engine -> \${node.host}:\${node.port}"
+                )
                 when (node.protocol) {
                     VpnProtocol.VLESS,
                     VpnProtocol.VMESS,
@@ -1276,18 +1503,28 @@ class PaoVpnService : VpnService() {
                     }
                 }
 
-                // Step 3: Route TUN FD <-> 127.0.0.1:10808 via hev-socks5-tunnel (JNI)
+                // Step 3: Verify SOCKS5 proxy port 127.0.0.1:10808 is accepting connections
+                waitForLocalSocksPort(
+                    ConfigGenerator.LOCAL_SOCKS_HOST,
+                    ConfigGenerator.LOCAL_SOCKS_PORT
+                )
+                VpnRuntimeState.appendLog(
+                    "INFO",
+                    "[3/4] Verified SOCKS5 listener ready on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
+
+                // Step 4: Detach TUN FD ownership to hev-socks5-tunnel (JNI)
                 startHevSocks5Tunnel(tunPfd)
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "TUN 10.0.0.2/24 routed to 127.0.0.1:\${ConfigGenerator.LOCAL_SOCKS_PORT} • Connected"
+                    "Connected • TUN 10.0.0.2/24 -> 127.0.0.1:\${ConfigGenerator.LOCAL_SOCKS_PORT} (\${node.protocol.displayName})"
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
-                // Step 4: Poll real tunnel/device TrafficStats
-                startTrafficStatsMonitor()
+                // Step 5: Poll real tunnel/device TrafficStats and verify RX/TX flow
+                startTrafficStatsMonitor(node.protocol.displayName)
             } catch (e: Exception) {
                 val fullError = buildString {
                     append(e.message ?: e.localizedMessage ?: e.toString())
@@ -1308,7 +1545,7 @@ class PaoVpnService : VpnService() {
         val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
         VpnRuntimeState.appendLog(
             "INFO",
-            "ConfigGenerator built \${node.protocol.displayName} JSON (SOCKS5 127.0.0.1:10808)"
+            "ConfigGenerator built \${node.protocol.displayName} JSON (DNS dns-out -> tcp://1.1.1.1, SOCKS5 127.0.0.1:10808)"
         )
 
         val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -1332,7 +1569,7 @@ class PaoVpnService : VpnService() {
         coreController = controller
 
         // Passing tunFd = 0 keeps Xray as a local SOCKS5 proxy on 127.0.0.1:10808
-        // while hev-socks5-tunnel drives the TUN file descriptor.
+        // while hev-socks5-tunnel drives the detached TUN file descriptor.
         try {
             controller.startLoop(configJson, 0)
         } catch (e: Exception) {
@@ -1340,6 +1577,21 @@ class PaoVpnService : VpnService() {
             VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
             throw e
         }
+    }
+
+    private suspend fun waitForLocalSocksPort(host: String, port: Int) {
+        repeat(20) {
+            val ready = runCatching {
+                Socket().use { probe ->
+                    protect(probe)
+                    probe.connect(InetSocketAddress(host, port), 250)
+                }
+                true
+            }.getOrDefault(false)
+            if (ready) return
+            delay(150L)
+        }
+        throw IllegalStateException("Local SOCKS5 proxy $host:$port did not start listening")
     }
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
@@ -1351,11 +1603,23 @@ class PaoVpnService : VpnService() {
             .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
 
-        // Crucial: Exclude this app's UID from the VPN TUN so Xray, SSH, and SlowDNS
-        // outbound sockets never loop infinitely back into tun0.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+
+        // Crucial: Exclude this app's UID from the VPN TUN so Xray-core (Go sockets),
+        // dnstt, and JSch outbound sockets never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
-        } catch (_: Exception) {
+            VpnRuntimeState.appendLog(
+                "INFO",
+                "Loop prevention: excluded $packageName from TUN routing"
+            )
+        } catch (e: Exception) {
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "addDisallowedApplication failed: \${e.message ?: e.toString()}"
+            )
         }
 
         return builder.establish()
@@ -1368,31 +1632,42 @@ class PaoVpnService : VpnService() {
             tunnel:
               name: tun0
               mtu: 1500
+              multi-queue: false
               ipv4: 10.0.0.2
             socks5:
               port: \${ConfigGenerator.LOCAL_SOCKS_PORT}
-              address: '\${ConfigGenerator.LOCAL_SOCKS_HOST}'
+              address: \${ConfigGenerator.LOCAL_SOCKS_HOST}
               udp: 'udp'
             misc:
               task-stack-size: 81920
+              log-level: warn
             """.trimIndent()
         )
 
+        // Transfer native TUN fd ownership via detachFd() to hev-socks5-tunnel
+        val detachedFd = tunPfd.detachFd()
+        vpnInterface = null
+        if (detachedFd <= 0) {
+            throw IllegalStateException("Invalid detached TUN fd: $detachedFd")
+        }
+
         VpnRuntimeState.appendLog(
             "INFO",
-            "Starting hev-socks5-tunnel (fd=\${tunPfd.fd}) -> 127.0.0.1:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+            "[4/4] Starting hev-socks5-tunnel (detachedFd=$detachedFd, \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}, udp='udp')"
         )
-        TProxyService.TProxyStartService(configFile.absolutePath, tunPfd.fd)
+        TProxyService.TProxyStartService(configFile.absolutePath, detachedFd)
         tproxyRunning = true
     }
 
-    private fun startTrafficStatsMonitor() {
+    private fun startTrafficStatsMonitor(protocolName: String) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var prevDown = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
             var prevUp = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var sessionDown = 0L
             var sessionUp = 0L
+            var loggedActiveRx = false
+            var txWithoutRxSeconds = 0
 
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
@@ -1407,6 +1682,22 @@ class PaoVpnService : VpnService() {
                     sessionDown = currDown
                     sessionUp = currUp
                     VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+
+                    if (!loggedActiveRx && sessionDown > 0L) {
+                        loggedActiveRx = true
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "Packet flow confirmed via $protocolName (TX=\${tproxyStats[0]} pkts, RX=\${tproxyStats[2]} pkts)"
+                        )
+                    } else if (sessionUp > 0L && sessionDown == 0L) {
+                        txWithoutRxSeconds++
+                        if (txWithoutRxSeconds == 6) {
+                            VpnRuntimeState.appendLog(
+                                "WARN",
+                                "TUN TX active (\${tproxyStats[0]} pkts) with 0 RX yet — verify remote server credentials, host/SNI, or port reachability"
+                            )
+                        }
+                    }
                 } else {
                     val currRx = TrafficStats.getTotalRxBytes()
                     val currTx = TrafficStats.getTotalTxBytes()
@@ -1442,6 +1733,7 @@ class PaoVpnService : VpnService() {
         slowDnsTunnel?.stop()
         slowDnsTunnel = null
 
+        // Only close vpnInterface if detachFd() was not yet handed to hev-socks5-tunnel
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -1455,11 +1747,15 @@ class PaoVpnService : VpnService() {
 
     override fun onRevoke() {
         VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        connectJob?.cancel()
+        connectJob = null
         stopAllTunnels(userInitiated = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        connectJob?.cancel()
+        connectJob = null
         stopAllTunnels(userInitiated = true)
         serviceScope.cancel()
         super.onDestroy()
@@ -1490,7 +1786,7 @@ class PaoVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("PAO V2Ray NET • $status")
             .setContentText("$serverName ($protocol)")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(launchIntent)
             .setOngoing(true)
             .build()
@@ -1581,6 +1877,7 @@ data class RemoteServerItem(
     val flow: String? = null,
     val fingerprint: String? = null,
     val shortId: String? = null,
+    val allowInsecure: Boolean = false,
     val info: String = "Protected Config",
     val pingMs: Int = 45,
     val isProtected: Boolean = true
@@ -1618,6 +1915,7 @@ data class ServerNode(
     val flow: String? = null,
     val fingerprint: String? = null,
     val shortId: String? = null,
+    val allowInsecure: Boolean = false,
     val subtitle: String,
     val pingMs: Int = 45,
     val isProtected: Boolean = true,
@@ -1843,6 +2141,7 @@ class ServerRepository(context: Context) {
                 flow = flow,
                 fingerprint = fingerprint,
                 shortId = shortId,
+                allowInsecure = allowInsecure,
                 subtitle = info.ifBlank { "\${proto.displayName} • :$port" },
                 pingMs = pingMs,
                 isProtected = isProtected,
@@ -2088,6 +2387,10 @@ class ServerRepository(context: Context) {
             val shortId = params["sid"]?.takeIf { it.isNotBlank() }
             val fingerprint = params["fp"]?.takeIf { it.isNotBlank() }
             val flow = params["flow"]?.takeIf { it.isNotBlank() }
+            val allowInsecure = params["allowInsecure"] == "1" ||
+                params["allowInsecure"].equals("true", ignoreCase = true) ||
+                params["insecure"] == "1" ||
+                params["insecure"].equals("true", ignoreCase = true)
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -2107,6 +2410,7 @@ class ServerRepository(context: Context) {
                     shortId = shortId,
                     fingerprint = fingerprint,
                     flow = flow,
+                    allowInsecure = allowInsecure,
                     transport = network,
                     security = security,
                     subtitle = "Custom Import • \${network.uppercase()} / \${security.uppercase()}",
@@ -2235,6 +2539,10 @@ class ServerRepository(context: Context) {
             val path = params["path"]?.takeIf { it.isNotBlank() }
                 ?: params["serviceName"]?.takeIf { it.isNotBlank() }
             val fp = params["fp"]?.takeIf { it.isNotBlank() }
+            val allowInsecure = params["allowInsecure"] == "1" ||
+                params["allowInsecure"].equals("true", ignoreCase = true) ||
+                params["insecure"] == "1" ||
+                params["insecure"].equals("true", ignoreCase = true)
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -2251,6 +2559,7 @@ class ServerRepository(context: Context) {
                     wsHost = wsHost,
                     path = path,
                     fingerprint = fp,
+                    allowInsecure = allowInsecure,
                     transport = network,
                     security = security,
                     subtitle = "Custom Trojan • \${network.uppercase()} / \${security.uppercase()}",
@@ -5517,6 +5826,8 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
     <application
         android:allowBackup="false"
         android:extractNativeLibs="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.PaoV2RayNet">
@@ -5717,6 +6028,174 @@ jobs:
           if-no-files-found: error
 `;
 
+export const COLORS_XML = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0B1220</color>
+</resources>
+`;
+
+export const IC_LAUNCHER_XML = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>
+`;
+
+export const IC_LAUNCHER_ROUND_XML = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
+</adaptive-icon>
+`;
+
+export const IC_LAUNCHER_BACKGROUND_XML = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Base Deep Navy Background (#0B1220) -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Soft Emerald & Cyan Ambient Radial Glow -->
+    <path android:pathData="M54,54m-48,0a48,48 0,1 1,96 0a48,48 0,1 1,-96 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="52"
+                android:gradientRadius="48"
+                android:type="radial">
+                <item
+                    android:color="#3000E676"
+                    android:offset="0.0" />
+                <item
+                    android:color="#1A00B8D4"
+                    android:offset="0.48" />
+                <item
+                    android:color="#000B1220"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle Cyber Perimeter Ring -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,14 A40,40 0 1,1 53.99,14 Z"
+        android:strokeAlpha="0.16"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="0.9" />
+</vector>
+`;
+
+export const IC_LAUNCHER_FOREGROUND_XML = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Neon Aura Behind Shield -->
+    <path
+        android:fillAlpha="0.22"
+        android:fillColor="#00E676"
+        android:pathData="M54,23.5 L78.5,33.5 V52.5 C78.5,68.8 68.1,81.3 54,86.5 C39.9,81.3 29.5,68.8 29.5,52.5 V33.5 Z" />
+
+    <!-- Outer Glowing Emerald-to-Cyan Shield Shell -->
+    <path
+        android:pathData="M54,26 L75.5,35 V52.2 C75.5,66.6 66.4,77.7 54,82.4 C41.6,77.7 32.5,66.6 32.5,52.2 V35 Z"
+        android:strokeColor="#69F0AE"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.6">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="75.5"
+                android:endY="82.4"
+                android:startX="32.5"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#00E676"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00D4A8"
+                    android:offset="0.55" />
+                <item
+                    android:color="#00B8D4"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner Dark Navy Shield Core for High-Contrast Depth -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M54,30.5 L71.2,37.8 V52.0 C71.2,63.9 63.8,73.1 54,77.2 C44.2,73.1 36.8,63.9 36.8,52.0 V37.8 Z"
+        android:strokeAlpha="0.65"
+        android:strokeColor="#00B8D4"
+        android:strokeWidth="1.1" />
+
+    <!-- Center Glowing Lightning Bolt -->
+    <path
+        android:pathData="M56.8,37.2 L44.2,54.8 H52.4 L49.6,69.8 L63.8,51.2 H55.1 Z"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="0.8">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="56"
+                android:endY="69.8"
+                android:startX="52"
+                android:startY="37.2"
+                android:type="linear">
+                <item
+                    android:color="#E8FFF5"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00E676"
+                    android:offset="0.55" />
+                <item
+                    android:color="#00B8D4"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
+`;
+
+export const IC_LAUNCHER_MONOCHROME_XML = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26 L75.5,35 V52.2 C75.5,66.6 66.4,77.7 54,82.4 C41.6,77.7 32.5,66.6 32.5,52.2 V35 Z M56.8,37.2 L44.2,54.8 H52.4 L49.6,69.8 L63.8,51.2 H55.1 Z"
+        android:fillType="evenOdd" />
+</vector>
+`;
+
+export const IC_VPN_NOTIFICATION_XML = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,2 L4,5.4 V11.2 C4,16.4 7.4,20.9 12,22.4 C16.6,20.9 20,16.4 20,11.2 V5.4 Z M13.1,6.4 L8.6,12.7 H11.6 L10.6,18 L15.6,11.4 H12.5 Z" />
+</vector>
+`;
+
 export const SAMPLE_SERVERS_JSON_STRING = JSON.stringify(
   SAMPLE_SERVERS_PAYLOAD,
   null,
@@ -5861,6 +6340,62 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     language: 'xml',
     summary: 'Base dark window theme for Compose EdgeToEdge launch.',
     content: THEMES_XML,
+  },
+  {
+    path: 'app/src/main/res/values/colors.xml',
+    name: 'colors.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Dark navy (#0B1220) adaptive launcher background color.',
+    content: COLORS_XML,
+  },
+  {
+    path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+    name: 'ic_launcher.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Adaptive launcher icon linking navy background, neon shield foreground, and monochrome layer.',
+    content: IC_LAUNCHER_XML,
+  },
+  {
+    path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
+    name: 'ic_launcher_round.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Round adaptive launcher icon linking navy background, neon shield foreground, and monochrome layer.',
+    content: IC_LAUNCHER_ROUND_XML,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_background.xml',
+    name: 'ic_launcher_background.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Dark navy (#0B1220) vector background with emerald/cyan radial glow.',
+    content: IC_LAUNCHER_BACKGROUND_XML,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_foreground.xml',
+    name: 'ic_launcher_foreground.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Glowing emerald/cyan neon shield vector with center lightning bolt.',
+    content: IC_LAUNCHER_FOREGROUND_XML,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_monochrome.xml',
+    name: 'ic_launcher_monochrome.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Monochrome shield and lightning bolt layer for Android 13+ themed icons.',
+    content: IC_LAUNCHER_MONOCHROME_XML,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_vpn_notification.xml',
+    name: 'ic_vpn_notification.xml',
+    group: 'Manifest & Resources',
+    language: 'xml',
+    summary: 'Monochrome white VPN status bar notification icon.',
+    content: IC_VPN_NOTIFICATION_XML,
   },
   {
     path: 'app/proguard-rules.pro',

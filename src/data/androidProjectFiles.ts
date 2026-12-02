@@ -388,6 +388,20 @@ object ConfigGenerator {
                 })
             }
 
+            VpnProtocol.TROJAN -> {
+                outbound.addProperty("protocol", "trojan")
+                outbound.add("settings", JsonObject().apply {
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", node.host)
+                            addProperty("port", node.port)
+                            addProperty("password", node.password ?: node.uuid.orEmpty())
+                        })
+                    })
+                })
+                outbound.add("streamSettings", buildStreamSettings(node))
+            }
+
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
                 outbound.addProperty("protocol", "freedom")
             }
@@ -406,8 +420,13 @@ object ConfigGenerator {
     private fun buildStreamSettings(node: ServerNode): JsonObject {
         val stream = JsonObject()
         val hasPath = !node.path.isNullOrBlank()
-        val isReality = !node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath
-        val useTls = node.port == 443 || node.port == 8443
+        val isReality = node.security.equals("reality", ignoreCase = true) ||
+            (!node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath && node.security.isNullOrBlank())
+        val useTls = when (node.security?.lowercase()) {
+            "tls" -> true
+            "none" -> false
+            else -> node.port == 443 || node.port == 8443 || node.protocol == VpnProtocol.TROJAN
+        }
 
         if (isReality) {
             stream.addProperty("network", "tcp")
@@ -420,7 +439,8 @@ object ConfigGenerator {
                 addProperty("shortId", "")
             })
         } else {
-            val network = if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
+            val network = node.transport?.lowercase()?.takeIf { it in listOf("tcp", "ws", "grpc") }
+                ?: if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
             stream.addProperty("network", network)
 
             if (useTls) {
@@ -443,6 +463,10 @@ object ConfigGenerator {
                     add("headers", JsonObject().apply {
                         addProperty("Host", node.sni ?: node.host)
                     })
+                })
+            } else if (network == "grpc") {
+                stream.add("grpcSettings", JsonObject().apply {
+                    addProperty("serviceName", node.path?.trimStart('/') ?: "grpc")
                 })
             }
         }
@@ -532,6 +556,7 @@ class SshWebSocketTunnel(
                     remotePort = node.port,
                     sniHost = sniHost,
                     wsPath = wsPath,
+                    customPayload = node.customPayload,
                     useTls = useTls,
                     protectSocket = protectSocket
                 )
@@ -540,11 +565,11 @@ class SshWebSocketTunnel(
             jschSession.setSocketFactory(ProtectedDirectSocketFactory(protectSocket))
         }
 
-        VpnRuntimeState.appendLog("CORE", "Connecting JSch SSH session -> \$targetHost:\$targetPort")
+        VpnRuntimeState.appendLog("CORE", "Connecting JSch SSH session -> $targetHost:$targetPort")
         jschSession.connect(18_000)
         jschSession.sendKeepAliveMsg()
         session = jschSession
-        VpnRuntimeState.appendLog("OK", "SSH session authenticated as \$username")
+        VpnRuntimeState.appendLog("OK", "SSH session authenticated as $username")
 
         startLocalSocks5Bridge(jschSession, scope)
     }
@@ -696,7 +721,7 @@ class SshWebSocketTunnel(
         override fun createSocket(host: String, port: Int): Socket {
             val socket = Socket()
             val protected = protectSocket(socket)
-            VpnRuntimeState.appendLog("INFO", "SSH socket protect()=\$protected -> \$host:\$port")
+            VpnRuntimeState.appendLog("INFO", "SSH socket protect()=$protected -> $host:$port")
             socket.connect(InetSocketAddress(host, port), 15_000)
             return socket
         }
@@ -710,6 +735,7 @@ class SshWebSocketTunnel(
         private val remotePort: Int,
         private val sniHost: String,
         private val wsPath: String,
+        private val customPayload: String?,
         private val useTls: Boolean,
         private val protectSocket: (Socket) -> Boolean
     ) : SocketFactory {
@@ -719,7 +745,7 @@ class SshWebSocketTunnel(
             val protected = protectSocket(rawSocket)
             VpnRuntimeState.appendLog(
                 "INFO",
-                "SSH-WS socket protect()=\$protected -> \$remoteHost:\$remotePort (SNI: \$sniHost)"
+                "SSH-WS socket protect()=$protected -> $remoteHost:$remotePort (SNI: $sniHost)"
             )
             rawSocket.connect(InetSocketAddress(remoteHost, remotePort), 15_000)
 
@@ -741,19 +767,34 @@ class SshWebSocketTunnel(
                 rawSocket
             }
 
-            // 3. Perform HTTP WebSocket Upgrade handshake
+            // 3. Perform HTTP WebSocket Upgrade handshake (or expand Custom Payload)
             val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
 
-            val handshake = buildString {
-                append("GET \$wsPath HTTP/1.1\\r\\n")
-                append("Host: \$sniHost\\r\\n")
-                append("Upgrade: websocket\\r\\n")
-                append("Connection: Upgrade\\r\\n")
-                append("Sec-WebSocket-Key: \$wsKey\\r\\n")
-                append("Sec-WebSocket-Version: 13\\r\\n")
-                append("User-Agent: PAO-V2Ray-NET/1.0\\r\\n")
-                append("\\r\\n")
+            val handshake = if (!customPayload.isNullOrBlank()) {
+                val expanded = customPayload
+                    .replace("[host_port]", "$remoteHost:$remotePort")
+                    .replace("[host]", remoteHost)
+                    .replace("[port]", remotePort.toString())
+                    .replace("[sni]", sniHost)
+                    .replace("[path]", wsPath)
+                    .replace("[ws_key]", wsKey)
+                    .replace("[crlf]", "\\r\\n")
+                    .replace("[lf]", "\\n")
+                    .replace("[cr]", "\\r")
+                    .replace("\\\\r\\\\n", "\\r\\n")
+                if (expanded.endsWith("\\r\\n\\r\\n")) expanded else "$expanded\\r\\n\\r\\n"
+            } else {
+                buildString {
+                    append("GET $wsPath HTTP/1.1\\r\\n")
+                    append("Host: $sniHost\\r\\n")
+                    append("Upgrade: websocket\\r\\n")
+                    append("Connection: Upgrade\\r\\n")
+                    append("Sec-WebSocket-Key: $wsKey\\r\\n")
+                    append("Sec-WebSocket-Version: 13\\r\\n")
+                    append("User-Agent: PAO-V2Ray-NET/1.0\\r\\n")
+                    append("\\r\\n")
+                }
             }
 
             val out = transportSocket.getOutputStream()
@@ -781,11 +822,11 @@ class SshWebSocketTunnel(
 
             val responseText = headerBytes.toString(Charsets.UTF_8.name())
             val statusLine = responseText.lineSequence().firstOrNull().orEmpty()
-            VpnRuntimeState.appendLog("CORE", "WS Upgrade response: \$statusLine")
+            VpnRuntimeState.appendLog("CORE", "WS Upgrade response: $statusLine")
 
             if (!statusLine.contains("101") && !statusLine.contains("200")) {
                 transportSocket.close()
-                throw IllegalStateException("WebSocket upgrade failed: \$statusLine")
+                throw IllegalStateException("WebSocket upgrade failed: $statusLine")
             }
 
             return transportSocket
@@ -1075,7 +1116,8 @@ class PaoVpnService : VpnService() {
                     VpnProtocol.VLESS,
                     VpnProtocol.VMESS,
                     VpnProtocol.SHADOWSOCKS,
-                    VpnProtocol.WEBSOCKET -> {
+                    VpnProtocol.WEBSOCKET,
+                    VpnProtocol.TROJAN -> {
                         startXrayCore(node, bypassLan, muxEnabled)
                     }
 
@@ -1144,7 +1186,7 @@ class PaoVpnService : VpnService() {
 
             override fun onEmitStatus(code: Long, message: String?): Long {
                 if (!message.isNullOrBlank()) {
-                    VpnRuntimeState.appendLog("INFO", "[XRAY:\$code] \$message")
+                    VpnRuntimeState.appendLog("INFO", "[XRAY:$code] $message")
                 }
                 return 0L
             }
@@ -1302,8 +1344,8 @@ class PaoVpnService : VpnService() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("PAO V2Ray NET • \$status")
-            .setContentText("\$serverName (\$protocol)")
+            .setContentTitle("PAO V2Ray NET • $status")
+            .setContentText("$serverName ($protocol)")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(launchIntent)
             .setOngoing(true)
@@ -1326,12 +1368,17 @@ export const SERVER_REPOSITORY_KT = `package com.pao.v2raynet.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
+import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URI
+import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 
 enum class VpnProtocol(
@@ -1344,7 +1391,8 @@ enum class VpnProtocol(
     SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS-AEAD"),
     WEBSOCKET("ws", "WebSocket (WS)", "WS-CDN"),
     SSH_WS("ssh_ws", "SSH WebSocket", "SSH-WS"),
-    SLOWDNS("slowdns", "SlowDNS", "SlowDNS");
+    SLOWDNS("slowdns", "SlowDNS", "SlowDNS"),
+    TROJAN("trojan", "Trojan", "Trojan");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol {
@@ -1370,6 +1418,9 @@ data class RemoteServerItem(
     val publicKey: String? = null,
     val dnsServer: String? = null,
     val nameserver: String? = null,
+    val customPayload: String? = null,
+    val transport: String? = null,
+    val security: String? = null,
     val info: String = "Protected Config",
     val pingMs: Int = 45,
     val isProtected: Boolean = true
@@ -1398,9 +1449,13 @@ data class ServerNode(
     val publicKey: String? = null,
     val dnsServer: String? = null,
     val nameserver: String? = null,
+    val customPayload: String? = null,
+    val transport: String? = null,
+    val security: String? = null,
     val subtitle: String,
     val pingMs: Int = 45,
-    val isProtected: Boolean = true
+    val isProtected: Boolean = true,
+    val isCustom: Boolean = false
 )
 
 data class CachedServerBundle(
@@ -1423,20 +1478,83 @@ class ServerRepository(context: Context) {
         .build()
 
     fun getServerUpdateUrl(): String {
-        return prefs.getString(KEY_UPDATE_URL, DEFAULT_GITHUB_RAW_URL) ?: DEFAULT_GITHUB_RAW_URL
+        val saved = prefs.getString(KEY_UPDATE_URL, null)
+        return if (saved.isNullOrBlank()) DEFAULT_GITHUB_RAW_URL else saved
     }
 
     fun setServerUpdateUrl(url: String) {
-        prefs.edit().putString(KEY_UPDATE_URL, url.trim()).apply()
+        val clean = url.trim().ifBlank { DEFAULT_GITHUB_RAW_URL }
+        prefs.edit().putString(KEY_UPDATE_URL, clean).apply()
     }
 
-    fun loadCachedBundle(): CachedServerBundle {
+    fun getSelectedServerId(): String? = prefs.getString(KEY_SELECTED_SERVER_ID, null)
+
+    fun setSelectedServerId(serverId: String) {
+        prefs.edit().putString(KEY_SELECTED_SERVER_ID, serverId).apply()
+    }
+
+    fun getCustomServers(): List<ServerNode> {
+        val raw = prefs.getString(KEY_CUSTOM_SERVERS_JSON, null) ?: return emptyList()
+        return try {
+            val type = object : TypeToken<List<ServerNode>>() {}.type
+            val list: List<ServerNode>? = gson.fromJson(raw, type)
+            list?.map { it.copy(isCustom = true) }.orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun persistCustomServers(customList: List<ServerNode>) {
+        val normalized = customList.map { it.copy(isCustom = true) }
+        prefs.edit().putString(KEY_CUSTOM_SERVERS_JSON, gson.toJson(normalized)).apply()
+    }
+
+    fun saveCustomServer(node: ServerNode): List<ServerNode> {
+        val existing = getCustomServers().toMutableList()
+        val entry = node.copy(isCustom = true, isProtected = false)
+        val idx = existing.indexOfFirst { it.id == entry.id }
+        if (idx >= 0) {
+            existing[idx] = entry
+        } else {
+            existing.add(0, entry)
+        }
+        persistCustomServers(existing)
+        return existing
+    }
+
+    fun deleteCustomServer(serverId: String): List<ServerNode> {
+        val updated = getCustomServers().filterNot { it.id == serverId }
+        persistCustomServers(updated)
+        return updated
+    }
+
+    fun getRemoteServersOnly(): List<ServerNode> {
         val rawJson = prefs.getString(KEY_CACHED_JSON, null)
         if (!rawJson.isNullOrBlank()) {
             try {
                 val parsed = gson.fromJson(rawJson, RemoteServerResponse::class.java)
                 if (parsed != null && parsed.servers.isNotEmpty()) {
-                    return parsed.toBundle()
+                    return parsed.toBundle().servers
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return builtInFallbackServers()
+    }
+
+    fun getMergedServers(remoteServers: List<ServerNode> = getRemoteServersOnly()): List<ServerNode> {
+        return getCustomServers() + remoteServers
+    }
+
+    fun loadCachedBundle(): CachedServerBundle {
+        val customServers = getCustomServers()
+        val rawJson = prefs.getString(KEY_CACHED_JSON, null)
+        if (!rawJson.isNullOrBlank()) {
+            try {
+                val parsed = gson.fromJson(rawJson, RemoteServerResponse::class.java)
+                if (parsed != null && parsed.servers.isNotEmpty()) {
+                    val remoteBundle = parsed.toBundle()
+                    return remoteBundle.copy(servers = customServers + remoteBundle.servers)
                 }
             } catch (_: Exception) {
             }
@@ -1444,7 +1562,7 @@ class ServerRepository(context: Context) {
         return CachedServerBundle(
             version = "v1",
             announcement = DEFAULT_ANNOUNCEMENT,
-            servers = builtInFallbackServers(),
+            servers = customServers + builtInFallbackServers(),
             updatedAt = "Built-in"
         )
     }
@@ -1483,7 +1601,10 @@ class ServerRepository(context: Context) {
                     }
 
                     prefs.edit().putString(KEY_CACHED_JSON, body).apply()
-                    Result.success(parsed.toBundle())
+                    val remoteBundle = parsed.toBundle()
+                    Result.success(
+                        remoteBundle.copy(servers = getCustomServers() + remoteBundle.servers)
+                    )
                 }
             } catch (e: Exception) {
                 Result.failure(e)
@@ -1495,7 +1616,7 @@ class ServerRepository(context: Context) {
             val proto = VpnProtocol.fromJsonKey(item.protocol)
             val code = item.countryCode.ifBlank { "th" }.lowercase()
             ServerNode(
-                id = item.id ?: "\${proto.jsonKey}-\$code-\$idx",
+                id = item.id ?: "\${proto.jsonKey}-$code-$idx",
                 name = item.name,
                 countryCode = code,
                 countryName = item.countryName ?: code.uppercase(),
@@ -1509,9 +1630,13 @@ class ServerRepository(context: Context) {
                 publicKey = item.publicKey,
                 dnsServer = item.dnsServer,
                 nameserver = item.nameserver,
+                customPayload = item.customPayload,
+                transport = item.transport,
+                security = item.security,
                 subtitle = item.info,
                 pingMs = item.pingMs,
-                isProtected = item.isProtected
+                isProtected = item.isProtected,
+                isCustom = false
             )
         }
         return CachedServerBundle(
@@ -1525,12 +1650,257 @@ class ServerRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "pao_v2ray_prefs"
         private const val KEY_CACHED_JSON = "cached_servers_json"
+        private const val KEY_CUSTOM_SERVERS_JSON = "custom_servers_json"
         private const val KEY_UPDATE_URL = "server_update_url"
+        private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
 
         const val DEFAULT_GITHUB_RAW_URL =
-            "https://raw.githubusercontent.com/YOUR_USERNAME/pao-vpn-servers/main/servers.json"
+            "https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json"
         const val DEFAULT_ANNOUNCEMENT =
             "V2Ray & SSH Server အသစ်များ Update လုပ်ပြီးပါပြီ"
+
+        fun parseShareUri(rawInput: String): Result<ServerNode> {
+            val raw = rawInput.trim()
+            if (raw.isBlank()) {
+                return Result.failure(IllegalArgumentException("Clipboard / URI is empty"))
+            }
+
+            return try {
+                when {
+                    raw.startsWith("vless://", ignoreCase = true) -> parseVlessUri(raw)
+                    raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
+                    raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
+                    raw.startsWith("trojan://", ignoreCase = true) -> parseTrojanUri(raw)
+                    else -> Result.failure(
+                        IllegalArgumentException("Unsupported URI scheme. Use vless://, vmess://, ss://, or trojan://")
+                    )
+                }
+            } catch (e: Exception) {
+                Result.failure(
+                    IllegalArgumentException(e.localizedMessage ?: "Failed to parse configuration URI")
+                )
+            }
+        }
+
+        private fun parseVlessUri(raw: String): Result<ServerNode> {
+            val uri = URI(raw)
+            val host = uri.host ?: throw IllegalArgumentException("Missing host in vless:// URI")
+            val port = if (uri.port > 0) uri.port else 443
+            val uuid = uri.userInfo?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing UUID in vless:// URI")
+            val params = parseQueryParams(uri.rawQuery)
+            val remark = decodeFragment(uri.rawFragment) ?: "VLESS $host"
+            val network = params["type"]?.lowercase() ?: "tcp"
+            val security = params["security"]?.lowercase() ?: if (port == 443 || port == 8443) "tls" else "none"
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
+            val path = params["path"]?.takeIf { it.isNotBlank() } ?: params["serviceName"]?.takeIf { it.isNotBlank() }
+            val pubKey = params["pbk"]?.takeIf { it.isNotBlank() }
+            val country = inferCountryCode(remark, host)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = if (network == "ws" && security == "none") VpnProtocol.WEBSOCKET else VpnProtocol.VLESS,
+                    host = host,
+                    port = port,
+                    uuid = uuid,
+                    sni = sni,
+                    path = path,
+                    publicKey = pubKey,
+                    transport = network,
+                    security = security,
+                    subtitle = "Custom Import • \${network.uppercase()} / \${security.uppercase()}",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseVmessUri(raw: String): Result<ServerNode> {
+            val encoded = raw.substringAfter("://").trim()
+            val decodedJson = decodeBase64Flexible(encoded)
+            val obj = JsonParser.parseString(decodedJson).asJsonObject
+
+            val host = obj.get("add")?.asString?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing 'add' host in vmess:// JSON")
+            val port = obj.get("port")?.asString?.toIntOrNull()
+                ?: obj.get("port")?.asInt
+                ?: 443
+            val uuid = obj.get("id")?.asString?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing 'id' UUID in vmess:// JSON")
+            val remark = obj.get("ps")?.asString?.takeIf { it.isNotBlank() } ?: "VMess $host"
+            val network = obj.get("net")?.asString?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+            val tlsFlag = obj.get("tls")?.asString?.lowercase().orEmpty()
+            val security = if (tlsFlag == "tls" || tlsFlag == "1") "tls" else "none"
+            val sni = obj.get("sni")?.asString?.takeIf { it.isNotBlank() }
+                ?: obj.get("host")?.asString?.takeIf { it.isNotBlank() }
+            val path = obj.get("path")?.asString?.takeIf { it.isNotBlank() }
+            val country = inferCountryCode(remark, host)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.VMESS,
+                    host = host,
+                    port = port,
+                    uuid = uuid,
+                    sni = sni,
+                    path = path,
+                    transport = network,
+                    security = security,
+                    subtitle = "Custom VMess • \${network.uppercase()} / \${security.uppercase()}",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseShadowsocksUri(raw: String): Result<ServerNode> {
+            val withoutScheme = raw.substringAfter("://")
+            val fragmentSplit = withoutScheme.split("#", limit = 2)
+            val remark = fragmentSplit.getOrNull(1)?.let { urlDecode(it) }?.takeIf { it.isNotBlank() }
+            val mainPart = fragmentSplit[0].substringBefore("?")
+
+            val (methodAndPass, hostPort) = if (mainPart.contains("@")) {
+                val atParts = mainPart.split("@", limit = 2)
+                val credRaw = if (atParts[0].contains(":")) {
+                    atParts[0]
+                } else {
+                    decodeBase64Flexible(atParts[0])
+                }
+                credRaw to atParts[1]
+            } else {
+                val decoded = decodeBase64Flexible(mainPart)
+                val atParts = decoded.split("@", limit = 2)
+                if (atParts.size != 2) {
+                    throw IllegalArgumentException("Invalid ss:// URI format")
+                }
+                atParts[0] to atParts[1]
+            }
+
+            val lastColon = hostPort.lastIndexOf(':')
+            if (lastColon <= 0) throw IllegalArgumentException("Missing port in ss:// URI")
+            val host = hostPort.substring(0, lastColon).trim('[', ']')
+            val port = hostPort.substring(lastColon + 1).toIntOrNull()
+                ?: throw IllegalArgumentException("Invalid port in ss:// URI")
+            val finalRemark = remark ?: "SS $host"
+            val country = inferCountryCode(finalRemark, host)
+            val method = methodAndPass.substringBefore(":", "aes-256-gcm")
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = finalRemark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.SHADOWSOCKS,
+                    host = host,
+                    port = port,
+                    password = methodAndPass,
+                    subtitle = "Custom Shadowsocks • $method",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseTrojanUri(raw: String): Result<ServerNode> {
+            val uri = URI(raw)
+            val host = uri.host ?: throw IllegalArgumentException("Missing host in trojan:// URI")
+            val port = if (uri.port > 0) uri.port else 443
+            val password = uri.userInfo?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing password in trojan:// URI")
+            val params = parseQueryParams(uri.rawQuery)
+            val remark = decodeFragment(uri.rawFragment) ?: "Trojan $host"
+            val network = params["type"]?.lowercase() ?: "tcp"
+            val security = params["security"]?.lowercase() ?: "tls"
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
+            val path = params["path"]?.takeIf { it.isNotBlank() }
+            val country = inferCountryCode(remark, host)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.TROJAN,
+                    host = host,
+                    port = port,
+                    password = password,
+                    sni = sni,
+                    path = path,
+                    transport = network,
+                    security = security,
+                    subtitle = "Custom Trojan • \${network.uppercase()} / \${security.uppercase()}",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+            if (rawQuery.isNullOrBlank()) return emptyMap()
+            return rawQuery.split("&")
+                .mapNotNull { pair ->
+                    val idx = pair.indexOf('=')
+                    if (idx <= 0) null
+                    else urlDecode(pair.substring(0, idx)) to urlDecode(pair.substring(idx + 1))
+                }
+                .toMap()
+        }
+
+        private fun decodeFragment(rawFragment: String?): String? {
+            if (rawFragment.isNullOrBlank()) return null
+            return urlDecode(rawFragment).trim().takeIf { it.isNotBlank() }
+        }
+
+        private fun urlDecode(value: String): String {
+            return try {
+                URLDecoder.decode(value, "UTF-8")
+            } catch (_: Exception) {
+                value
+            }
+        }
+
+        private fun decodeBase64Flexible(input: String): String {
+            val clean = input.trim().replace("-", "+").replace("_", "/")
+            val padded = when (clean.length % 4) {
+                2 -> "$clean=="
+                3 -> "$clean="
+                else -> clean
+            }
+            return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+        }
+
+        private fun inferCountryCode(name: String, host: String): String {
+            val combined = "$name $host".lowercase()
+            return when {
+                combined.contains("sg") || combined.contains("singapore") -> "sg"
+                combined.contains("th") || combined.contains("thailand") || combined.contains("bkk") -> "th"
+                combined.contains("jp") || combined.contains("japan") || combined.contains("tokyo") -> "jp"
+                combined.contains("id") || combined.contains("indonesia") || combined.contains("jakarta") -> "id"
+                combined.contains("us") || combined.contains("usa") || combined.contains("america") -> "us"
+                combined.contains("kr") || combined.contains("korea") || combined.contains("seoul") -> "kr"
+                combined.contains("uk") || combined.contains("gb") || combined.contains("london") -> "gb"
+                combined.contains("de") || combined.contains("germany") || combined.contains("frankfurt") -> "de"
+                combined.contains("hk") || combined.contains("hongkong") -> "hk"
+                combined.contains("tw") || combined.contains("taiwan") -> "tw"
+                combined.contains("my") || combined.contains("malaysia") -> "my"
+                combined.contains("vn") || combined.contains("vietnam") -> "vn"
+                else -> "sg"
+            }
+        }
 
         fun builtInFallbackServers(): List<ServerNode> = listOf(
             ServerNode(
@@ -1674,16 +2044,22 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -1705,6 +2081,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -1734,9 +2111,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -1823,7 +2202,13 @@ fun PaoV2RayApp() {
     val logs by VpnRuntimeState.logs.collectAsState()
 
     var servers by remember { mutableStateOf(initialBundle.servers) }
-    var selectedServer by remember { mutableStateOf(initialBundle.servers.first()) }
+    var selectedServer by remember {
+        val savedId = repository.getSelectedServerId()
+        mutableStateOf(
+            initialBundle.servers.firstOrNull { it.id == savedId }
+                ?: initialBundle.servers.first()
+        )
+    }
     var announcementVersion by remember { mutableStateOf(initialBundle.version) }
     var announcementText by remember { mutableStateOf(initialBundle.announcement) }
     var serverUpdateUrl by remember { mutableStateOf(repository.getServerUpdateUrl()) }
@@ -1834,7 +2219,10 @@ fun PaoV2RayApp() {
 
     var isLogExpanded by remember { mutableStateOf(false) }
     var showServerSheet by remember { mutableStateOf(false) }
-    var showImportDialog by remember { mutableStateOf(false) }
+    var showCustomServerDialog by remember { mutableStateOf(false) }
+    var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = URI, 1 = Manual
+    var editingCustomServer by remember { mutableStateOf<ServerNode?>(null) }
+    var showServerUpdateUrlDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showTelegramDialog by remember { mutableStateOf(false) }
@@ -1880,24 +2268,25 @@ fun PaoV2RayApp() {
         scope.launch {
             isUpdatingServers = true
             updateStatusMessage = "Fetching servers.json from GitHub..."
-            VpnRuntimeState.appendLog("INFO", "Fetching online server update: \$urlToFetch")
+            VpnRuntimeState.appendLog("INFO", "Fetching online server update: $urlToFetch")
 
             val result = repository.fetchOnlineServers(urlToFetch)
             result.onSuccess { bundle ->
                 repository.setServerUpdateUrl(urlToFetch)
-                serverUpdateUrl = urlToFetch
+                serverUpdateUrl = repository.getServerUpdateUrl()
                 servers = bundle.servers
                 announcementVersion = bundle.version
                 announcementText = bundle.announcement
                 val matching = bundle.servers.firstOrNull { it.id == selectedServer.id }
                 selectedServer = matching ?: bundle.servers.first()
+                repository.setSelectedServerId(selectedServer.id)
                 updateStatusMessage = "Updated \${bundle.servers.size} servers (\${bundle.version})"
                 VpnRuntimeState.appendLog("OK", "Online update applied: \${bundle.servers.size} nodes (\${bundle.version})")
             }.onFailure { err ->
                 val reason = err.localizedMessage ?: "Network unavailable"
-                updateStatusMessage = "Offline mode active • \$reason"
+                updateStatusMessage = "Offline mode active • $reason"
                 if (!silentOnFailure) {
-                    VpnRuntimeState.appendLog("WARN", "Server update failed (\$reason) — using local cache")
+                    VpnRuntimeState.appendLog("WARN", "Server update failed ($reason) — using local cache")
                 }
             }
             isUpdatingServers = false
@@ -1928,7 +2317,17 @@ fun PaoV2RayApp() {
         containerColor = BgDeep,
         topBar = {
             TopHeaderBar(
-                onImportConfig = { showImportDialog = true },
+                onAddCustomServer = {
+                    editingCustomServer = null
+                    customDialogInitialTab = 1
+                    showCustomServerDialog = true
+                },
+                onImportConfig = {
+                    editingCustomServer = null
+                    customDialogInitialTab = 0
+                    showCustomServerDialog = true
+                },
+                onServerUpdateUrl = { showServerUpdateUrlDialog = true },
                 onSplitTunneling = { showSplitTunnelDialog = true },
                 onSettings = { showSettingsDialog = true }
             )
@@ -2016,8 +2415,34 @@ fun PaoV2RayApp() {
             servers = servers,
             selectedServer = selectedServer,
             onDismiss = { showServerSheet = false },
+            onAddServer = {
+                showServerSheet = false
+                editingCustomServer = null
+                customDialogInitialTab = 1
+                showCustomServerDialog = true
+            },
+            onEditCustomServer = { node ->
+                showServerSheet = false
+                editingCustomServer = node
+                customDialogInitialTab = 1
+                showCustomServerDialog = true
+            },
+            onDeleteCustomServer = { node ->
+                repository.deleteCustomServer(node.id)
+                val merged = repository.getMergedServers()
+                servers = merged
+                if (selectedServer.id == node.id) {
+                    if (tunnelState != TunnelState.DISCONNECTED) {
+                        stopVpnService()
+                    }
+                    selectedServer = merged.first()
+                    repository.setSelectedServerId(selectedServer.id)
+                }
+                VpnRuntimeState.appendLog("WARN", "Deleted custom server: \${node.name}")
+            },
             onSelectServer = { node ->
                 selectedServer = node
+                repository.setSelectedServerId(node.id)
                 showServerSheet = false
                 VpnRuntimeState.appendLog(
                     "INFO",
@@ -2030,33 +2455,44 @@ fun PaoV2RayApp() {
         )
     }
 
-    if (showImportDialog) {
-        ImportConfigDialog(
-            onDismiss = { showImportDialog = false },
-            onImport = { uri ->
-                val custom = ServerNode(
-                    id = "custom-\${System.currentTimeMillis()}",
-                    name = "Imported Custom Node",
-                    countryCode = "sg",
-                    countryName = "Custom",
-                    protocol = when {
-                        uri.startsWith("vmess://", true) -> VpnProtocol.VMESS
-                        uri.startsWith("ss://", true) -> VpnProtocol.SHADOWSOCKS
-                        uri.startsWith("ssh://", true) -> VpnProtocol.SSH_WS
-                        else -> VpnProtocol.VLESS
-                    },
-                    host = "custom.paov2ray.net",
-                    port = 443,
-                    uuid = "imported-config",
-                    subtitle = "Imported URI • Custom Config",
-                    pingMs = 45,
-                    isProtected = false
+    if (showCustomServerDialog) {
+        CustomServerDialog(
+            initialTab = customDialogInitialTab,
+            editingNode = editingCustomServer,
+            onDismiss = {
+                showCustomServerDialog = false
+                editingCustomServer = null
+            },
+            onSaveServer = { node ->
+                repository.saveCustomServer(node)
+                val merged = repository.getMergedServers()
+                servers = merged
+                selectedServer = merged.firstOrNull { it.id == node.id } ?: node
+                repository.setSelectedServerId(selectedServer.id)
+                showCustomServerDialog = false
+                editingCustomServer = null
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Saved custom \${selectedServer.protocol.displayName} server: \${selectedServer.name}"
                 )
-                servers = listOf(custom) + servers
-                selectedServer = custom
-                showImportDialog = false
-                VpnRuntimeState.appendLog("OK", "Imported custom profile (\${custom.protocol.displayName})")
             }
+        )
+    }
+
+    if (showServerUpdateUrlDialog) {
+        OnlineUpdateDialog(
+            title = "Server Update URL",
+            currentUrl = serverUpdateUrl,
+            isUpdating = isUpdatingServers,
+            statusMessage = updateStatusMessage,
+            nodeCount = servers.size,
+            onSaveUrlOnly = { newUrl ->
+                repository.setServerUpdateUrl(newUrl)
+                serverUpdateUrl = repository.getServerUpdateUrl()
+                VpnRuntimeState.appendLog("INFO", "Saved Server Update URL")
+            },
+            onFetchNow = { customUrl -> performOnlineServerUpdate(customUrl) },
+            onDismiss = { showServerUpdateUrlDialog = false }
         )
     }
 
@@ -2067,14 +2503,17 @@ fun PaoV2RayApp() {
     if (showSettingsDialog) {
         SettingsDialog(
             updateUrl = serverUpdateUrl,
+            isUpdating = isUpdatingServers,
+            updateStatusMessage = updateStatusMessage,
             bypassLan = bypassLan,
             muxEnabled = muxEnabled,
             wakeLockEnabled = wakeLockEnabled,
             onUpdateUrlSave = { newUrl ->
                 repository.setServerUpdateUrl(newUrl)
-                serverUpdateUrl = newUrl
-                VpnRuntimeState.appendLog("INFO", "Updated server feed URL")
+                serverUpdateUrl = repository.getServerUpdateUrl()
+                VpnRuntimeState.appendLog("INFO", "Saved Server Update URL")
             },
+            onUpdateNow = { customUrl -> performOnlineServerUpdate(customUrl) },
             onBypassLanChange = { bypassLan = it },
             onMuxChange = { muxEnabled = it },
             onWakeLockChange = { wakeLockEnabled = it },
@@ -2108,10 +2547,15 @@ fun PaoV2RayApp() {
 
     if (showUpdateDialog) {
         OnlineUpdateDialog(
+            title = "Online Server Update",
             currentUrl = serverUpdateUrl,
             isUpdating = isUpdatingServers,
             statusMessage = updateStatusMessage,
             nodeCount = servers.size,
+            onSaveUrlOnly = { newUrl ->
+                repository.setServerUpdateUrl(newUrl)
+                serverUpdateUrl = repository.getServerUpdateUrl()
+            },
             onFetchNow = { customUrl -> performOnlineServerUpdate(customUrl) },
             onDismiss = {
                 showUpdateDialog = false
@@ -2123,7 +2567,9 @@ fun PaoV2RayApp() {
 
 @Composable
 fun TopHeaderBar(
+    onAddCustomServer: () -> Unit,
     onImportConfig: () -> Unit,
+    onServerUpdateUrl: () -> Unit,
     onSplitTunneling: () -> Unit,
     onSettings: () -> Unit
 ) {
@@ -2212,13 +2658,33 @@ fun TopHeaderBar(
                 containerColor = CardElevated
             ) {
                 DropdownMenuItem(
-                    text = { Text("Import Config", color = TextPrimary) },
+                    text = { Text("Add Custom Server", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Add, contentDescription = null, tint = NeonGreen)
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onAddCustomServer()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Import URI Config", color = TextPrimary) },
                     leadingIcon = {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = CyanBadge)
                     },
                     onClick = {
                         menuExpanded = false
                         onImportConfig()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Server Update URL", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Link, contentDescription = null, tint = CyanBadge)
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onServerUpdateUrl()
                     }
                 )
                 DropdownMenuItem(
@@ -2712,7 +3178,7 @@ fun ExpandableConnectionLogBar(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "\$statusText • Connection Log (\${logs.size})",
+                        text = "$statusText • Connection Log (\${logs.size})",
                         color = TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2885,6 +3351,9 @@ fun ServerSelectionBottomSheet(
     servers: List<ServerNode>,
     selectedServer: ServerNode,
     onDismiss: () -> Unit,
+    onAddServer: () -> Unit,
+    onEditCustomServer: (ServerNode) -> Unit,
+    onDeleteCustomServer: (ServerNode) -> Unit,
     onSelectServer: (ServerNode) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -2906,17 +3375,55 @@ fun ServerSelectionBottomSheet(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
-            Text(
-                text = "Select Server Node",
-                color = TextPrimary,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "VLESS • VMess • Shadowsocks • WebSocket • SSH-WS • SlowDNS",
-                color = TextSecondary,
-                fontSize = 12.sp
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Select Server Node",
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "VLESS • VMess • Shadowsocks • SSH-WS • SlowDNS",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = onAddServer),
+                    shape = RoundedCornerShape(12.dp),
+                    color = NeonGreen.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add Custom Server",
+                            tint = NeonGreen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Add",
+                            color = NeonGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -2988,7 +3495,10 @@ fun ServerSelectionBottomSheet(
                                         text = node.name,
                                         color = TextPrimary,
                                         fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (node.isProtected) {
                                         Spacer(modifier = Modifier.width(6.dp))
@@ -2997,6 +3507,14 @@ fun ServerSelectionBottomSheet(
                                             contentDescription = null,
                                             tint = LockBlue,
                                             modifier = Modifier.size(13.dp)
+                                        )
+                                    } else if (node.isCustom) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "CUSTOM",
+                                            color = NeonGreen,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold
                                         )
                                     }
                                 }
@@ -3008,9 +3526,9 @@ fun ServerSelectionBottomSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 val detailLine = buildString {
-                                    append(node.host)
-                                    node.sni?.let { append(" • SNI: \$it") }
-                                    node.nameserver?.let { append(" • NS: \$it") }
+                                    append(node.host.ifBlank { node.nameserver ?: "slowdns" })
+                                    node.sni?.let { append(" • SNI: $it") }
+                                    node.nameserver?.let { append(" • NS: $it") }
                                 }
                                 Text(
                                     text = detailLine,
@@ -3039,14 +3557,39 @@ fun ServerSelectionBottomSheet(
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "\${node.pingMs} ms",
-                                        color = if (node.pingMs < 80) NeonGreen else ConnectingYellow,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace
-                                    )
+                                    if (node.isCustom) {
+                                        IconButton(
+                                            onClick = { onEditCustomServer(node) },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Edit,
+                                                contentDescription = "Edit Custom Server",
+                                                tint = CyanBadge,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onDeleteCustomServer(node) },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = "Delete Custom Server",
+                                                tint = DisconnectedRed,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "\${node.pingMs} ms",
+                                            color = if (node.pingMs < 80) NeonGreen else ConnectingYellow,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
                                     if (isSelected) {
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
                                         Icon(
                                             imageVector = Icons.Rounded.CheckCircle,
                                             contentDescription = "Selected",
@@ -3090,25 +3633,28 @@ private fun FilterChipButton(
 
 @Composable
 fun OnlineUpdateDialog(
+    title: String = "Online Server Update",
     currentUrl: String,
     isUpdating: Boolean,
     statusMessage: String?,
     nodeCount: Int,
+    onSaveUrlOnly: (String) -> Unit,
     onFetchNow: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var urlInput by remember { mutableStateOf(currentUrl) }
+    val clipboard = LocalClipboardManager.current
+    var urlInput by remember(currentUrl) { mutableStateOf(currentUrl) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CardSurface,
         titleContentColor = TextPrimary,
         textContentColor = TextSecondary,
-        title = { Text("Online Server Update", fontWeight = FontWeight.Bold) },
+        title = { Text(title, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Fetch remote servers.json from your GitHub Raw URL and cache offline in SharedPreferences.",
+                    text = "Paste or edit your GitHub Raw servers.json URL. Custom added servers stay preserved on update.",
                     fontSize = 12.sp
                 )
                 OutlinedTextField(
@@ -3124,6 +3670,37 @@ fun OnlineUpdateDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val clip = clipboard.getText()?.text?.trim()
+                            if (!clip.isNullOrBlank()) {
+                                urlInput = clip
+                            }
+                        },
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = null,
+                            tint = CyanBadge,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Paste URL", color = TextPrimary, fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { urlInput = ServerRepository.DEFAULT_GITHUB_RAW_URL },
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Reset Default", color = TextSecondary, fontSize = 11.sp)
+                    }
+                }
                 if (isUpdating) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -3138,7 +3715,7 @@ fun OnlineUpdateDialog(
                     }
                 } else {
                     Text(
-                        text = statusMessage ?: "Cached nodes available offline: \$nodeCount",
+                        text = statusMessage ?: "Total available nodes: $nodeCount",
                         color = CyanBadge,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace
@@ -3147,12 +3724,26 @@ fun OnlineUpdateDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = { onFetchNow(urlInput) },
-                enabled = !isUpdating,
-                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
-            ) {
-                Text("Update Now", fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        onSaveUrlOnly(urlInput)
+                        onDismiss()
+                    },
+                    enabled = !isUpdating
+                ) {
+                    Text("Save URL", color = CyanBadge, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = {
+                        onSaveUrlOnly(urlInput)
+                        onFetchNow(urlInput)
+                    },
+                    enabled = !isUpdating,
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+                ) {
+                    Text("Update Now", fontWeight = FontWeight.Bold)
+                }
             }
         },
         dismissButton = {
@@ -3164,46 +3755,553 @@ fun OnlineUpdateDialog(
 }
 
 @Composable
-fun ImportConfigDialog(
+fun CustomServerDialog(
+    initialTab: Int = 1,
+    editingNode: ServerNode? = null,
     onDismiss: () -> Unit,
-    onImport: (String) -> Unit
+    onSaveServer: (ServerNode) -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
+    var activeModeTab by remember(editingNode) {
+        mutableStateOf(if (editingNode != null) 1 else initialTab)
+    }
+
+    // Clipboard URI tab state
     var uriText by remember { mutableStateOf("") }
+    var formError by remember { mutableStateOf<String?>(null) }
+
+    // Manual form protocol list: the 5 requested protocols (+ Trojan if editing imported Trojan)
+    val availableProtocols = remember(editingNode) {
+        val base = listOf(
+            VpnProtocol.VLESS,
+            VpnProtocol.VMESS,
+            VpnProtocol.SHADOWSOCKS,
+            VpnProtocol.SSH_WS,
+            VpnProtocol.SLOWDNS
+        )
+        if (editingNode?.protocol == VpnProtocol.TROJAN) base + VpnProtocol.TROJAN else base
+    }
+
+    var protocol by remember(editingNode) {
+        mutableStateOf(
+            when (editingNode?.protocol) {
+                VpnProtocol.WEBSOCKET -> VpnProtocol.VLESS
+                null -> VpnProtocol.VLESS
+                else -> editingNode.protocol
+            }
+        )
+    }
+    var name by remember(editingNode) { mutableStateOf(editingNode?.name ?: "") }
+    var countryCode by remember(editingNode) { mutableStateOf(editingNode?.countryCode ?: "sg") }
+    var host by remember(editingNode) { mutableStateOf(editingNode?.host ?: "") }
+    var portText by remember(editingNode) {
+        mutableStateOf((editingNode?.port ?: 443).toString())
+    }
+    var uuid by remember(editingNode) { mutableStateOf(editingNode?.uuid ?: "") }
+
+    // VLESS / VMess transport + TLS/Reality
+    var transport by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.transport ?: if (editingNode?.protocol == VpnProtocol.WEBSOCKET) "ws" else "ws"
+        )
+    }
+    var security by remember(editingNode) {
+        mutableStateOf(editingNode?.security ?: "tls")
+    }
+    var sni by remember(editingNode) { mutableStateOf(editingNode?.sni ?: "") }
+    var wsPath by remember(editingNode) { mutableStateOf(editingNode?.path ?: "/") }
+    var publicKey by remember(editingNode) { mutableStateOf(editingNode?.publicKey ?: "") }
+
+    // Shadowsocks method + password
+    val ssInitialParts = remember(editingNode) {
+        val raw = editingNode?.password.orEmpty()
+        if (raw.contains(":")) raw.split(":", limit = 2) else listOf("aes-256-gcm", raw)
+    }
+    var ssMethod by remember(editingNode) { mutableStateOf(ssInitialParts[0]) }
+    var ssPassword by remember(editingNode) { mutableStateOf(ssInitialParts.getOrElse(1) { "" }) }
+
+    // SSH WebSocket & SlowDNS credentials
+    val sshInitialParts = remember(editingNode) {
+        val raw = editingNode?.password.orEmpty()
+        if (raw.contains(":")) raw.split(":", limit = 2) else listOf("", raw)
+    }
+    var sshUsername by remember(editingNode) { mutableStateOf(sshInitialParts[0]) }
+    var sshPassword by remember(editingNode) { mutableStateOf(sshInitialParts.getOrElse(1) { "" }) }
+    var customPayload by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.customPayload
+                ?: "GET [path] HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+        )
+    }
+    var dnsServer by remember(editingNode) { mutableStateOf(editingNode?.dnsServer ?: "1.1.1.1:53") }
+    var nameserver by remember(editingNode) { mutableStateOf(editingNode?.nameserver ?: "") }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = NeonGreen,
+        unfocusedBorderColor = BorderSubtle,
+        focusedTextColor = TextPrimary,
+        unfocusedTextColor = TextPrimary
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CardSurface,
         titleContentColor = TextPrimary,
         textContentColor = TextSecondary,
-        title = { Text("Import V2Ray / SSH Config", fontWeight = FontWeight.Bold) },
+        title = {
+            Text(
+                text = if (editingNode != null) "Edit Custom Server" else "Add / Import Server",
+                fontWeight = FontWeight.Bold
+            )
+        },
         text = {
-            Column {
-                Text(
-                    text = "Paste a vless://, vmess://, ss://, or ssh:// URI below.",
-                    fontSize = 12.sp
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = uriText,
-                    onValueChange = { uriText = it },
-                    placeholder = { Text("vless://uuid@host:443?...", color = TextMuted) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonGreen,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (editingNode == null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChipButton(
+                            label = "Clipboard URI",
+                            selected = activeModeTab == 0,
+                            onClick = {
+                                activeModeTab = 0
+                                formError = null
+                            }
+                        )
+                        FilterChipButton(
+                            label = "Manual Form",
+                            selected = activeModeTab == 1,
+                            onClick = {
+                                activeModeTab = 1
+                                formError = null
+                            }
+                        )
+                    }
+                }
+
+                if (activeModeTab == 0) {
+                    Text(
+                        text = "Paste a vless://, vmess://, ss://, or trojan:// share link from your clipboard.",
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = uriText,
+                        onValueChange = {
+                            uriText = it
+                            formError = null
+                        },
+                        placeholder = {
+                            Text("vless://uuid@host:443?type=ws&security=tls#Node", color = TextMuted, fontSize = 11.sp)
+                        },
+                        colors = fieldColors,
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val clip = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clip.isBlank()) {
+                                formError = "Clipboard is empty"
+                            } else {
+                                uriText = clip
+                                formError = null
+                            }
+                        },
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = null,
+                            tint = CyanBadge,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Paste from Clipboard", color = TextPrimary, fontSize = 12.sp)
+                    }
+                } else {
+                    Text("Protocol", fontSize = 11.sp, color = CyanBadge, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        availableProtocols.forEach { p ->
+                            FilterChipButton(
+                                label = p.shortBadge,
+                                selected = protocol == p,
+                                onClick = {
+                                    protocol = p
+                                    formError = null
+                                    if (editingNode == null) {
+                                        portText = when (p) {
+                                            VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.TROJAN -> "443"
+                                            VpnProtocol.SHADOWSOCKS -> "8388"
+                                            VpnProtocol.SSH_WS -> "80"
+                                            VpnProtocol.SLOWDNS -> "5300"
+                                            VpnProtocol.WEBSOCKET -> "80"
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Server Name", color = TextSecondary, fontSize = 11.sp) },
+                        placeholder = { Text("My Custom Server", color = TextMuted, fontSize = 11.sp) },
+                        colors = fieldColors,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it },
+                            label = {
+                                Text(
+                                    if (protocol == VpnProtocol.SLOWDNS) "SSH Host (optional)" else "Host / IP",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            },
+                            colors = fieldColors,
+                            singleLine = true,
+                            modifier = Modifier.weight(1.7f)
+                        )
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = fieldColors,
+                            singleLine = true,
+                            modifier = Modifier.weight(0.9f)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = countryCode,
+                        onValueChange = { countryCode = it.take(2).lowercase() },
+                        label = { Text("Country Code (sg, th, jp, us, id)", color = TextSecondary, fontSize = 11.sp) },
+                        colors = fieldColors,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    when (protocol) {
+                        VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET -> {
+                            OutlinedTextField(
+                                value = uuid,
+                                onValueChange = { uuid = it },
+                                label = { Text("UUID", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("ws", "tcp", "grpc").forEach { net ->
+                                    FilterChipButton(
+                                        label = net.uppercase(),
+                                        selected = transport == net,
+                                        onClick = { transport = net }
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val secOptions = if (protocol == VpnProtocol.VMESS) {
+                                    listOf("tls", "none")
+                                } else {
+                                    listOf("tls", "reality", "none")
+                                }
+                                secOptions.forEach { sec ->
+                                    FilterChipButton(
+                                        label = sec.uppercase(),
+                                        selected = security == sec,
+                                        onClick = { security = sec }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = sni,
+                                onValueChange = { sni = it },
+                                label = { Text("SNI / Host Header", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (transport == "ws" || transport == "grpc") {
+                                OutlinedTextField(
+                                    value = wsPath,
+                                    onValueChange = { wsPath = it },
+                                    label = { Text("WS Path / gRPC Service", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            if (security == "reality") {
+                                OutlinedTextField(
+                                    value = publicKey,
+                                    onValueChange = { publicKey = it },
+                                    label = { Text("Reality Public Key (pbk)", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+
+                        VpnProtocol.SHADOWSOCKS -> {
+                            Text("Cipher Method", fontSize = 11.sp, color = TextSecondary)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    "2022-blake3-aes-256-gcm",
+                                    "aes-256-gcm",
+                                    "aes-128-gcm",
+                                    "chacha20-ietf-poly1305"
+                                ).forEach { m ->
+                                    FilterChipButton(
+                                        label = m,
+                                        selected = ssMethod == m,
+                                        onClick = { ssMethod = m }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = ssPassword,
+                                onValueChange = { ssPassword = it },
+                                label = { Text("Shadowsocks Password", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        VpnProtocol.TROJAN -> {
+                            OutlinedTextField(
+                                value = ssPassword,
+                                onValueChange = { ssPassword = it },
+                                label = { Text("Trojan Password", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = sni,
+                                onValueChange = { sni = it },
+                                label = { Text("SNI / Host", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = wsPath,
+                                onValueChange = { wsPath = it },
+                                label = { Text("WS Path (optional)", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        VpnProtocol.SSH_WS -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshUsername,
+                                    onValueChange = { sshUsername = it },
+                                    label = { Text("SSH Username", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("SSH Password", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sni,
+                                    onValueChange = { sni = it },
+                                    label = { Text("SNI / Bug Host", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = wsPath,
+                                    onValueChange = { wsPath = it },
+                                    label = { Text("WS Path", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.8f)
+                                )
+                            }
+                            OutlinedTextField(
+                                value = customPayload,
+                                onValueChange = { customPayload = it },
+                                label = {
+                                    Text(
+                                        "Custom Payload ([host], [sni], [path], [crlf])",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                minLines = 3,
+                                maxLines = 5,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        VpnProtocol.SLOWDNS -> {
+                            OutlinedTextField(
+                                value = nameserver,
+                                onValueChange = { nameserver = it },
+                                label = { Text("Nameserver (NS Domain)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("ns1.example.com", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = publicKey,
+                                onValueChange = { publicKey = it },
+                                label = { Text("SlowDNS Public Key (Hex)", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = dnsServer,
+                                onValueChange = { dnsServer = it },
+                                label = { Text("DNS Resolver (e.g. 1.1.1.1:53)", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshUsername,
+                                    onValueChange = { sshUsername = it },
+                                    label = { Text("SSH Username", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("SSH Password", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!formError.isNullOrBlank()) {
+                    Text(
+                        text = formError!!,
+                        color = DisconnectedRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onImport(uriText.ifBlank { "vless://imported@custom:443" }) },
+                onClick = {
+                    if (activeModeTab == 0) {
+                        val parsed = ServerRepository.parseShareUri(uriText)
+                        parsed.onSuccess { node ->
+                            onSaveServer(node)
+                        }.onFailure { err ->
+                            formError = err.localizedMessage ?: "Invalid URI"
+                        }
+                    } else {
+                        val parsedPort = portText.toIntOrNull() ?: 443
+                        val cleanHost = host.trim().ifBlank { nameserver.trim() }
+                        if (cleanHost.isBlank()) {
+                            formError = "Please enter a Host or Nameserver"
+                            return@Button
+                        }
+                        if (protocol == VpnProtocol.SLOWDNS && (nameserver.isBlank() || publicKey.isBlank())) {
+                            formError = "SlowDNS requires Nameserver and Public Key"
+                            return@Button
+                        }
+                        val cleanCountry = countryCode.trim().lowercase().ifBlank { "sg" }
+                        val combinedCreds = when (protocol) {
+                            VpnProtocol.SHADOWSOCKS -> "\${ssMethod.trim()}:\${ssPassword.trim()}"
+                            VpnProtocol.TROJAN -> ssPassword.trim()
+                            VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS ->
+                                "\${sshUsername.trim().ifBlank { "root" }}:\${sshPassword.trim()}"
+                            else -> null
+                        }
+                        val displayTitle = name.trim().ifBlank { "\${protocol.shortBadge} $cleanHost" }
+                        val node = ServerNode(
+                            id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
+                            name = displayTitle,
+                            countryCode = cleanCountry,
+                            countryName = cleanCountry.uppercase(),
+                            protocol = protocol,
+                            host = cleanHost,
+                            port = parsedPort,
+                            uuid = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) {
+                                uuid.trim()
+                            } else null,
+                            password = combinedCreds,
+                            sni = sni.trim().ifBlank { null },
+                            path = wsPath.trim().ifBlank { null },
+                            publicKey = publicKey.trim().ifBlank { null },
+                            dnsServer = if (protocol == VpnProtocol.SLOWDNS) dnsServer.trim().ifBlank { "1.1.1.1:53" } else null,
+                            nameserver = if (protocol == VpnProtocol.SLOWDNS) nameserver.trim().ifBlank { null } else null,
+                            customPayload = if (protocol == VpnProtocol.SSH_WS) customPayload.trim().ifBlank { null } else null,
+                            transport = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) transport else null,
+                            security = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) security else null,
+                            subtitle = "Custom \${protocol.displayName} • :$parsedPort",
+                            pingMs = editingNode?.pingMs ?: 45,
+                            isProtected = false,
+                            isCustom = true
+                        )
+                        onSaveServer(node)
+                    }
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
             ) {
-                Text("Import", fontWeight = FontWeight.Bold)
+                Text(
+                    text = when {
+                        activeModeTab == 0 -> "Import & Save"
+                        editingNode != null -> "Update Server"
+                        else -> "Save Server"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
         dismissButton = {
@@ -3244,16 +4342,20 @@ fun SplitTunnelingDialog(onDismiss: () -> Unit) {
 @Composable
 fun SettingsDialog(
     updateUrl: String,
+    isUpdating: Boolean,
+    updateStatusMessage: String?,
     bypassLan: Boolean,
     muxEnabled: Boolean,
     wakeLockEnabled: Boolean,
     onUpdateUrlSave: (String) -> Unit,
+    onUpdateNow: (String) -> Unit,
     onBypassLanChange: (Boolean) -> Unit,
     onMuxChange: (Boolean) -> Unit,
     onWakeLockChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var urlDraft by remember { mutableStateOf(updateUrl) }
+    val clipboard = LocalClipboardManager.current
+    var urlDraft by remember(updateUrl) { mutableStateOf(updateUrl) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3262,11 +4364,14 @@ fun SettingsDialog(
         textContentColor = TextSecondary,
         title = { Text("Xray Core & Feed Settings", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = urlDraft,
                     onValueChange = { urlDraft = it },
-                    label = { Text("Server JSON Raw URL", color = TextSecondary, fontSize = 11.sp) },
+                    label = { Text("Server Update URL (GitHub Raw)", color = TextSecondary, fontSize = 11.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonGreen,
                         unfocusedBorderColor = BorderSubtle,
@@ -3276,6 +4381,47 @@ fun SettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val clip = clipboard.getText()?.text?.trim()
+                            if (!clip.isNullOrBlank()) {
+                                urlDraft = clip
+                            }
+                        },
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Paste URL", color = TextPrimary, fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateUrlSave(urlDraft)
+                            onUpdateNow(urlDraft)
+                        },
+                        enabled = !isUpdating,
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanBadge, contentColor = BgDeep),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (isUpdating) "Updating..." else "Update Now",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (!updateStatusMessage.isNullOrBlank()) {
+                    Text(
+                        text = updateStatusMessage,
+                        color = CyanBadge,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
                 SettingToggleRow("Bypass LAN & Private IP", bypassLan, onBypassLanChange)
                 SettingToggleRow("Enable Mux.Cool Concurrency", muxEnabled, onMuxChange)
                 SettingToggleRow("CPU WakeLock in Tunnel", wakeLockEnabled, onWakeLockChange)
@@ -3287,6 +4433,11 @@ fun SettingsDialog(
                 onDismiss()
             }) {
                 Text("Save", color = NeonGreen, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
             }
         }
     )
@@ -3320,7 +4471,7 @@ private fun SettingToggleRow(
 private fun formatByteCount(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val unit = 1024.0
-    if (bytes < unit) return "\$bytes B"
+    if (bytes < unit) return "$bytes B"
     val exp = (ln(bytes.toDouble()) / ln(unit)).toInt().coerceAtMost(3)
     val pre = "KMGT"[exp - 1]
     return String.format(Locale.US, "%.1f %sB", bytes / unit.pow(exp.toDouble()), pre)

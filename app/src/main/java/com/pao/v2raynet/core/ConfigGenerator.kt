@@ -163,6 +163,20 @@ object ConfigGenerator {
                 })
             }
 
+            VpnProtocol.TROJAN -> {
+                outbound.addProperty("protocol", "trojan")
+                outbound.add("settings", JsonObject().apply {
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", node.host)
+                            addProperty("port", node.port)
+                            addProperty("password", node.password ?: node.uuid.orEmpty())
+                        })
+                    })
+                })
+                outbound.add("streamSettings", buildStreamSettings(node))
+            }
+
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
                 outbound.addProperty("protocol", "freedom")
             }
@@ -181,8 +195,13 @@ object ConfigGenerator {
     private fun buildStreamSettings(node: ServerNode): JsonObject {
         val stream = JsonObject()
         val hasPath = !node.path.isNullOrBlank()
-        val isReality = !node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath
-        val useTls = node.port == 443 || node.port == 8443
+        val isReality = node.security.equals("reality", ignoreCase = true) ||
+            (!node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath && node.security.isNullOrBlank())
+        val useTls = when (node.security?.lowercase()) {
+            "tls" -> true
+            "none" -> false
+            else -> node.port == 443 || node.port == 8443 || node.protocol == VpnProtocol.TROJAN
+        }
 
         if (isReality) {
             stream.addProperty("network", "tcp")
@@ -195,7 +214,8 @@ object ConfigGenerator {
                 addProperty("shortId", "")
             })
         } else {
-            val network = if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
+            val network = node.transport?.lowercase()?.takeIf { it in listOf("tcp", "ws", "grpc") }
+                ?: if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
             stream.addProperty("network", network)
 
             if (useTls) {
@@ -218,6 +238,10 @@ object ConfigGenerator {
                     add("headers", JsonObject().apply {
                         addProperty("Host", node.sni ?: node.host)
                     })
+                })
+            } else if (network == "grpc") {
+                stream.add("grpcSettings", JsonObject().apply {
+                    addProperty("serviceName", node.path?.trimStart('/') ?: "grpc")
                 })
             }
         }

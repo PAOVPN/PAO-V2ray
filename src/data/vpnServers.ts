@@ -4,7 +4,8 @@ export type VpnProtocol =
   | 'Shadowsocks'
   | 'WebSocket (WS)'
   | 'SSH WebSocket'
-  | 'SlowDNS';
+  | 'SlowDNS'
+  | 'Trojan';
 
 export type JsonProtocolKey =
   | 'vless'
@@ -12,7 +13,8 @@ export type JsonProtocolKey =
   | 'shadowsocks'
   | 'ws'
   | 'ssh_ws'
-  | 'slowdns';
+  | 'slowdns'
+  | 'trojan';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
 
@@ -35,8 +37,12 @@ export interface ServerNode {
   publicKey?: string;
   dnsServer?: string;
   nameserver?: string;
+  customPayload?: string;
+  transport?: string;
+  security?: string;
   info: string;
   isProtected: boolean;
+  isCustom?: boolean;
 }
 
 export interface RemoteServerConfigPayload {
@@ -58,6 +64,9 @@ export interface RemoteServerConfigPayload {
     publicKey?: string;
     dnsServer?: string;
     nameserver?: string;
+    customPayload?: string;
+    transport?: string;
+    security?: string;
     info: string;
     pingMs?: number;
     isProtected?: boolean;
@@ -72,7 +81,7 @@ export interface LogEntry {
 }
 
 export const DEFAULT_UPDATE_URL =
-  'https://raw.githubusercontent.com/YOUR_USERNAME/pao-vpn-servers/main/servers.json';
+  'https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json';
 
 export const DEFAULT_ANNOUNCEMENT =
   'V2Ray & SSH Server အသစ်များ Update လုပ်ပြီးပါပြီ';
@@ -85,9 +94,10 @@ export const PROTOCOL_FILTERS: Array<'All' | VpnProtocol> = [
   'WebSocket (WS)',
   'SSH WebSocket',
   'SlowDNS',
+  'Trojan',
 ];
 
-const PROTOCOL_META: Record<
+export const PROTOCOL_META: Record<
   JsonProtocolKey,
   { protocol: VpnProtocol; badgeLabel: string }
 > = {
@@ -97,6 +107,7 @@ const PROTOCOL_META: Record<
   ws: { protocol: 'WebSocket (WS)', badgeLabel: 'WS-CDN' },
   ssh_ws: { protocol: 'SSH WebSocket', badgeLabel: 'SSH-WS' },
   slowdns: { protocol: 'SlowDNS', badgeLabel: 'SlowDNS' },
+  trojan: { protocol: 'Trojan', badgeLabel: 'Trojan' },
 };
 
 export const SAMPLE_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
@@ -223,10 +234,221 @@ export function mapRemotePayloadToServers(
       publicKey: item.publicKey,
       dnsServer: item.dnsServer,
       nameserver: item.nameserver,
+      customPayload: item.customPayload,
+      transport: item.transport,
+      security: item.security,
       info: item.info,
       isProtected: item.isProtected ?? true,
+      isCustom: false,
     };
   });
+}
+
+function decodeBase64Flexible(input: string): string {
+  const clean = input.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const padded = clean.padEnd(clean.length + ((4 - (clean.length % 4)) % 4), '=');
+  const bin = atob(padded);
+  const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function inferCountryCode(name: string, host: string): string {
+  const combined = `${name} ${host}`.toLowerCase();
+  if (combined.includes('sg') || combined.includes('singapore')) return 'sg';
+  if (combined.includes('th') || combined.includes('thailand') || combined.includes('bkk')) return 'th';
+  if (combined.includes('jp') || combined.includes('japan') || combined.includes('tokyo')) return 'jp';
+  if (combined.includes('id') || combined.includes('indonesia') || combined.includes('jakarta')) return 'id';
+  if (combined.includes('us') || combined.includes('usa') || combined.includes('america')) return 'us';
+  if (combined.includes('kr') || combined.includes('korea') || combined.includes('seoul')) return 'kr';
+  if (combined.includes('uk') || combined.includes('gb') || combined.includes('london')) return 'gb';
+  if (combined.includes('de') || combined.includes('germany') || combined.includes('frankfurt')) return 'de';
+  if (combined.includes('hk') || combined.includes('hongkong')) return 'hk';
+  if (combined.includes('tw') || combined.includes('taiwan')) return 'tw';
+  if (combined.includes('my') || combined.includes('malaysia')) return 'my';
+  if (combined.includes('vn') || combined.includes('vietnam')) return 'vn';
+  return 'sg';
+}
+
+export function parseShareUri(
+  rawInput: string
+): { ok: true; node: ServerNode } | { ok: false; error: string } {
+  const raw = rawInput.trim();
+  if (!raw) {
+    return { ok: false, error: 'Clipboard / URI is empty' };
+  }
+
+  try {
+    const lower = raw.toLowerCase();
+    if (lower.startsWith('vless://')) {
+      const parsed = new URL(raw);
+      const host = parsed.hostname;
+      const port = Number(parsed.port) || 443;
+      const uuid = decodeURIComponent(parsed.username);
+      if (!host || !uuid) return { ok: false, error: 'Missing host or UUID in vless:// URI' };
+      const remark = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : `VLESS ${host}`;
+      const network = (parsed.searchParams.get('type') || 'tcp').toLowerCase();
+      const security =
+        (parsed.searchParams.get('security') || (port === 443 || port === 8443 ? 'tls' : 'none')).toLowerCase();
+      const sni = parsed.searchParams.get('sni') || parsed.searchParams.get('host') || undefined;
+      const path = parsed.searchParams.get('path') || parsed.searchParams.get('serviceName') || undefined;
+      const pbk = parsed.searchParams.get('pbk') || undefined;
+      const key: JsonProtocolKey = network === 'ws' && security === 'none' ? 'ws' : 'vless';
+      const country = inferCountryCode(remark, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: PROTOCOL_META[key].protocol,
+          protocolKey: key,
+          badgeLabel: PROTOCOL_META[key].badgeLabel,
+          port,
+          host,
+          uuid,
+          sni,
+          path,
+          publicKey: pbk,
+          transport: network,
+          security,
+          subtitle: `Custom Import • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          info: `Custom Import • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          pingMs: 42,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    if (lower.startsWith('vmess://')) {
+      const decoded = decodeBase64Flexible(raw.slice(8));
+      const obj = JSON.parse(decoded) as Record<string, string | number | undefined>;
+      const host = String(obj.add || '');
+      const uuid = String(obj.id || '');
+      const port = Number(obj.port) || 443;
+      if (!host || !uuid) return { ok: false, error: 'Missing add/id in vmess:// JSON' };
+      const remark = String(obj.ps || `VMess ${host}`);
+      const network = String(obj.net || 'tcp').toLowerCase();
+      const security = obj.tls === 'tls' || obj.tls === 1 ? 'tls' : 'none';
+      const sni = obj.sni ? String(obj.sni) : obj.host ? String(obj.host) : undefined;
+      const path = obj.path ? String(obj.path) : undefined;
+      const country = inferCountryCode(remark, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'VMess',
+          protocolKey: 'vmess',
+          badgeLabel: 'VMess',
+          port,
+          host,
+          uuid,
+          sni,
+          path,
+          transport: network,
+          security,
+          subtitle: `Custom VMess • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          info: `Custom VMess • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          pingMs: 42,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    if (lower.startsWith('ss://')) {
+      const body = raw.slice(5);
+      const [mainAndQuery, rawFrag] = body.split('#', 2);
+      const remark = rawFrag ? decodeURIComponent(rawFrag) : '';
+      const mainPart = mainAndQuery.split('?')[0];
+      let cred = '';
+      let hostPort = '';
+      if (mainPart.includes('@')) {
+        const [left, right] = mainPart.split('@', 2);
+        cred = left.includes(':') ? left : decodeBase64Flexible(left);
+        hostPort = right;
+      } else {
+        const decoded = decodeBase64Flexible(mainPart);
+        const [left, right] = decoded.split('@', 2);
+        cred = left || '';
+        hostPort = right || '';
+      }
+      const lastColon = hostPort.lastIndexOf(':');
+      if (lastColon <= 0) return { ok: false, error: 'Invalid host:port in ss:// URI' };
+      const host = hostPort.slice(0, lastColon).replace(/^\[|\]$/g, '');
+      const port = Number(hostPort.slice(lastColon + 1));
+      if (!host || !port) return { ok: false, error: 'Invalid host or port in ss:// URI' };
+      const name = remark || `SS ${host}`;
+      const method = cred.split(':')[0] || 'aes-256-gcm';
+      const country = inferCountryCode(name, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'Shadowsocks',
+          protocolKey: 'shadowsocks',
+          badgeLabel: 'SS-AEAD',
+          port,
+          host,
+          password: cred,
+          subtitle: `Custom Shadowsocks • ${method}`,
+          info: `Custom Shadowsocks • ${method}`,
+          pingMs: 42,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    if (lower.startsWith('trojan://')) {
+      const parsed = new URL(raw);
+      const host = parsed.hostname;
+      const port = Number(parsed.port) || 443;
+      const password = decodeURIComponent(parsed.username);
+      if (!host || !password) return { ok: false, error: 'Missing host or password in trojan:// URI' };
+      const remark = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : `Trojan ${host}`;
+      const network = (parsed.searchParams.get('type') || 'tcp').toLowerCase();
+      const security = (parsed.searchParams.get('security') || 'tls').toLowerCase();
+      const sni = parsed.searchParams.get('sni') || parsed.searchParams.get('host') || undefined;
+      const path = parsed.searchParams.get('path') || undefined;
+      const country = inferCountryCode(remark, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'Trojan',
+          protocolKey: 'trojan',
+          badgeLabel: 'Trojan',
+          port,
+          host,
+          password,
+          sni,
+          path,
+          transport: network,
+          security,
+          subtitle: `Custom Trojan • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          info: `Custom Trojan • ${network.toUpperCase()} / ${security.toUpperCase()}`,
+          pingMs: 42,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    return { ok: false, error: 'Unsupported URI. Use vless://, vmess://, ss://, or trojan://' };
+  } catch {
+    return { ok: false, error: 'Could not parse URI configuration' };
+  }
 }
 
 export const MOCK_SERVERS: ServerNode[] = mapRemotePayloadToServers(

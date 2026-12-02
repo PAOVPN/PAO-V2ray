@@ -78,6 +78,7 @@ class SshWebSocketTunnel(
                     remotePort = node.port,
                     sniHost = sniHost,
                     wsPath = wsPath,
+                    customPayload = node.customPayload,
                     useTls = useTls,
                     protectSocket = protectSocket
                 )
@@ -256,6 +257,7 @@ class SshWebSocketTunnel(
         private val remotePort: Int,
         private val sniHost: String,
         private val wsPath: String,
+        private val customPayload: String?,
         private val useTls: Boolean,
         private val protectSocket: (Socket) -> Boolean
     ) : SocketFactory {
@@ -287,19 +289,34 @@ class SshWebSocketTunnel(
                 rawSocket
             }
 
-            // 3. Perform HTTP WebSocket Upgrade handshake
+            // 3. Perform HTTP WebSocket Upgrade handshake (or expand Custom Payload)
             val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
 
-            val handshake = buildString {
-                append("GET $wsPath HTTP/1.1\r\n")
-                append("Host: $sniHost\r\n")
-                append("Upgrade: websocket\r\n")
-                append("Connection: Upgrade\r\n")
-                append("Sec-WebSocket-Key: $wsKey\r\n")
-                append("Sec-WebSocket-Version: 13\r\n")
-                append("User-Agent: PAO-V2Ray-NET/1.0\r\n")
-                append("\r\n")
+            val handshake = if (!customPayload.isNullOrBlank()) {
+                val expanded = customPayload
+                    .replace("[host_port]", "$remoteHost:$remotePort")
+                    .replace("[host]", remoteHost)
+                    .replace("[port]", remotePort.toString())
+                    .replace("[sni]", sniHost)
+                    .replace("[path]", wsPath)
+                    .replace("[ws_key]", wsKey)
+                    .replace("[crlf]", "\r\n")
+                    .replace("[lf]", "\n")
+                    .replace("[cr]", "\r")
+                    .replace("\\r\\n", "\r\n")
+                if (expanded.endsWith("\r\n\r\n")) expanded else "$expanded\r\n\r\n"
+            } else {
+                buildString {
+                    append("GET $wsPath HTTP/1.1\r\n")
+                    append("Host: $sniHost\r\n")
+                    append("Upgrade: websocket\r\n")
+                    append("Connection: Upgrade\r\n")
+                    append("Sec-WebSocket-Key: $wsKey\r\n")
+                    append("Sec-WebSocket-Version: 13\r\n")
+                    append("User-Agent: PAO-V2Ray-NET/1.0\r\n")
+                    append("\r\n")
+                }
             }
 
             val out = transportSocket.getOutputStream()

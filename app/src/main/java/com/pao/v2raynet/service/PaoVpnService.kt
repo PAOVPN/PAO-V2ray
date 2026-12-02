@@ -119,7 +119,8 @@ class PaoVpnService : VpnService() {
                     VpnProtocol.VLESS,
                     VpnProtocol.VMESS,
                     VpnProtocol.SHADOWSOCKS,
-                    VpnProtocol.WEBSOCKET -> {
+                    VpnProtocol.WEBSOCKET,
+                    VpnProtocol.TROJAN -> {
                         startXrayCore(node, bypassLan, muxEnabled)
                     }
 

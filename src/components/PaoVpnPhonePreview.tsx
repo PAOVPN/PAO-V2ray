@@ -256,29 +256,32 @@ export function PaoVpnPhonePreview() {
         if (selectedServer.protocolKey === 'ssh_ws') {
           appendLog(
             'CORE',
-            `CONNECT ${selectedServer.host}:${selectedServer.port} HTTP/1.1 (Host: ${selectedServer.sni || selectedServer.host}, Upgrade: websocket)`
+            `VpnService.protect(socket) -> GET ${selectedServer.path || '/'} HTTP/1.1 (Host: ${selectedServer.sni || selectedServer.host}, Upgrade: websocket)`
           );
-          appendLog('INFO', 'JSch SOCKS5 dynamic bridge listening on 127.0.0.1:10808');
+          appendLog('INFO', 'JSch authenticated -> SOCKS5 dynamic tunnel on 127.0.0.1:10808');
         } else if (selectedServer.protocolKey === 'slowdns') {
           const dns = (selectedServer.dnsServer || '1.1.1.1').split(':')[0];
           appendLog(
             'CORE',
-            `Launching libdnstt.so -udp ${dns}:53 ${selectedServer.nameserver || 'ns1.paov2ray.net'} -> 127.0.0.1:7000`
+            `SlowDnsTunnel: VpnService.protect(udpSocket) :5353 -> ${dns}:53`
           );
-          appendLog('INFO', 'Chaining SSH over 127.0.0.1:7000 -> SOCKS5 :10808');
+          appendLog(
+            'CORE',
+            `libdnstt.so (${selectedServer.nameserver || 'ns1.paov2ray.net'}) -> 127.0.0.1:7000 -> JSch SOCKS5 :10808`
+          );
         } else {
           appendLog(
             'INFO',
-            `ConfigGenerator built xray_config.json (SOCKS5 127.0.0.1:10808, SNI: ${selectedServer.sni || 'direct'})`
+            `ConfigGenerator built ${selectedServer.protocol} JSON (SOCKS5 127.0.0.1:10808, SNI: ${selectedServer.sni || 'direct'})`
           );
-          appendLog('CORE', 'Started libxray.so core process');
+          appendLog('CORE', 'AndroidLibXrayLite (libv2ray.aar) startLoop(config, 0) running');
         }
       }, 550);
 
       const t2 = window.setTimeout(() => {
         appendLog(
           'INFO',
-          'VpnService.Builder TUN 10.0.0.2/24 (DNS 1.1.1.1) -> libtun2socks.so'
+          'VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8, addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
         );
         setConnectionState('CONNECTED');
         appendLog(
@@ -293,7 +296,7 @@ export function PaoVpnPhonePreview() {
       setConnectionState('DISCONNECTED');
       setSpeedDown(0);
       setSpeedUp(0);
-      appendLog('WARN', 'Stopped Xray/SSH/tun2socks processes & closed TUN fd');
+      appendLog('WARN', 'Stopped TProxyService, Xray/SSH/SlowDNS & closed TUN fd');
     }
   };
 

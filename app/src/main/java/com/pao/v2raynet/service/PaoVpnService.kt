@@ -1,0 +1,366 @@
+package com.pao.v2raynet.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.TrafficStats
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import com.google.gson.Gson
+import com.pao.v2raynet.MainActivity
+import com.pao.v2raynet.core.ConfigGenerator
+import com.pao.v2raynet.core.SlowDnsTunnel
+import com.pao.v2raynet.core.SshWebSocketTunnel
+import com.pao.v2raynet.core.TunnelState
+import com.pao.v2raynet.core.VpnRuntimeState
+import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.VpnProtocol
+import hev.htproxy.TProxyService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import libv2ray.CoreCallbackHandler
+import libv2ray.CoreController
+import libv2ray.Libv2ray
+import java.io.File
+
+/**
+ * Production Android VpnService implementing all 5 tunneling engines:
+ * 1. VLESS, VMess, Shadowsocks, WebSocket -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
+ * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808
+ * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (127.0.0.1:7000) -> JSch SOCKS5 :10808
+ * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + hev-socks5-tunnel
+ * 5. Socket Protection -> addDisallowedApplication(packageName) + explicit VpnService.protect()
+ */
+class PaoVpnService : VpnService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val gson = Gson()
+
+    private var vpnInterface: ParcelFileDescriptor? = null
+    private var coreController: CoreController? = null
+    private var sshTunnel: SshWebSocketTunnel? = null
+    private var slowDnsTunnel: SlowDnsTunnel? = null
+
+    private var statsJob: Job? = null
+    private var tproxyRunning = false
+
+    override fun onCreate() {
+        super.onCreate()
+        Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopAllTunnels(userInitiated = true)
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
+                val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
+                val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)
+
+                val node = try {
+                    gson.fromJson(nodeJson, ServerNode::class.java)
+                } catch (_: Exception) {
+                    null
+                }
+
+                if (node == null) {
+                    VpnRuntimeState.appendLog("WARN", "Cannot start VPN: invalid server payload")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(node.name, node.protocol.displayName, "Connecting...")
+                )
+                launchTunnelPipeline(node, bypassLan, muxEnabled)
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun launchTunnelPipeline(
+        node: ServerNode,
+        bypassLan: Boolean,
+        muxEnabled: Boolean
+    ) {
+        stopAllTunnels(userInitiated = false)
+        VpnRuntimeState.resetTraffic()
+        VpnRuntimeState.setState(TunnelState.CONNECTING)
+
+        serviceScope.launch {
+            try {
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "Starting ${node.protocol.displayName} engine -> ${node.host}:${node.port}"
+                )
+
+                // Step 1: Establish TUN interface first with addDisallowedApplication(packageName)
+                // so all Xray / SSH / dnstt outbound sockets bypass the VPN interface cleanly.
+                val tunPfd = establishVpnTun(node)
+                    ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
+                vpnInterface = tunPfd
+
+                // Step 2: Start protocol-specific engine listening on SOCKS5 127.0.0.1:10808
+                when (node.protocol) {
+                    VpnProtocol.VLESS,
+                    VpnProtocol.VMESS,
+                    VpnProtocol.SHADOWSOCKS,
+                    VpnProtocol.WEBSOCKET -> {
+                        startXrayCore(node, bypassLan, muxEnabled)
+                    }
+
+                    VpnProtocol.SSH_WS -> {
+                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                        sshTunnel = tunnel
+                        tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
+                    }
+
+                    VpnProtocol.SLOWDNS -> {
+                        val dnsTunnel = SlowDnsTunnel(
+                            nativeLibDir = applicationInfo.nativeLibraryDir,
+                            protectUdpSocket = { udpSocket -> protect(udpSocket) }
+                        )
+                        slowDnsTunnel = dnsTunnel
+                        dnsTunnel.start(node, scope = serviceScope)
+
+                        // Give dnstt-client time to bind 127.0.0.1:7000
+                        delay(800L)
+
+                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                        sshTunnel = tunnel
+                        tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
+                    }
+                }
+
+                // Step 3: Route TUN FD <-> 127.0.0.1:10808 via hev-socks5-tunnel (JNI)
+                startHevSocks5Tunnel(tunPfd)
+
+                VpnRuntimeState.setState(TunnelState.CONNECTED)
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "TUN 10.0.0.2/24 routed to 127.0.0.1:${ConfigGenerator.LOCAL_SOCKS_PORT} • Connected"
+                )
+                updateNotification(node.name, node.protocol.displayName, "Connected")
+
+                // Step 4: Poll real tunnel/device TrafficStats
+                startTrafficStatsMonitor()
+            } catch (e: Exception) {
+                VpnRuntimeState.appendLog(
+                    "WARN",
+                    "Tunnel start failed: ${e.localizedMessage ?: "Unknown error"}"
+                )
+                stopAllTunnels(userInitiated = false)
+            }
+        }
+    }
+
+    private fun startXrayCore(node: ServerNode, bypassLan: Boolean, muxEnabled: Boolean) {
+        val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
+        VpnRuntimeState.appendLog(
+            "INFO",
+            "ConfigGenerator built ${node.protocol.displayName} JSON (SOCKS5 127.0.0.1:10808)"
+        )
+
+        val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
+            override fun startup(): Long {
+                VpnRuntimeState.appendLog("CORE", "AndroidLibXrayLite core startup complete")
+                return 0L
+            }
+
+            override fun shutdown(): Long {
+                VpnRuntimeState.appendLog("WARN", "AndroidLibXrayLite core shut down")
+                return 0L
+            }
+
+            override fun onEmitStatus(code: Long, message: String?): Long {
+                if (!message.isNullOrBlank()) {
+                    VpnRuntimeState.appendLog("INFO", "[XRAY:$code] $message")
+                }
+                return 0L
+            }
+        })
+        coreController = controller
+
+        // Passing tunFd = 0 keeps Xray as a local SOCKS5 proxy on 127.0.0.1:10808
+        // while hev-socks5-tunnel drives the TUN file descriptor.
+        controller.startLoop(configJson, 0)
+    }
+
+    private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
+        val builder = Builder()
+            .setSession("PAO V2Ray NET - ${node.name}")
+            .setMtu(1500)
+            .addAddress("10.0.0.2", 24)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+            .addRoute("0.0.0.0", 0)
+
+        // Crucial: Exclude this app's UID from the VPN TUN so Xray, SSH, and SlowDNS
+        // outbound sockets never loop infinitely back into tun0.
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: Exception) {
+        }
+
+        return builder.establish()
+    }
+
+    private fun startHevSocks5Tunnel(tunPfd: ParcelFileDescriptor) {
+        val configFile = File(filesDir, "hev-socks5-tunnel.yml")
+        configFile.writeText(
+            """
+            tunnel:
+              name: tun0
+              mtu: 1500
+              ipv4: 10.0.0.2
+            socks5:
+              port: ${ConfigGenerator.LOCAL_SOCKS_PORT}
+              address: '${ConfigGenerator.LOCAL_SOCKS_HOST}'
+              udp: 'udp'
+            misc:
+              task-stack-size: 81920
+            """.trimIndent()
+        )
+
+        VpnRuntimeState.appendLog(
+            "INFO",
+            "Starting hev-socks5-tunnel (fd=${tunPfd.fd}) -> 127.0.0.1:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+        )
+        TProxyService.TProxyStartService(configFile.absolutePath, tunPfd.fd)
+        tproxyRunning = true
+    }
+
+    private fun startTrafficStatsMonitor() {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            var prevDown = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+            var prevUp = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+            var sessionDown = 0L
+            var sessionUp = 0L
+
+            while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
+                delay(1000L)
+
+                val tproxyStats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
+                if (tproxyStats != null && tproxyStats.size >= 4) {
+                    // hev-socks5-tunnel stats array: [txPackets, txBytes, rxPackets, rxBytes]
+                    val currUp = tproxyStats[1].coerceAtLeast(0L)
+                    val currDown = tproxyStats[3].coerceAtLeast(0L)
+                    val downBps = (currDown - sessionDown).coerceAtLeast(0L)
+                    val upBps = (currUp - sessionUp).coerceAtLeast(0L)
+                    sessionDown = currDown
+                    sessionUp = currUp
+                    VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+                } else {
+                    val currRx = TrafficStats.getTotalRxBytes()
+                    val currTx = TrafficStats.getTotalTxBytes()
+                    if (currRx != TrafficStats.UNSUPPORTED.toLong() && currTx != TrafficStats.UNSUPPORTED.toLong()) {
+                        val downBps = (currRx - prevDown).coerceAtLeast(0L)
+                        val upBps = (currTx - prevUp).coerceAtLeast(0L)
+                        prevDown = currRx
+                        prevUp = currTx
+                        sessionDown += downBps
+                        sessionUp += upBps
+                        VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopAllTunnels(userInitiated: Boolean) {
+        statsJob?.cancel()
+        statsJob = null
+
+        if (tproxyRunning) {
+            runCatching { TProxyService.TProxyStopService() }
+            tproxyRunning = false
+        }
+
+        runCatching { coreController?.stopLoop() }
+        coreController = null
+
+        sshTunnel?.stop()
+        sshTunnel = null
+
+        slowDnsTunnel?.stop()
+        slowDnsTunnel = null
+
+        runCatching { vpnInterface?.close() }
+        vpnInterface = null
+
+        VpnRuntimeState.setState(TunnelState.DISCONNECTED)
+        if (userInitiated) {
+            VpnRuntimeState.appendLog("WARN", "VPN tunnel stopped by user")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    override fun onRevoke() {
+        VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        stopAllTunnels(userInitiated = true)
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopAllTunnels(userInitiated = true)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun updateNotification(serverName: String, protocol: String, status: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager?.notify(NOTIFICATION_ID, buildNotification(serverName, protocol, status))
+    }
+
+    private fun buildNotification(serverName: String, protocol: String, status: String): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "PAO V2Ray NET Tunnel",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        }
+
+        val launchIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("PAO V2Ray NET • $status")
+            .setContentText("$serverName ($protocol)")
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(launchIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        const val ACTION_START = "com.pao.v2raynet.START_VPN"
+        const val ACTION_STOP = "com.pao.v2raynet.STOP_VPN"
+        const val EXTRA_SERVER_JSON = "extra_server_json"
+        const val EXTRA_BYPASS_LAN = "extra_bypass_lan"
+        const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
+        private const val CHANNEL_ID = "pao_vpn_tunnel_channel"
+        private const val NOTIFICATION_ID = 1001
+    }
+}

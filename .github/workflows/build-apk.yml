@@ -1,16 +1,18 @@
-name: Build Android APK
+name: Build PAO V2Ray NET Debug APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -22,16 +24,57 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Build Debug APK
+      - name: Set up Go (for SlowDNS dnstt-client)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Fetch AndroidLibXrayLite (libv2ray.aar)
         run: |
-          chmod +x gradlew || true
-          if [ ! -f "./gradlew" ]; then
+          mkdir -p app/libs
+          curl -fSL "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar" \
+            -o app/libs/libv2ray.aar
+          ls -lh app/libs/libv2ray.aar
+
+      - name: Build libhev-socks5-tunnel.so via Android NDK
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          echo "Using Android NDK: $NDK_DIR"
+          git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git /tmp/hev-socks5-tunnel
+          "$NDK_DIR/ndk-build" -C /tmp/hev-socks5-tunnel \
+            APP_ABI="arm64-v8a armeabi-v7a" \
+            APP_PLATFORM=android-24
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          cp /tmp/hev-socks5-tunnel/libs/arm64-v8a/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
+          cp /tmp/hev-socks5-tunnel/libs/armeabi-v7a/libhev-socks5-tunnel.so app/src/main/jniLibs/armeabi-v7a/
+
+      - name: Build SlowDNS libdnstt.so (arm64-v8a & armeabi-v7a)
+        run: |
+          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          cd /tmp/dnstt/dnstt-client
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libdnstt.so" .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libdnstt.so" .
+          chmod 755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"*.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"*.so
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Gradle Wrapper if missing
+        run: |
+          if [ ! -f "./gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
             gradle wrapper --gradle-version 8.9
           fi
-          ./gradlew assembleDebug
+          chmod +x gradlew
 
-      - name: Upload APK
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload app-debug.apk artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PAO-V2Ray-NET-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: PAO-V2Ray-NET-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -3498,22 +3498,32 @@ jobs:
         run: |
           NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
           echo "Using Android NDK: $NDK_DIR"
+          rm -rf /tmp/hev-socks5-tunnel
           git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git /tmp/hev-socks5-tunnel
-          "$NDK_DIR/ndk-build" -C /tmp/hev-socks5-tunnel \\
+          cd /tmp/hev-socks5-tunnel
+          "$NDK_DIR/ndk-build" \\
+            NDK_PROJECT_PATH=. \\
+            APP_BUILD_SCRIPT=Android.mk \\
+            NDK_APPLICATION_MK=Application.mk \\
+            APP_MODULES=hev-socks5-tunnel \\
             APP_ABI="arm64-v8a armeabi-v7a" \\
-            APP_PLATFORM=android-24
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
-          cp /tmp/hev-socks5-tunnel/libs/arm64-v8a/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
-          cp /tmp/hev-socks5-tunnel/libs/armeabi-v7a/libhev-socks5-tunnel.so app/src/main/jniLibs/armeabi-v7a/
+            APP_PLATFORM=android-24 \\
+            -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
+          cp /tmp/hev-socks5-tunnel/libs/arm64-v8a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+          cp /tmp/hev-socks5-tunnel/libs/armeabi-v7a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
 
       - name: Build SlowDNS libdnstt.so (arm64-v8a & armeabi-v7a)
         run: |
-          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
-          cd /tmp/dnstt/dnstt-client
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libdnstt.so" .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libdnstt.so" .
+          rm -rf /tmp/dnstt
+          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          cd /tmp/dnstt
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libdnstt.so" ./dnstt-client
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libdnstt.so" ./dnstt-client
           chmod 755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"*.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"*.so
-          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

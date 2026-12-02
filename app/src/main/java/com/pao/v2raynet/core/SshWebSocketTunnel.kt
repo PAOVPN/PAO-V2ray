@@ -25,10 +25,12 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Real JSch SSH client that performs an HTTP/HTTPS WebSocket Upgrade handshake
- * (GET /path HTTP/1.1 + Upgrade: websocket + SNI) for ssh_ws or connects over
- * a local SlowDNS tunnel (127.0.0.1:7000), exposing a full SOCKS5 proxy on 127.0.0.1:10808.
+ * Real JSch SSH client supporting:
+ * 1. Direct SSH (port 22 or SlowDNS local 127.0.0.1:7000 forwarder)
+ * 2. SSH over HTTP Proxy (IP:Port) with optional custom HTTP Payload injection
+ * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
  *
+ * Exposes a full SOCKS5 proxy on 127.0.0.1:10808.
  * All outbound sockets are explicitly passed to VpnService.protect(socket).
  */
 class SshWebSocketTunnel(
@@ -48,7 +50,7 @@ class SshWebSocketTunnel(
         val rawCredentials = node.password ?: "pao:pao"
         val (username, password) = if (rawCredentials.contains(":")) {
             val parts = rawCredentials.split(":", limit = 2)
-            parts[0] to parts[1]
+            parts[0].ifBlank { "root" } to parts[1]
         } else {
             "root" to rawCredentials
         }
@@ -68,14 +70,26 @@ class SshWebSocketTunnel(
         jschSession.setConfig(config)
         jschSession.timeout = 18_000
 
-        if (!useLocalSlowDnsForwarder) {
+        val hasHttpProxy = !node.httpProxy.isNullOrBlank()
+        val hasPayload = !node.customPayload.isNullOrBlank()
+        val isPlainDirectSsh = useLocalSlowDnsForwarder ||
+            (!hasHttpProxy && !hasPayload && node.port == 22)
+
+        if (isPlainDirectSsh) {
+            jschSession.setSocketFactory(ProtectedDirectSocketFactory(protectSocket))
+        } else {
             val sniHost = node.sni?.takeIf { it.isNotBlank() } ?: node.host
             val wsPath = node.path?.takeIf { it.isNotBlank() } ?: "/"
-            val useTls = node.port == 443 || node.port == 8443
+            val tlsPorts = setOf(443, 8443, 2053, 2083, 2087, 2096)
+            val useTls = !hasHttpProxy &&
+                (node.port in tlsPorts) &&
+                !node.security.equals("none", ignoreCase = true)
+
             jschSession.setSocketFactory(
-                WebSocketUpgradeSocketFactory(
+                PayloadAndWsSocketFactory(
                     remoteHost = node.host,
                     remotePort = node.port,
+                    httpProxy = node.httpProxy?.trim()?.takeIf { it.isNotBlank() },
                     sniHost = sniHost,
                     wsPath = wsPath,
                     customPayload = node.customPayload,
@@ -83,8 +97,6 @@ class SshWebSocketTunnel(
                     protectSocket = protectSocket
                 )
             )
-        } else {
-            jschSession.setSocketFactory(ProtectedDirectSocketFactory(protectSocket))
         }
 
         VpnRuntimeState.appendLog("CORE", "Connecting JSch SSH session -> $targetHost:$targetPort")
@@ -243,7 +255,7 @@ class SshWebSocketTunnel(
         override fun createSocket(host: String, port: Int): Socket {
             val socket = Socket()
             val protected = protectSocket(socket)
-            VpnRuntimeState.appendLog("INFO", "SSH socket protect()=$protected -> $host:$port")
+            VpnRuntimeState.appendLog("INFO", "SSH direct socket protect()=$protected -> $host:$port")
             socket.connect(InetSocketAddress(host, port), 15_000)
             return socket
         }
@@ -252,9 +264,10 @@ class SshWebSocketTunnel(
         override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
     }
 
-    private class WebSocketUpgradeSocketFactory(
+    private class PayloadAndWsSocketFactory(
         private val remoteHost: String,
         private val remotePort: Int,
+        private val httpProxy: String?,
         private val sniHost: String,
         private val wsPath: String,
         private val customPayload: String?,
@@ -262,22 +275,39 @@ class SshWebSocketTunnel(
         private val protectSocket: (Socket) -> Boolean
     ) : SocketFactory {
         override fun createSocket(host: String, port: Int): Socket {
+            val (connectHost, connectPort) = if (!httpProxy.isNullOrBlank()) {
+                val colon = httpProxy.lastIndexOf(':')
+                if (colon > 0) {
+                    val h = httpProxy.substring(0, colon).trim('[', ']')
+                    val p = httpProxy.substring(colon + 1).trim().toIntOrNull() ?: 8080
+                    h to p
+                } else {
+                    httpProxy.trim() to 8080
+                }
+            } else {
+                remoteHost to remotePort
+            }
+
             // 1. Open raw TCP socket and immediately protect with VpnService.protect()
             val rawSocket = Socket()
             val protected = protectSocket(rawSocket)
             VpnRuntimeState.appendLog(
                 "INFO",
-                "SSH-WS socket protect()=$protected -> $remoteHost:$remotePort (SNI: $sniHost)"
+                if (!httpProxy.isNullOrBlank()) {
+                    "SSH HTTP Proxy socket protect()=$protected -> $connectHost:$connectPort (Target: $remoteHost:$remotePort)"
+                } else {
+                    "SSH-WS socket protect()=$protected -> $connectHost:$connectPort (SNI: $sniHost)"
+                }
             )
-            rawSocket.connect(InetSocketAddress(remoteHost, remotePort), 15_000)
+            rawSocket.connect(InetSocketAddress(connectHost, connectPort), 15_000)
 
-            // 2. Wrap with TLS + SNI if HTTPS WebSocket port (443 / 8443)
+            // 2. Wrap with TLS + SNI if HTTPS WebSocket port
             val transportSocket: Socket = if (useTls) {
                 val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 val sslSocket = sslFactory.createSocket(
                     rawSocket,
                     sniHost,
-                    remotePort,
+                    connectPort,
                     true
                 ) as SSLSocket
                 val params = sslSocket.sslParameters
@@ -289,7 +319,7 @@ class SshWebSocketTunnel(
                 rawSocket
             }
 
-            // 3. Perform HTTP WebSocket Upgrade handshake (or expand Custom Payload)
+            // 3. Build payload / WebSocket Upgrade / HTTP CONNECT handshake
             val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
             val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
 
@@ -301,11 +331,21 @@ class SshWebSocketTunnel(
                     .replace("[sni]", sniHost)
                     .replace("[path]", wsPath)
                     .replace("[ws_key]", wsKey)
+                    .replace("[protocol]", "SSH-2.0")
+                    .replace("[ua]", "PAO-V2Ray-NET/1.0")
                     .replace("[crlf]", "\r\n")
                     .replace("[lf]", "\n")
                     .replace("[cr]", "\r")
                     .replace("\\r\\n", "\r\n")
                 if (expanded.endsWith("\r\n\r\n")) expanded else "$expanded\r\n\r\n"
+            } else if (!httpProxy.isNullOrBlank()) {
+                buildString {
+                    append("CONNECT $remoteHost:$remotePort HTTP/1.1\r\n")
+                    append("Host: $remoteHost:$remotePort\r\n")
+                    append("Proxy-Connection: Keep-Alive\r\n")
+                    append("User-Agent: PAO-V2Ray-NET/1.0\r\n")
+                    append("\r\n")
+                }
             } else {
                 buildString {
                     append("GET $wsPath HTTP/1.1\r\n")
@@ -320,8 +360,12 @@ class SshWebSocketTunnel(
             }
 
             val out = transportSocket.getOutputStream()
-            out.write(handshake.toByteArray(Charsets.UTF_8))
-            out.flush()
+            val chunks = handshake.split("[split]", "[delay_split]")
+            chunks.forEachIndexed { idx, chunk ->
+                if (idx > 0) Thread.sleep(150L)
+                out.write(chunk.toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
 
             // 4. Read until end of HTTP response headers (\r\n\r\n)
             val input = transportSocket.getInputStream()
@@ -344,11 +388,11 @@ class SshWebSocketTunnel(
 
             val responseText = headerBytes.toString(Charsets.UTF_8.name())
             val statusLine = responseText.lineSequence().firstOrNull().orEmpty()
-            VpnRuntimeState.appendLog("CORE", "WS Upgrade response: $statusLine")
+            VpnRuntimeState.appendLog("CORE", "HTTP/WS handshake response: $statusLine")
 
             if (!statusLine.contains("101") && !statusLine.contains("200")) {
                 transportSocket.close()
-                throw IllegalStateException("WebSocket upgrade failed: $statusLine")
+                throw IllegalStateException("Handshake rejected by server/proxy: $statusLine")
             }
 
             return transportSocket

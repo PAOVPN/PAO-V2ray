@@ -11,9 +11,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 enum class VpnProtocol(
     val jsonKey: String,
@@ -26,13 +30,19 @@ enum class VpnProtocol(
     WEBSOCKET("ws", "WebSocket (WS)", "WS-CDN"),
     SSH_WS("ssh_ws", "SSH WebSocket", "SSH-WS"),
     SLOWDNS("slowdns", "SlowDNS", "SlowDNS"),
+    ZIVPN_UDP("zivpn", "ZIVPN UDP", "ZIVPN"),
     TROJAN("trojan", "Trojan", "Trojan");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol {
-            return entries.firstOrNull {
-                it.jsonKey.equals(key?.trim(), ignoreCase = true)
-            } ?: VLESS
+            val normalized = key?.trim()?.lowercase()
+            return when (normalized) {
+                "ss" -> SHADOWSOCKS
+                "ssh", "ssh_ws", "sshws" -> SSH_WS
+                "dnstt", "slowdns" -> SLOWDNS
+                "zivpn", "zivpn_udp", "hysteria", "hysteria2", "udp" -> ZIVPN_UDP
+                else -> entries.firstOrNull { it.jsonKey.equals(normalized, ignoreCase = true) } ?: VLESS
+            }
         }
     }
 }
@@ -48,13 +58,19 @@ data class RemoteServerItem(
     val uuid: String? = null,
     val password: String? = null,
     val sni: String? = null,
+    val wsHost: String? = null,
     val path: String? = null,
     val publicKey: String? = null,
     val dnsServer: String? = null,
     val nameserver: String? = null,
     val customPayload: String? = null,
+    val httpProxy: String? = null,
+    val obfs: String? = null,
     val transport: String? = null,
     val security: String? = null,
+    val flow: String? = null,
+    val fingerprint: String? = null,
+    val shortId: String? = null,
     val info: String = "Protected Config",
     val pingMs: Int = 45,
     val isProtected: Boolean = true
@@ -79,13 +95,19 @@ data class ServerNode(
     val uuid: String? = null,
     val password: String? = null,
     val sni: String? = null,
+    val wsHost: String? = null,
     val path: String? = null,
     val publicKey: String? = null,
     val dnsServer: String? = null,
     val nameserver: String? = null,
     val customPayload: String? = null,
+    val httpProxy: String? = null,
+    val obfs: String? = null,
     val transport: String? = null,
     val security: String? = null,
+    val flow: String? = null,
+    val fingerprint: String? = null,
+    val shortId: String? = null,
     val subtitle: String,
     val pingMs: Int = 45,
     val isProtected: Boolean = true,
@@ -145,7 +167,7 @@ class ServerRepository(context: Context) {
 
     fun saveCustomServer(node: ServerNode): List<ServerNode> {
         val existing = getCustomServers().toMutableList()
-        val entry = node.copy(isCustom = true, isProtected = false)
+        val entry = node.copy(isCustom = true)
         val idx = existing.indexOfFirst { it.id == entry.id }
         if (idx >= 0) {
             existing[idx] = entry
@@ -153,6 +175,14 @@ class ServerRepository(context: Context) {
             existing.add(0, entry)
         }
         persistCustomServers(existing)
+        return existing
+    }
+
+    fun saveCustomServersBatch(nodes: List<ServerNode>): List<ServerNode> {
+        var existing = getCustomServers()
+        nodes.reversed().forEach { node ->
+            existing = saveCustomServer(node)
+        }
         return existing
     }
 
@@ -247,29 +277,8 @@ class ServerRepository(context: Context) {
 
     private fun RemoteServerResponse.toBundle(): CachedServerBundle {
         val mapped = servers.mapIndexed { idx, item ->
-            val proto = VpnProtocol.fromJsonKey(item.protocol)
-            val code = item.countryCode.ifBlank { "th" }.lowercase()
-            ServerNode(
-                id = item.id ?: "${proto.jsonKey}-$code-$idx",
-                name = item.name,
-                countryCode = code,
-                countryName = item.countryName ?: code.uppercase(),
-                protocol = proto,
-                host = item.host,
-                port = item.port,
-                uuid = item.uuid,
-                password = item.password,
-                sni = item.sni,
-                path = item.path,
-                publicKey = item.publicKey,
-                dnsServer = item.dnsServer,
-                nameserver = item.nameserver,
-                customPayload = item.customPayload,
-                transport = item.transport,
-                security = item.security,
-                subtitle = item.info,
-                pingMs = item.pingMs,
-                isProtected = item.isProtected,
+            item.toServerNode(
+                fallbackId = "${VpnProtocol.fromJsonKey(item.protocol).jsonKey}-${item.countryCode.ifBlank { "th" }.lowercase()}-$idx",
                 isCustom = false
             )
         }
@@ -287,11 +296,191 @@ class ServerRepository(context: Context) {
         private const val KEY_CUSTOM_SERVERS_JSON = "custom_servers_json"
         private const val KEY_UPDATE_URL = "server_update_url"
         private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
+        private const val PAOLOCK_PREFIX = "paolock://"
+        private const val LOCK_SECRET_SEED = "PAO-V2RAY-NET-LOCK-V1-2026"
 
         const val DEFAULT_GITHUB_RAW_URL =
             "https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json"
         const val DEFAULT_ANNOUNCEMENT =
             "V2Ray & SSH Server အသစ်များ Update လုပ်ပြီးပါပြီ"
+
+        private val staticGson = Gson()
+
+        private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode {
+            val proto = VpnProtocol.fromJsonKey(protocol)
+            val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
+            return ServerNode(
+                id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                name = name.ifBlank { "${proto.shortBadge} $host" },
+                countryCode = code,
+                countryName = countryName?.takeIf { it.isNotBlank() } ?: code.uppercase(),
+                protocol = proto,
+                host = host,
+                port = port,
+                uuid = uuid,
+                password = password,
+                sni = sni,
+                wsHost = wsHost,
+                path = path,
+                publicKey = publicKey,
+                dnsServer = dnsServer,
+                nameserver = nameserver,
+                customPayload = customPayload,
+                httpProxy = httpProxy,
+                obfs = obfs,
+                transport = transport,
+                security = security,
+                flow = flow,
+                fingerprint = fingerprint,
+                shortId = shortId,
+                subtitle = info.ifBlank { "${proto.displayName} • :$port" },
+                pingMs = pingMs,
+                isProtected = isProtected,
+                isCustom = isCustom
+            )
+        }
+
+        private fun lockKeySpec(): SecretKeySpec {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(LOCK_SECRET_SEED.toByteArray(Charsets.UTF_8))
+            return SecretKeySpec(digest, "AES")
+        }
+
+        fun exportLockedConfig(node: ServerNode): String {
+            val payload = staticGson.toJson(
+                node.copy(isProtected = true, isCustom = true)
+            )
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
+            val encrypted = cipher.doFinal(payload.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + encrypted.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+            val encoded = Base64.encodeToString(
+                combined,
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            )
+            return "$PAOLOCK_PREFIX$encoded"
+        }
+
+        private fun decodeLockedConfig(raw: String): Result<ServerNode> {
+            return try {
+                val clean = raw.trim().removePrefix(PAOLOCK_PREFIX)
+                    .removePrefix("PAOLOCK://")
+                    .trim()
+                val rawBytes = decodeBase64BytesFlexible(clean)
+                if (rawBytes.size <= 12) {
+                    return Result.failure(IllegalArgumentException("Corrupted paolock:// payload"))
+                }
+                val iv = rawBytes.copyOfRange(0, 12)
+                val ciphertext = rawBytes.copyOfRange(12, rawBytes.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
+                val decryptedJson = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                val parsed = staticGson.fromJson(decryptedJson, ServerNode::class.java)
+                    ?: return Result.failure(IllegalArgumentException("Invalid decrypted server JSON"))
+                Result.success(
+                    parsed.copy(
+                        id = "custom-${System.currentTimeMillis()}",
+                        isProtected = true,
+                        isCustom = true
+                    )
+                )
+            } catch (e: Exception) {
+                Result.failure(
+                    IllegalArgumentException("Failed to decrypt paolock:// config: ${e.localizedMessage ?: "Invalid key"}")
+                )
+            }
+        }
+
+        fun importConfigText(rawContent: String): Result<List<ServerNode>> {
+            val trimmed = rawContent.trim()
+            if (trimmed.isBlank()) {
+                return Result.failure(IllegalArgumentException("Configuration input or file is empty"))
+            }
+
+            // 1. JSON file (.pao / .vip / servers.json)
+            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                try {
+                    val element = JsonParser.parseString(trimmed)
+                    val imported = mutableListOf<ServerNode>()
+                    if (element.isJsonObject) {
+                        val obj = element.asJsonObject
+                        if (obj.has("servers") && obj.get("servers").isJsonArray) {
+                            val resp = staticGson.fromJson(obj, RemoteServerResponse::class.java)
+                            resp?.servers?.forEachIndexed { idx, item ->
+                                imported.add(
+                                    item.toServerNode(
+                                        fallbackId = "custom-${System.currentTimeMillis()}-$idx",
+                                        isCustom = true
+                                    )
+                                )
+                            }
+                        } else if (obj.has("host") && obj.has("protocol")) {
+                            val node = staticGson.fromJson(obj, ServerNode::class.java)
+                            if (node != null && node.host.isNotBlank()) {
+                                imported.add(
+                                    node.copy(
+                                        id = "custom-${System.currentTimeMillis()}",
+                                        isCustom = true
+                                    )
+                                )
+                            } else {
+                                val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
+                                if (item != null && item.host.isNotBlank()) {
+                                    imported.add(
+                                        item.toServerNode("custom-${System.currentTimeMillis()}", isCustom = true)
+                                    )
+                                }
+                            }
+                        }
+                    } else if (element.isJsonArray) {
+                        val type = object : TypeToken<List<RemoteServerItem>>() {}.type
+                        val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
+                        list?.forEachIndexed { idx, item ->
+                            if (item.host.isNotBlank()) {
+                                imported.add(
+                                    item.toServerNode(
+                                        fallbackId = "custom-${System.currentTimeMillis()}-$idx",
+                                        isCustom = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    if (imported.isNotEmpty()) {
+                        return Result.success(imported)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // 2. Multi-line or single-line URI list (.txt / clipboard)
+            val lines = trimmed.lines()
+                .map { it.trim() }
+                .filter { line ->
+                    line.isNotBlank() && !line.startsWith("#") && !line.startsWith("//")
+                }
+
+            val parsedNodes = mutableListOf<ServerNode>()
+            var lastError: Throwable? = null
+            lines.forEachIndexed { idx, line ->
+                parseShareUri(line)
+                    .onSuccess { node ->
+                        parsedNodes.add(node.copy(id = "custom-${System.currentTimeMillis()}-$idx"))
+                    }
+                    .onFailure { err -> lastError = err }
+            }
+
+            if (parsedNodes.isNotEmpty()) {
+                return Result.success(parsedNodes)
+            }
+
+            return Result.failure(
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock:// config found")
+            )
+        }
 
         fun parseShareUri(rawInput: String): Result<ServerNode> {
             val raw = rawInput.trim()
@@ -301,12 +490,17 @@ class ServerRepository(context: Context) {
 
             return try {
                 when {
+                    raw.startsWith(PAOLOCK_PREFIX, ignoreCase = true) -> decodeLockedConfig(raw)
                     raw.startsWith("vless://", ignoreCase = true) -> parseVlessUri(raw)
                     raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
                     raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
                     raw.startsWith("trojan://", ignoreCase = true) -> parseTrojanUri(raw)
+                    raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
+                    raw.startsWith("zivpn://", ignoreCase = true) -> parseZivpnUri(raw)
                     else -> Result.failure(
-                        IllegalArgumentException("Unsupported URI scheme. Use vless://, vmess://, ss://, or trojan://")
+                        IllegalArgumentException(
+                            "Unsupported scheme. Use vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock://"
+                        )
                     )
                 }
             } catch (e: Exception) {
@@ -316,19 +510,74 @@ class ServerRepository(context: Context) {
             }
         }
 
+        private data class ParsedUriParts(
+            val userInfo: String,
+            val host: String,
+            val port: Int?,
+            val params: Map<String, String>,
+            val fragment: String?
+        )
+
+        private fun splitUriParts(raw: String, defaultPort: Int): ParsedUriParts {
+            val afterScheme = raw.substringAfter("://")
+            val fragIdx = afterScheme.indexOf('#')
+            val beforeFrag = if (fragIdx >= 0) afterScheme.substring(0, fragIdx) else afterScheme
+            val fragment = if (fragIdx >= 0) decodeFragment(afterScheme.substring(fragIdx + 1)) else null
+
+            val queryIdx = beforeFrag.indexOf('?')
+            val authority = if (queryIdx >= 0) beforeFrag.substring(0, queryIdx) else beforeFrag
+            val rawQuery = if (queryIdx >= 0) beforeFrag.substring(queryIdx + 1) else null
+            val params = parseQueryParams(rawQuery)
+
+            val atIdx = authority.lastIndexOf('@')
+            val userInfo = if (atIdx >= 0) urlDecode(authority.substring(0, atIdx)) else ""
+            val hostPortRaw = (if (atIdx >= 0) authority.substring(atIdx + 1) else authority).substringBefore("/")
+
+            val (host, port) = if (hostPortRaw.startsWith("[")) {
+                val closeBracket = hostPortRaw.indexOf(']')
+                if (closeBracket <= 0) throw IllegalArgumentException("Invalid IPv6 host in URI")
+                val h = hostPortRaw.substring(1, closeBracket)
+                val portStr = hostPortRaw.substring(closeBracket + 1).removePrefix(":")
+                h to portStr.toIntOrNull()
+            } else {
+                val colonIdx = hostPortRaw.lastIndexOf(':')
+                if (colonIdx > 0) {
+                    hostPortRaw.substring(0, colonIdx) to hostPortRaw.substring(colonIdx + 1).toIntOrNull()
+                } else {
+                    hostPortRaw to defaultPort
+                }
+            }
+
+            return ParsedUriParts(
+                userInfo = userInfo,
+                host = host.trim(),
+                port = port,
+                params = params,
+                fragment = fragment
+            )
+        }
+
         private fun parseVlessUri(raw: String): Result<ServerNode> {
-            val uri = URI(raw)
-            val host = uri.host ?: throw IllegalArgumentException("Missing host in vless:// URI")
-            val port = if (uri.port > 0) uri.port else 443
-            val uuid = uri.userInfo?.takeIf { it.isNotBlank() }
+            val parts = splitUriParts(raw, 443)
+            val host = parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing host in vless:// URI")
+            val port = parts.port ?: 443
+            val uuid = parts.userInfo.takeIf { it.isNotBlank() }
                 ?: throw IllegalArgumentException("Missing UUID in vless:// URI")
-            val params = parseQueryParams(uri.rawQuery)
-            val remark = decodeFragment(uri.rawFragment) ?: "VLESS $host"
-            val network = params["type"]?.lowercase() ?: "tcp"
-            val security = params["security"]?.lowercase() ?: if (port == 443 || port == 8443) "tls" else "none"
-            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
-            val path = params["path"]?.takeIf { it.isNotBlank() } ?: params["serviceName"]?.takeIf { it.isNotBlank() }
+            val params = parts.params
+            val remark = parts.fragment ?: "VLESS $host"
+            val network = params["type"]?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+            val security = params["security"]?.lowercase()?.ifBlank { null }
+                ?: if (!params["pbk"].isNullOrBlank()) "reality"
+                else if (port == 443 || port == 8443) "tls" else "none"
+            val wsHost = params["host"]?.takeIf { it.isNotBlank() }
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: wsHost
+            val path = params["path"]?.takeIf { it.isNotBlank() }
+                ?: params["serviceName"]?.takeIf { it.isNotBlank() }
             val pubKey = params["pbk"]?.takeIf { it.isNotBlank() }
+            val shortId = params["sid"]?.takeIf { it.isNotBlank() }
+            val fingerprint = params["fp"]?.takeIf { it.isNotBlank() }
+            val flow = params["flow"]?.takeIf { it.isNotBlank() }
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -342,8 +591,12 @@ class ServerRepository(context: Context) {
                     port = port,
                     uuid = uuid,
                     sni = sni,
+                    wsHost = wsHost,
                     path = path,
                     publicKey = pubKey,
+                    shortId = shortId,
+                    fingerprint = fingerprint,
+                    flow = flow,
                     transport = network,
                     security = security,
                     subtitle = "Custom Import • ${network.uppercase()} / ${security.uppercase()}",
@@ -355,24 +608,29 @@ class ServerRepository(context: Context) {
         }
 
         private fun parseVmessUri(raw: String): Result<ServerNode> {
-            val encoded = raw.substringAfter("://").trim()
+            val afterScheme = raw.substringAfter("://").trim()
+            val encoded = afterScheme.substringBefore("#").trim()
+            val fallbackRemark = afterScheme.substringAfter("#", "").let { decodeFragment(it) }
             val decodedJson = decodeBase64Flexible(encoded)
             val obj = JsonParser.parseString(decodedJson).asJsonObject
 
-            val host = obj.get("add")?.asString?.takeIf { it.isNotBlank() }
+            val host = obj.get("add")?.asString?.trim()?.takeIf { it.isNotBlank() }
                 ?: throw IllegalArgumentException("Missing 'add' host in vmess:// JSON")
-            val port = obj.get("port")?.asString?.toIntOrNull()
-                ?: obj.get("port")?.asInt
-                ?: 443
-            val uuid = obj.get("id")?.asString?.takeIf { it.isNotBlank() }
+            val port = obj.get("port")?.let { el ->
+                if (el.isJsonPrimitive) el.asString.trim().toIntOrNull() else null
+            } ?: 443
+            val uuid = obj.get("id")?.asString?.trim()?.takeIf { it.isNotBlank() }
                 ?: throw IllegalArgumentException("Missing 'id' UUID in vmess:// JSON")
-            val remark = obj.get("ps")?.asString?.takeIf { it.isNotBlank() } ?: "VMess $host"
-            val network = obj.get("net")?.asString?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
-            val tlsFlag = obj.get("tls")?.asString?.lowercase().orEmpty()
-            val security = if (tlsFlag == "tls" || tlsFlag == "1") "tls" else "none"
-            val sni = obj.get("sni")?.asString?.takeIf { it.isNotBlank() }
-                ?: obj.get("host")?.asString?.takeIf { it.isNotBlank() }
-            val path = obj.get("path")?.asString?.takeIf { it.isNotBlank() }
+            val remark = obj.get("ps")?.asString?.trim()?.takeIf { it.isNotBlank() }
+                ?: fallbackRemark
+                ?: "VMess $host"
+            val network = obj.get("net")?.asString?.trim()?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+            val tlsFlag = obj.get("tls")?.asString?.trim()?.lowercase().orEmpty()
+            val security = if (tlsFlag == "tls" || tlsFlag == "1" || tlsFlag == "true") "tls" else "none"
+            val wsHost = obj.get("host")?.asString?.trim()?.takeIf { it.isNotBlank() }
+            val sni = obj.get("sni")?.asString?.trim()?.takeIf { it.isNotBlank() } ?: wsHost
+            val path = obj.get("path")?.asString?.trim()?.takeIf { it.isNotBlank() }
+            val fp = obj.get("fp")?.asString?.trim()?.takeIf { it.isNotBlank() }
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -386,7 +644,9 @@ class ServerRepository(context: Context) {
                     port = port,
                     uuid = uuid,
                     sni = sni,
+                    wsHost = wsHost,
                     path = path,
+                    fingerprint = fp,
                     transport = network,
                     security = security,
                     subtitle = "Custom VMess • ${network.uppercase()} / ${security.uppercase()}",
@@ -405,8 +665,9 @@ class ServerRepository(context: Context) {
 
             val (methodAndPass, hostPort) = if (mainPart.contains("@")) {
                 val atParts = mainPart.split("@", limit = 2)
-                val credRaw = if (atParts[0].contains(":")) {
-                    atParts[0]
+                val decodedUser = urlDecode(atParts[0])
+                val credRaw = if (decodedUser.contains(":")) {
+                    decodedUser
                 } else {
                     decodeBase64Flexible(atParts[0])
                 }
@@ -420,10 +681,11 @@ class ServerRepository(context: Context) {
                 atParts[0] to atParts[1]
             }
 
-            val lastColon = hostPort.lastIndexOf(':')
+            val cleanHostPort = hostPort.substringBefore("/")
+            val lastColon = cleanHostPort.lastIndexOf(':')
             if (lastColon <= 0) throw IllegalArgumentException("Missing port in ss:// URI")
-            val host = hostPort.substring(0, lastColon).trim('[', ']')
-            val port = hostPort.substring(lastColon + 1).toIntOrNull()
+            val host = cleanHostPort.substring(0, lastColon).trim('[', ']')
+            val port = cleanHostPort.substring(lastColon + 1).toIntOrNull()
                 ?: throw IllegalArgumentException("Invalid port in ss:// URI")
             val finalRemark = remark ?: "SS $host"
             val country = inferCountryCode(finalRemark, host)
@@ -448,17 +710,21 @@ class ServerRepository(context: Context) {
         }
 
         private fun parseTrojanUri(raw: String): Result<ServerNode> {
-            val uri = URI(raw)
-            val host = uri.host ?: throw IllegalArgumentException("Missing host in trojan:// URI")
-            val port = if (uri.port > 0) uri.port else 443
-            val password = uri.userInfo?.takeIf { it.isNotBlank() }
+            val parts = splitUriParts(raw, 443)
+            val host = parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing host in trojan:// URI")
+            val port = parts.port ?: 443
+            val password = parts.userInfo.takeIf { it.isNotBlank() }
                 ?: throw IllegalArgumentException("Missing password in trojan:// URI")
-            val params = parseQueryParams(uri.rawQuery)
-            val remark = decodeFragment(uri.rawFragment) ?: "Trojan $host"
-            val network = params["type"]?.lowercase() ?: "tcp"
-            val security = params["security"]?.lowercase() ?: "tls"
-            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
+            val params = parts.params
+            val remark = parts.fragment ?: "Trojan $host"
+            val network = params["type"]?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
+            val security = params["security"]?.lowercase()?.ifBlank { "tls" } ?: "tls"
+            val wsHost = params["host"]?.takeIf { it.isNotBlank() }
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: wsHost
             val path = params["path"]?.takeIf { it.isNotBlank() }
+                ?: params["serviceName"]?.takeIf { it.isNotBlank() }
+            val fp = params["fp"]?.takeIf { it.isNotBlank() }
             val country = inferCountryCode(remark, host)
 
             return Result.success(
@@ -472,10 +738,84 @@ class ServerRepository(context: Context) {
                     port = port,
                     password = password,
                     sni = sni,
+                    wsHost = wsHost,
                     path = path,
+                    fingerprint = fp,
                     transport = network,
                     security = security,
                     subtitle = "Custom Trojan • ${network.uppercase()} / ${security.uppercase()}",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseSshUri(raw: String): Result<ServerNode> {
+            val parts = splitUriParts(raw, 80)
+            val host = parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing host in ssh:// URI")
+            val port = parts.port ?: 80
+            val params = parts.params
+            val remark = parts.fragment ?: "SSH $host"
+            val credentials = parts.userInfo.ifBlank {
+                val u = params["user"] ?: params["username"] ?: "root"
+                val p = params["pass"] ?: params["password"] ?: ""
+                "$u:$p"
+            }
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
+            val path = params["path"]?.takeIf { it.isNotBlank() } ?: "/"
+            val httpProxy = params["proxy"]?.takeIf { it.isNotBlank() }
+            val payload = params["payload"]?.takeIf { it.isNotBlank() }
+            val country = inferCountryCode(remark, host)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.SSH_WS,
+                    host = host,
+                    port = port,
+                    password = credentials,
+                    sni = sni,
+                    path = path,
+                    httpProxy = httpProxy,
+                    customPayload = payload,
+                    subtitle = if (httpProxy != null) "SSH Proxy ($httpProxy) • :$port" else "SSH Tunnel • :$port",
+                    pingMs = 45,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseZivpnUri(raw: String): Result<ServerNode> {
+            val parts = splitUriParts(raw, 5667)
+            val host = parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing host in zivpn:// URI")
+            val port = parts.port ?: 5667
+            val params = parts.params
+            val remark = parts.fragment ?: "ZIVPN UDP $host"
+            val password = parts.userInfo.ifBlank { params["password"] ?: params["auth"] ?: "" }
+            val obfs = params["obfs"]?.takeIf { it.isNotBlank() }
+            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: host
+            val country = inferCountryCode(remark, host)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.ZIVPN_UDP,
+                    host = host,
+                    port = port,
+                    password = password,
+                    obfs = obfs,
+                    sni = sni,
+                    subtitle = "ZIVPN UDP • :$port",
                     pingMs = 45,
                     isProtected = false,
                     isCustom = true
@@ -507,14 +847,18 @@ class ServerRepository(context: Context) {
             }
         }
 
-        private fun decodeBase64Flexible(input: String): String {
+        private fun decodeBase64BytesFlexible(input: String): ByteArray {
             val clean = input.trim().replace("-", "+").replace("_", "/")
             val padded = when (clean.length % 4) {
                 2 -> "$clean=="
                 3 -> "$clean="
                 else -> clean
             }
-            return String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+            return Base64.decode(padded, Base64.DEFAULT)
+        }
+
+        private fun decodeBase64Flexible(input: String): String {
+            return String(decodeBase64BytesFlexible(input), Charsets.UTF_8)
         }
 
         private fun inferCountryCode(name: String, host: String): String {
@@ -544,12 +888,14 @@ class ServerRepository(context: Context) {
                 countryName = "Thailand",
                 protocol = VpnProtocol.VLESS,
                 host = "th03.paov2ray.net",
-                port = 8080,
+                port = 443,
                 uuid = "c8f92e41-4a12-4b88-9e77-21f48b9910a3",
                 sni = "cdn.th-bypass.net",
-                path = "/vless-ws",
                 publicKey = "m4K8rP2vL9qX0wN7zT5cB3jF6hD1sA8eG4yU2iO9pW0",
-                subtitle = "Port 80 Bypass • Protected Config",
+                transport = "tcp",
+                security = "reality",
+                flow = "xtls-rprx-vision",
+                subtitle = "VLESS Reality • Protected Config",
                 pingMs = 34
             ),
             ServerNode(
@@ -563,6 +909,8 @@ class ServerRepository(context: Context) {
                 uuid = "a13d7f09-83c2-49d0-b12e-9901c78e44b2",
                 sni = "sg-edge.paov2ray.net",
                 path = "/vmess-grpc",
+                transport = "grpc",
+                security = "tls",
                 subtitle = "TLS + gRPC • Low Latency",
                 pingMs = 28
             ),
@@ -589,6 +937,8 @@ class ServerRepository(context: Context) {
                 uuid = "f74c12a0-5b89-42f1-8d04-77a2b5c91019",
                 sni = "m.trueid.net",
                 path = "/ws-cdn-80",
+                transport = "ws",
+                security = "none",
                 subtitle = "CDN WebSocket • Unlimited Data",
                 pingMs = 41
             ),

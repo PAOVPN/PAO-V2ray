@@ -7,8 +7,9 @@ import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 
 /**
- * Dynamically builds valid Xray-core JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Listens on local SOCKS5 127.0.0.1:10808 and routes outbound through VLESS, VMess, Shadowsocks, or WS.
+ * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
+ * Listens on local SOCKS5 127.0.0.1:10808 and routes outbound through VLESS, VMess, Shadowsocks,
+ * Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
  */
 object ConfigGenerator {
 
@@ -96,45 +97,45 @@ object ConfigGenerator {
         val outbound = JsonObject()
         outbound.addProperty("tag", "proxy")
 
+        val safeUuid = node.uuid?.trim()?.takeIf { it.isNotBlank() }
+            ?: "00000000-0000-0000-0000-000000000000"
+
         when (node.protocol) {
             VpnProtocol.VLESS, VpnProtocol.WEBSOCKET -> {
+                val streamSettings = buildStreamSettings(node)
+                val security = streamSettings.get("security")?.asString.orEmpty()
+                val network = streamSettings.get("network")?.asString.orEmpty()
+
                 outbound.addProperty("protocol", "vless")
                 outbound.add("settings", JsonObject().apply {
-                    add("vnext", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", node.host)
-                            addProperty("port", node.port)
-                            add("users", JsonArray().apply {
-                                add(JsonObject().apply {
-                                    addProperty("id", node.uuid ?: "00000000-0000-0000-0000-000000000000")
-                                    addProperty("encryption", "none")
-                                    if (node.port == 443 && !node.publicKey.isNullOrBlank() && node.path.isNullOrBlank()) {
-                                        addProperty("flow", "xtls-rprx-vision")
-                                    }
-                                })
-                            })
-                        })
-                    })
+                    addProperty("address", node.host.trim())
+                    addProperty("port", node.port)
+                    addProperty("id", safeUuid)
+                    addProperty("encryption", "none")
+
+                    val explicitFlow = node.flow?.trim()?.takeIf { it.isNotBlank() }
+                    val resolvedFlow = explicitFlow ?: if (
+                        security.equals("reality", ignoreCase = true) &&
+                        network.equals("tcp", ignoreCase = true)
+                    ) {
+                        "xtls-rprx-vision"
+                    } else {
+                        null
+                    }
+                    if (!resolvedFlow.isNullOrBlank()) {
+                        addProperty("flow", resolvedFlow)
+                    }
                 })
-                outbound.add("streamSettings", buildStreamSettings(node))
+                outbound.add("streamSettings", streamSettings)
             }
 
             VpnProtocol.VMESS -> {
                 outbound.addProperty("protocol", "vmess")
                 outbound.add("settings", JsonObject().apply {
-                    add("vnext", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", node.host)
-                            addProperty("port", node.port)
-                            add("users", JsonArray().apply {
-                                add(JsonObject().apply {
-                                    addProperty("id", node.uuid ?: "00000000-0000-0000-0000-000000000000")
-                                    addProperty("alterId", 0)
-                                    addProperty("security", "auto")
-                                })
-                            })
-                        })
-                    })
+                    addProperty("address", node.host.trim())
+                    addProperty("port", node.port)
+                    addProperty("id", safeUuid)
+                    addProperty("security", "auto")
                 })
                 outbound.add("streamSettings", buildStreamSettings(node))
             }
@@ -144,37 +145,58 @@ object ConfigGenerator {
                 val rawPass = node.password.orEmpty()
                 val (method, secret) = if (rawPass.contains(":")) {
                     val parts = rawPass.split(":", limit = 2)
-                    parts[0] to parts[1]
+                    parts[0].trim().ifBlank { "aes-256-gcm" } to parts[1]
                 } else {
                     "aes-256-gcm" to rawPass
                 }
                 outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", node.host)
-                            addProperty("port", node.port)
-                            addProperty("method", method)
-                            addProperty("password", secret)
-                        })
-                    })
+                    addProperty("address", node.host.trim())
+                    addProperty("port", node.port)
+                    addProperty("method", method)
+                    addProperty("password", secret)
                 })
                 outbound.add("streamSettings", JsonObject().apply {
                     addProperty("network", "tcp")
+                    addProperty("security", "none")
                 })
             }
 
             VpnProtocol.TROJAN -> {
                 outbound.addProperty("protocol", "trojan")
                 outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", node.host)
-                            addProperty("port", node.port)
-                            addProperty("password", node.password ?: node.uuid.orEmpty())
-                        })
-                    })
+                    addProperty("address", node.host.trim())
+                    addProperty("port", node.port)
+                    addProperty("password", node.password?.takeIf { it.isNotBlank() } ?: safeUuid)
                 })
                 outbound.add("streamSettings", buildStreamSettings(node))
+            }
+
+            VpnProtocol.ZIVPN_UDP -> {
+                outbound.addProperty("protocol", "hysteria")
+                outbound.add("settings", JsonObject().apply {
+                    addProperty("version", 2)
+                    addProperty("address", node.host.trim())
+                    addProperty("port", node.port)
+                })
+                outbound.add("streamSettings", JsonObject().apply {
+                    addProperty("network", "hysteria")
+                    add("hysteriaSettings", JsonObject().apply {
+                        addProperty("version", 2)
+                        val auth = node.password?.trim()?.takeIf { it.isNotBlank() }
+                            ?: node.obfs?.trim().orEmpty()
+                        if (auth.isNotBlank()) {
+                            addProperty("auth", auth)
+                        }
+                    })
+                    addProperty("security", "tls")
+                    add("tlsSettings", JsonObject().apply {
+                        addProperty(
+                            "serverName",
+                            node.sni?.trim()?.takeIf { it.isNotBlank() } ?: node.host.trim()
+                        )
+                        addProperty("allowInsecure", true)
+                    })
+                })
             }
 
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
@@ -182,7 +204,7 @@ object ConfigGenerator {
             }
         }
 
-        if (muxEnabled && node.protocol != VpnProtocol.VLESS) {
+        if (muxEnabled && node.protocol != VpnProtocol.VLESS && node.protocol != VpnProtocol.ZIVPN_UDP) {
             outbound.add("mux", JsonObject().apply {
                 addProperty("enabled", true)
                 addProperty("concurrency", 8)
@@ -195,53 +217,118 @@ object ConfigGenerator {
     private fun buildStreamSettings(node: ServerNode): JsonObject {
         val stream = JsonObject()
         val hasPath = !node.path.isNullOrBlank()
-        val isReality = node.security.equals("reality", ignoreCase = true) ||
-            (!node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath && node.security.isNullOrBlank())
-        val useTls = when (node.security?.lowercase()) {
-            "tls" -> true
-            "none" -> false
-            else -> node.port == 443 || node.port == 8443 || node.protocol == VpnProtocol.TROJAN
+
+        val rawNetwork = when (node.transport?.trim()?.lowercase()) {
+            "raw", "tcp" -> "tcp"
+            "ws", "websocket" -> "ws"
+            "grpc" -> "grpc"
+            "httpupgrade" -> "httpupgrade"
+            "xhttp", "splithttp" -> "xhttp"
+            else -> if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
         }
 
-        if (isReality) {
-            stream.addProperty("network", "tcp")
+        val normalizedSecurity = when (node.security?.trim()?.lowercase()) {
+            "reality" -> if (!node.publicKey.isNullOrBlank()) "reality" else "none"
+            "tls" -> "tls"
+            "none" -> "none"
+            else -> when {
+                !node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath -> "reality"
+                node.protocol == VpnProtocol.TROJAN -> "tls"
+                node.port == 443 || node.port == 8443 -> "tls"
+                else -> "none"
+            }
+        }
+
+        if (normalizedSecurity == "reality") {
+            val realityNetwork = if (rawNetwork in listOf("tcp", "grpc", "xhttp")) rawNetwork else "tcp"
+            stream.addProperty("network", realityNetwork)
             stream.addProperty("security", "reality")
             stream.add("realitySettings", JsonObject().apply {
                 addProperty("show", false)
-                addProperty("fingerprint", "chrome")
-                addProperty("serverName", node.sni ?: node.host)
-                addProperty("publicKey", node.publicKey)
-                addProperty("shortId", "")
+                addProperty("fingerprint", node.fingerprint?.trim()?.ifBlank { "chrome" } ?: "chrome")
+                addProperty(
+                    "serverName",
+                    node.sni?.trim()?.takeIf { it.isNotBlank() } ?: node.host.trim()
+                )
+                addProperty("publicKey", node.publicKey.orEmpty().trim())
+                addProperty("shortId", node.shortId.orEmpty().trim())
+            })
+            if (realityNetwork == "grpc") {
+                stream.add("grpcSettings", JsonObject().apply {
+                    addProperty("serviceName", node.path?.trim()?.trimStart('/')?.ifBlank { "grpc" } ?: "grpc")
+                })
+            }
+            return stream
+        }
+
+        stream.addProperty("network", rawNetwork)
+
+        if (normalizedSecurity == "tls") {
+            stream.addProperty("security", "tls")
+            stream.add("tlsSettings", JsonObject().apply {
+                val sniHost = node.sni?.trim()?.takeIf { it.isNotBlank() }
+                    ?: node.wsHost?.trim()?.takeIf { it.isNotBlank() }
+                    ?: node.host.trim()
+                addProperty("serverName", sniHost)
+                addProperty("allowInsecure", false)
+                val fp = node.fingerprint?.trim()?.takeIf { it.isNotBlank() }
+                if (fp != null) {
+                    addProperty("fingerprint", fp)
+                }
+                add("alpn", JsonArray().apply {
+                    when (rawNetwork) {
+                        "ws", "httpupgrade" -> add("http/1.1")
+                        "grpc" -> add("h2")
+                        else -> {
+                            add("h2")
+                            add("http/1.1")
+                        }
+                    }
+                })
             })
         } else {
-            val network = node.transport?.lowercase()?.takeIf { it in listOf("tcp", "ws", "grpc") }
-                ?: if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
-            stream.addProperty("network", network)
+            stream.addProperty("security", "none")
+        }
 
-            if (useTls) {
-                stream.addProperty("security", "tls")
-                stream.add("tlsSettings", JsonObject().apply {
-                    addProperty("serverName", node.sni ?: node.host)
-                    addProperty("allowInsecure", false)
-                    add("alpn", JsonArray().apply {
-                        add("h2")
-                        add("http/1.1")
-                    })
+        val headerHost = node.wsHost?.trim()?.takeIf { it.isNotBlank() }
+            ?: node.sni?.trim()?.takeIf { it.isNotBlank() }
+
+        when (rawNetwork) {
+            "ws" -> {
+                stream.add("wsSettings", JsonObject().apply {
+                    addProperty("path", node.path?.trim()?.ifBlank { "/" } ?: "/")
+                    if (!headerHost.isNullOrBlank()) {
+                        add("headers", JsonObject().apply {
+                            addProperty("Host", headerHost)
+                        })
+                    }
                 })
-            } else {
-                stream.addProperty("security", "none")
             }
 
-            if (network == "ws") {
-                stream.add("wsSettings", JsonObject().apply {
-                    addProperty("path", node.path ?: "/")
-                    add("headers", JsonObject().apply {
-                        addProperty("Host", node.sni ?: node.host)
-                    })
-                })
-            } else if (network == "grpc") {
+            "grpc" -> {
                 stream.add("grpcSettings", JsonObject().apply {
-                    addProperty("serviceName", node.path?.trimStart('/') ?: "grpc")
+                    addProperty("serviceName", node.path?.trim()?.trimStart('/')?.ifBlank { "grpc" } ?: "grpc")
+                    if (!headerHost.isNullOrBlank()) {
+                        addProperty("authority", headerHost)
+                    }
+                })
+            }
+
+            "httpupgrade" -> {
+                stream.add("httpupgradeSettings", JsonObject().apply {
+                    addProperty("path", node.path?.trim()?.ifBlank { "/" } ?: "/")
+                    if (!headerHost.isNullOrBlank()) {
+                        addProperty("host", headerHost)
+                    }
+                })
+            }
+
+            "xhttp" -> {
+                stream.add("xhttpSettings", JsonObject().apply {
+                    addProperty("path", node.path?.trim()?.ifBlank { "/" } ?: "/")
+                    if (!headerHost.isNullOrBlank()) {
+                        addProperty("host", headerHost)
+                    }
                 })
             }
         }

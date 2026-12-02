@@ -5,6 +5,7 @@ export type VpnProtocol =
   | 'WebSocket (WS)'
   | 'SSH WebSocket'
   | 'SlowDNS'
+  | 'ZIVPN UDP'
   | 'Trojan';
 
 export type JsonProtocolKey =
@@ -14,6 +15,7 @@ export type JsonProtocolKey =
   | 'ws'
   | 'ssh_ws'
   | 'slowdns'
+  | 'zivpn'
   | 'trojan';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
@@ -33,13 +35,19 @@ export interface ServerNode {
   uuid?: string;
   password?: string;
   sni?: string;
+  wsHost?: string;
   path?: string;
   publicKey?: string;
   dnsServer?: string;
   nameserver?: string;
   customPayload?: string;
+  httpProxy?: string;
+  obfs?: string;
   transport?: string;
   security?: string;
+  flow?: string;
+  fingerprint?: string;
+  shortId?: string;
   info: string;
   isProtected: boolean;
   isCustom?: boolean;
@@ -60,13 +68,19 @@ export interface RemoteServerConfigPayload {
     uuid?: string;
     password?: string;
     sni?: string;
+    wsHost?: string;
     path?: string;
     publicKey?: string;
     dnsServer?: string;
     nameserver?: string;
     customPayload?: string;
+    httpProxy?: string;
+    obfs?: string;
     transport?: string;
     security?: string;
+    flow?: string;
+    fingerprint?: string;
+    shortId?: string;
     info: string;
     pingMs?: number;
     isProtected?: boolean;
@@ -94,6 +108,7 @@ export const PROTOCOL_FILTERS: Array<'All' | VpnProtocol> = [
   'WebSocket (WS)',
   'SSH WebSocket',
   'SlowDNS',
+  'ZIVPN UDP',
   'Trojan',
 ];
 
@@ -107,6 +122,7 @@ export const PROTOCOL_META: Record<
   ws: { protocol: 'WebSocket (WS)', badgeLabel: 'WS-CDN' },
   ssh_ws: { protocol: 'SSH WebSocket', badgeLabel: 'SSH-WS' },
   slowdns: { protocol: 'SlowDNS', badgeLabel: 'SlowDNS' },
+  zivpn: { protocol: 'ZIVPN UDP', badgeLabel: 'ZIVPN' },
   trojan: { protocol: 'Trojan', badgeLabel: 'Trojan' },
 };
 
@@ -123,12 +139,14 @@ export const SAMPLE_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
       countryName: 'Thailand',
       protocol: 'vless',
       host: 'th03.paov2ray.net',
-      port: 8080,
+      port: 443,
       uuid: 'c8f92e41-4a12-4b88-9e77-21f48b9910a3',
       sni: 'cdn.th-bypass.net',
-      path: '/vless-ws',
       publicKey: 'm4K8rP2vL9qX0wN7zT5cB3jF6hD1sA8eG4yU2iO9pW0',
-      info: 'Port 80 Bypass • Protected Config',
+      transport: 'tcp',
+      security: 'reality',
+      flow: 'xtls-rprx-vision',
+      info: 'VLESS Reality • Protected Config',
       pingMs: 34,
       isProtected: true,
     },
@@ -143,6 +161,8 @@ export const SAMPLE_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
       uuid: 'a13d7f09-83c2-49d0-b12e-9901c78e44b2',
       sni: 'sg-edge.paov2ray.net',
       path: '/vmess-grpc',
+      transport: 'grpc',
+      security: 'tls',
       info: 'TLS + gRPC • Low Latency',
       pingMs: 28,
       isProtected: true,
@@ -171,6 +191,8 @@ export const SAMPLE_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
       uuid: 'f74c12a0-5b89-42f1-8d04-77a2b5c91019',
       sni: 'm.trueid.net',
       path: '/ws-cdn-80',
+      transport: 'ws',
+      security: 'none',
       info: 'CDN WebSocket • Unlimited Data',
       pingMs: 41,
       isProtected: true,
@@ -209,39 +231,66 @@ export const SAMPLE_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
   ],
 };
 
+function normalizeProtocolKey(rawProto?: string): JsonProtocolKey {
+  const lower = (rawProto || 'vless').trim().toLowerCase();
+  if (lower === 'ss') return 'shadowsocks';
+  if (lower === 'ssh' || lower === 'sshws') return 'ssh_ws';
+  if (lower === 'dnstt') return 'slowdns';
+  if (lower === 'zivpn_udp' || lower === 'hysteria' || lower === 'hysteria2' || lower === 'udp') {
+    return 'zivpn';
+  }
+  return lower in PROTOCOL_META ? (lower as JsonProtocolKey) : 'vless';
+}
+
 export function mapRemotePayloadToServers(
-  payload: RemoteServerConfigPayload
+  payload: RemoteServerConfigPayload,
+  isCustom = false
 ): ServerNode[] {
   return payload.servers.map((item, idx) => {
-    const key = (item.protocol in PROTOCOL_META ? item.protocol : 'vless') as JsonProtocolKey;
+    const key = normalizeProtocolKey(item.protocol);
     const meta = PROTOCOL_META[key];
     return {
-      id: item.id || `${key}-${item.countryCode}-${idx}`,
-      name: item.name,
+      id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
+      name: item.name || `${meta.badgeLabel} ${item.host}`,
       countryCode: (item.countryCode || 'th').toLowerCase(),
-      countryName: item.countryName || item.countryCode.toUpperCase(),
+      countryName: item.countryName || (item.countryCode || 'TH').toUpperCase(),
       protocol: meta.protocol,
       protocolKey: key,
       badgeLabel: meta.badgeLabel,
-      port: item.port,
-      subtitle: item.info,
+      port: item.port || 443,
+      subtitle: item.info || `${meta.protocol} • :${item.port || 443}`,
       pingMs: item.pingMs ?? 45,
       host: item.host,
       uuid: item.uuid,
       password: item.password,
       sni: item.sni,
+      wsHost: item.wsHost,
       path: item.path,
       publicKey: item.publicKey,
       dnsServer: item.dnsServer,
       nameserver: item.nameserver,
       customPayload: item.customPayload,
+      httpProxy: item.httpProxy,
+      obfs: item.obfs,
       transport: item.transport,
       security: item.security,
-      info: item.info,
-      isProtected: item.isProtected ?? true,
-      isCustom: false,
+      flow: item.flow,
+      fingerprint: item.fingerprint,
+      shortId: item.shortId,
+      info: item.info || `${meta.protocol} • :${item.port || 443}`,
+      isProtected: item.isProtected ?? !isCustom,
+      isCustom,
     };
   });
+}
+
+function encodeBase64UrlUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  bytes.forEach((b) => {
+    bin += String.fromCharCode(b);
+  });
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function decodeBase64Flexible(input: string): string {
@@ -250,6 +299,15 @@ function decodeBase64Flexible(input: string): string {
   const bin = atob(padded);
   const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
   return new TextDecoder().decode(bytes);
+}
+
+export function exportLockedConfig(node: ServerNode): string {
+  const payload = JSON.stringify({
+    ...node,
+    isProtected: true,
+    isCustom: true,
+  });
+  return `paolock://${encodeBase64UrlUtf8(payload)}`;
 }
 
 function inferCountryCode(name: string, host: string): string {
@@ -269,6 +327,37 @@ function inferCountryCode(name: string, host: string): string {
   return 'sg';
 }
 
+function splitUriParts(raw: string, defaultPort: number) {
+  const afterScheme = raw.slice(raw.indexOf('://') + 3);
+  const fragIdx = afterScheme.indexOf('#');
+  const beforeFrag = fragIdx >= 0 ? afterScheme.slice(0, fragIdx) : afterScheme;
+  const fragment = fragIdx >= 0 ? decodeURIComponent(afterScheme.slice(fragIdx + 1)) : '';
+  const queryIdx = beforeFrag.indexOf('?');
+  const authority = queryIdx >= 0 ? beforeFrag.slice(0, queryIdx) : beforeFrag;
+  const rawQuery = queryIdx >= 0 ? beforeFrag.slice(queryIdx + 1) : '';
+  const params = new URLSearchParams(rawQuery);
+  const atIdx = authority.lastIndexOf('@');
+  const userInfo = atIdx >= 0 ? decodeURIComponent(authority.slice(0, atIdx)) : '';
+  const hostPort = (atIdx >= 0 ? authority.slice(atIdx + 1) : authority).split('/')[0];
+
+  let host = hostPort;
+  let port = defaultPort;
+  if (hostPort.startsWith('[')) {
+    const closeBracket = hostPort.indexOf(']');
+    host = hostPort.slice(1, closeBracket);
+    const p = Number(hostPort.slice(closeBracket + 1).replace(/^:/, ''));
+    if (p > 0) port = p;
+  } else {
+    const colon = hostPort.lastIndexOf(':');
+    if (colon > 0) {
+      host = hostPort.slice(0, colon);
+      const p = Number(hostPort.slice(colon + 1));
+      if (p > 0) port = p;
+    }
+  }
+  return { userInfo, host: host.trim(), port, params, fragment: fragment.trim() };
+}
+
 export function parseShareUri(
   rawInput: string
 ): { ok: true; node: ServerNode } | { ok: false; error: string } {
@@ -279,19 +368,41 @@ export function parseShareUri(
 
   try {
     const lower = raw.toLowerCase();
+
+    if (lower.startsWith('paolock://')) {
+      const decoded = decodeBase64Flexible(raw.slice(10));
+      const parsed = JSON.parse(decoded) as ServerNode;
+      if (!parsed.host) return { ok: false, error: 'Corrupted paolock:// payload' };
+      const key = normalizeProtocolKey(parsed.protocolKey || parsed.protocol);
+      const meta = PROTOCOL_META[key];
+      return {
+        ok: true,
+        node: {
+          ...parsed,
+          id: `custom-${Date.now()}`,
+          protocol: meta.protocol,
+          protocolKey: key,
+          badgeLabel: meta.badgeLabel,
+          isProtected: true,
+          isCustom: true,
+        },
+      };
+    }
+
     if (lower.startsWith('vless://')) {
-      const parsed = new URL(raw);
-      const host = parsed.hostname;
-      const port = Number(parsed.port) || 443;
-      const uuid = decodeURIComponent(parsed.username);
+      const { userInfo: uuid, host, port, params, fragment } = splitUriParts(raw, 443);
       if (!host || !uuid) return { ok: false, error: 'Missing host or UUID in vless:// URI' };
-      const remark = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : `VLESS ${host}`;
-      const network = (parsed.searchParams.get('type') || 'tcp').toLowerCase();
+      const remark = fragment || `VLESS ${host}`;
+      const network = (params.get('type') || 'tcp').toLowerCase();
+      const pbk = params.get('pbk') || undefined;
       const security =
-        (parsed.searchParams.get('security') || (port === 443 || port === 8443 ? 'tls' : 'none')).toLowerCase();
-      const sni = parsed.searchParams.get('sni') || parsed.searchParams.get('host') || undefined;
-      const path = parsed.searchParams.get('path') || parsed.searchParams.get('serviceName') || undefined;
-      const pbk = parsed.searchParams.get('pbk') || undefined;
+        (params.get('security') || (pbk ? 'reality' : port === 443 || port === 8443 ? 'tls' : 'none')).toLowerCase();
+      const wsHost = params.get('host') || undefined;
+      const sni = params.get('sni') || wsHost || undefined;
+      const path = params.get('path') || params.get('serviceName') || undefined;
+      const flow = params.get('flow') || undefined;
+      const fingerprint = params.get('fp') || undefined;
+      const shortId = params.get('sid') || undefined;
       const key: JsonProtocolKey = network === 'ws' && security === 'none' ? 'ws' : 'vless';
       const country = inferCountryCode(remark, host);
       return {
@@ -308,8 +419,12 @@ export function parseShareUri(
           host,
           uuid,
           sni,
+          wsHost,
           path,
           publicKey: pbk,
+          flow,
+          fingerprint,
+          shortId,
           transport: network,
           security,
           subtitle: `Custom Import • ${network.toUpperCase()} / ${security.toUpperCase()}`,
@@ -322,16 +437,19 @@ export function parseShareUri(
     }
 
     if (lower.startsWith('vmess://')) {
-      const decoded = decodeBase64Flexible(raw.slice(8));
+      const after = raw.slice(8).trim();
+      const encoded = after.split('#')[0];
+      const decoded = decodeBase64Flexible(encoded);
       const obj = JSON.parse(decoded) as Record<string, string | number | undefined>;
-      const host = String(obj.add || '');
-      const uuid = String(obj.id || '');
+      const host = String(obj.add || '').trim();
+      const uuid = String(obj.id || '').trim();
       const port = Number(obj.port) || 443;
       if (!host || !uuid) return { ok: false, error: 'Missing add/id in vmess:// JSON' };
       const remark = String(obj.ps || `VMess ${host}`);
       const network = String(obj.net || 'tcp').toLowerCase();
-      const security = obj.tls === 'tls' || obj.tls === 1 ? 'tls' : 'none';
-      const sni = obj.sni ? String(obj.sni) : obj.host ? String(obj.host) : undefined;
+      const security = obj.tls === 'tls' || obj.tls === 1 || obj.tls === '1' ? 'tls' : 'none';
+      const wsHost = obj.host ? String(obj.host) : undefined;
+      const sni = obj.sni ? String(obj.sni) : wsHost;
       const path = obj.path ? String(obj.path) : undefined;
       const country = inferCountryCode(remark, host);
       return {
@@ -348,6 +466,7 @@ export function parseShareUri(
           host,
           uuid,
           sni,
+          wsHost,
           path,
           transport: network,
           security,
@@ -369,7 +488,8 @@ export function parseShareUri(
       let hostPort = '';
       if (mainPart.includes('@')) {
         const [left, right] = mainPart.split('@', 2);
-        cred = left.includes(':') ? left : decodeBase64Flexible(left);
+        const decLeft = decodeURIComponent(left);
+        cred = decLeft.includes(':') ? decLeft : decodeBase64Flexible(left);
         hostPort = right;
       } else {
         const decoded = decodeBase64Flexible(mainPart);
@@ -377,10 +497,11 @@ export function parseShareUri(
         cred = left || '';
         hostPort = right || '';
       }
-      const lastColon = hostPort.lastIndexOf(':');
+      const cleanHp = hostPort.split('/')[0];
+      const lastColon = cleanHp.lastIndexOf(':');
       if (lastColon <= 0) return { ok: false, error: 'Invalid host:port in ss:// URI' };
-      const host = hostPort.slice(0, lastColon).replace(/^\[|\]$/g, '');
-      const port = Number(hostPort.slice(lastColon + 1));
+      const host = cleanHp.slice(0, lastColon).replace(/^\[|\]$/g, '');
+      const port = Number(cleanHp.slice(lastColon + 1));
       if (!host || !port) return { ok: false, error: 'Invalid host or port in ss:// URI' };
       const name = remark || `SS ${host}`;
       const method = cred.split(':')[0] || 'aes-256-gcm';
@@ -408,16 +529,14 @@ export function parseShareUri(
     }
 
     if (lower.startsWith('trojan://')) {
-      const parsed = new URL(raw);
-      const host = parsed.hostname;
-      const port = Number(parsed.port) || 443;
-      const password = decodeURIComponent(parsed.username);
+      const { userInfo: password, host, port, params, fragment } = splitUriParts(raw, 443);
       if (!host || !password) return { ok: false, error: 'Missing host or password in trojan:// URI' };
-      const remark = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : `Trojan ${host}`;
-      const network = (parsed.searchParams.get('type') || 'tcp').toLowerCase();
-      const security = (parsed.searchParams.get('security') || 'tls').toLowerCase();
-      const sni = parsed.searchParams.get('sni') || parsed.searchParams.get('host') || undefined;
-      const path = parsed.searchParams.get('path') || undefined;
+      const remark = fragment || `Trojan ${host}`;
+      const network = (params.get('type') || 'tcp').toLowerCase();
+      const security = (params.get('security') || 'tls').toLowerCase();
+      const wsHost = params.get('host') || undefined;
+      const sni = params.get('sni') || wsHost || undefined;
+      const path = params.get('path') || undefined;
       const country = inferCountryCode(remark, host);
       return {
         ok: true,
@@ -433,6 +552,7 @@ export function parseShareUri(
           host,
           password,
           sni,
+          wsHost,
           path,
           transport: network,
           security,
@@ -445,10 +565,149 @@ export function parseShareUri(
       };
     }
 
-    return { ok: false, error: 'Unsupported URI. Use vless://, vmess://, ss://, or trojan://' };
+    if (lower.startsWith('ssh://')) {
+      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 80);
+      if (!host) return { ok: false, error: 'Missing host in ssh:// URI' };
+      const remark = fragment || `SSH ${host}`;
+      const password = userInfo || `${params.get('user') || 'root'}:${params.get('pass') || ''}`;
+      const httpProxy = params.get('proxy') || undefined;
+      const sni = params.get('sni') || params.get('host') || undefined;
+      const path = params.get('path') || '/';
+      const payload = params.get('payload') || undefined;
+      const country = inferCountryCode(remark, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'SSH WebSocket',
+          protocolKey: 'ssh_ws',
+          badgeLabel: 'SSH-WS',
+          port,
+          host,
+          password,
+          sni,
+          path,
+          httpProxy,
+          customPayload: payload,
+          subtitle: httpProxy ? `SSH Proxy (${httpProxy}) • :${port}` : `SSH Tunnel • :${port}`,
+          info: httpProxy ? `SSH Proxy (${httpProxy}) • :${port}` : `SSH Tunnel • :${port}`,
+          pingMs: 40,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    if (lower.startsWith('zivpn://')) {
+      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 5667);
+      if (!host) return { ok: false, error: 'Missing host in zivpn:// URI' };
+      const remark = fragment || `ZIVPN ${host}`;
+      const password = userInfo || params.get('password') || params.get('auth') || '';
+      const obfs = params.get('obfs') || undefined;
+      const sni = params.get('sni') || host;
+      const country = inferCountryCode(remark, host);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'ZIVPN UDP',
+          protocolKey: 'zivpn',
+          badgeLabel: 'ZIVPN',
+          port,
+          host,
+          password,
+          obfs,
+          sni,
+          subtitle: `ZIVPN UDP • :${port}`,
+          info: `ZIVPN UDP • :${port}`,
+          pingMs: 46,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      error: 'Unsupported scheme. Use vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock://',
+    };
   } catch {
     return { ok: false, error: 'Could not parse URI configuration' };
   }
+}
+
+export function importConfigText(
+  rawContent: string
+): { ok: true; nodes: ServerNode[] } | { ok: false; error: string } {
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Configuration input or file is empty' };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        const mapped = mapRemotePayloadToServers(
+          { version: 'v1', announcement: DEFAULT_ANNOUNCEMENT, updatedAt: '', servers: parsed as RemoteServerConfigPayload['servers'] },
+          true
+        );
+        if (mapped.length > 0) return { ok: true, nodes: mapped };
+      } else if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.servers)) {
+          const mapped = mapRemotePayloadToServers(obj as unknown as RemoteServerConfigPayload, true);
+          if (mapped.length > 0) return { ok: true, nodes: mapped };
+        } else if (typeof obj.host === 'string' && obj.host.trim()) {
+          const mapped = mapRemotePayloadToServers(
+            {
+              version: 'v1',
+              announcement: DEFAULT_ANNOUNCEMENT,
+              updatedAt: '',
+              servers: [obj as unknown as RemoteServerConfigPayload['servers'][number]],
+            },
+            true
+          );
+          if (mapped.length > 0) return { ok: true, nodes: mapped };
+        }
+      }
+    } catch {
+      // Fallback to line-by-line URI parsing
+    }
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
+
+  const nodes: ServerNode[] = [];
+  let lastError = '';
+  lines.forEach((line, idx) => {
+    const res = parseShareUri(line);
+    if (res.ok) {
+      nodes.push({ ...res.node, id: `custom-${Date.now()}-${idx}` });
+    } else {
+      lastError = res.error;
+    }
+  });
+
+  if (nodes.length > 0) {
+    return { ok: true, nodes };
+  }
+
+  return {
+    ok: false,
+    error:
+      lastError ||
+      'No valid vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock:// config found',
+  };
 }
 
 export const MOCK_SERVERS: ServerNode[] = mapRemotePayloadToServers(

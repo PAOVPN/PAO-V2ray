@@ -120,7 +120,8 @@ class PaoVpnService : VpnService() {
                     VpnProtocol.VMESS,
                     VpnProtocol.SHADOWSOCKS,
                     VpnProtocol.WEBSOCKET,
-                    VpnProtocol.TROJAN -> {
+                    VpnProtocol.TROJAN,
+                    VpnProtocol.ZIVPN_UDP -> {
                         startXrayCore(node, bypassLan, muxEnabled)
                     }
 
@@ -160,10 +161,16 @@ class PaoVpnService : VpnService() {
                 // Step 4: Poll real tunnel/device TrafficStats
                 startTrafficStatsMonitor()
             } catch (e: Exception) {
-                VpnRuntimeState.appendLog(
-                    "WARN",
-                    "Tunnel start failed: ${e.localizedMessage ?: "Unknown error"}"
-                )
+                val fullError = buildString {
+                    append(e.message ?: e.localizedMessage ?: e.toString())
+                    var cause = e.cause
+                    while (cause != null) {
+                        append(" -> ")
+                        append(cause.message ?: cause.toString())
+                        cause = cause.cause
+                    }
+                }
+                VpnRuntimeState.appendLog("WARN", "Tunnel start failed: $fullError")
                 stopAllTunnels(userInitiated = false)
             }
         }
@@ -198,7 +205,13 @@ class PaoVpnService : VpnService() {
 
         // Passing tunFd = 0 keeps Xray as a local SOCKS5 proxy on 127.0.0.1:10808
         // while hev-socks5-tunnel drives the TUN file descriptor.
-        controller.startLoop(configJson, 0)
+        try {
+            controller.startLoop(configJson, 0)
+        } catch (e: Exception) {
+            val detail = e.message ?: e.localizedMessage ?: e.toString()
+            VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
+            throw e
+        }
     }
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {

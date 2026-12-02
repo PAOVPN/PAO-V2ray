@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -59,9 +60,11 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -70,10 +73,13 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -119,9 +125,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -424,13 +433,17 @@ fun PaoV2RayApp() {
             onAddServer = {
                 showServerSheet = false
                 editingCustomServer = null
-                customDialogInitialTab = 1
+                customDialogInitialTab = 0
                 showCustomServerDialog = true
             },
             onEditCustomServer = { node ->
                 showServerSheet = false
                 editingCustomServer = node
-                customDialogInitialTab = 1
+                customDialogInitialTab = when (node.protocol) {
+                    VpnProtocol.SSH_WS -> 1
+                    VpnProtocol.SLOWDNS, VpnProtocol.ZIVPN_UDP -> 2
+                    else -> 0
+                }
                 showCustomServerDialog = true
             },
             onDeleteCustomServer = { node ->
@@ -462,24 +475,34 @@ fun PaoV2RayApp() {
     }
 
     if (showCustomServerDialog) {
-        CustomServerDialog(
+        AddImportServerBottomSheet(
             initialTab = customDialogInitialTab,
             editingNode = editingCustomServer,
+            activeNodeForExport = selectedServer,
             onDismiss = {
                 showCustomServerDialog = false
                 editingCustomServer = null
             },
-            onSaveServer = { node ->
-                repository.saveCustomServer(node)
+            onSaveServers = { nodesToSave ->
+                if (nodesToSave.size == 1) {
+                    repository.saveCustomServer(nodesToSave.first())
+                } else {
+                    repository.saveCustomServersBatch(nodesToSave)
+                }
                 val merged = repository.getMergedServers()
                 servers = merged
-                selectedServer = merged.firstOrNull { it.id == node.id } ?: node
+                val newest = nodesToSave.first()
+                selectedServer = merged.firstOrNull { it.id == newest.id } ?: newest
                 repository.setSelectedServerId(selectedServer.id)
                 showCustomServerDialog = false
                 editingCustomServer = null
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "Saved custom ${selectedServer.protocol.displayName} server: ${selectedServer.name}"
+                    if (nodesToSave.size == 1) {
+                        "Saved custom ${selectedServer.protocol.displayName} server: ${selectedServer.name}"
+                    } else {
+                        "Imported ${nodesToSave.size} custom servers • Active: ${selectedServer.name}"
+                    }
                 )
             }
         )
@@ -1564,6 +1587,25 @@ fun ServerSelectionBottomSheet(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     if (node.isCustom) {
+                                        val clipboard = LocalClipboardManager.current
+                                        IconButton(
+                                            onClick = {
+                                                val lockedUri = ServerRepository.exportLockedConfig(node)
+                                                clipboard.setText(AnnotatedString(lockedUri))
+                                                VpnRuntimeState.appendLog(
+                                                    "OK",
+                                                    "Copied locked paolock:// config for ${node.name}"
+                                                )
+                                            },
+                                            modifier = Modifier.size(26.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = "Lock & Copy paolock://",
+                                                tint = LockBlue,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
                                         IconButton(
                                             onClick = { onEditCustomServer(node) },
                                             modifier = Modifier.size(26.dp)
@@ -1760,432 +1802,771 @@ fun OnlineUpdateDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CustomServerDialog(
-    initialTab: Int = 1,
+fun AddImportServerBottomSheet(
+    initialTab: Int = 0,
     editingNode: ServerNode? = null,
+    activeNodeForExport: ServerNode,
     onDismiss: () -> Unit,
-    onSaveServer: (ServerNode) -> Unit
+    onSaveServers: (List<ServerNode>) -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var activeModeTab by remember(editingNode) {
-        mutableStateOf(if (editingNode != null) 1 else initialTab)
-    }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    // Clipboard URI tab state
-    var uriText by remember { mutableStateOf("") }
-    var formError by remember { mutableStateOf<String?>(null) }
-
-    // Manual form protocol list: the 5 requested protocols (+ Trojan if editing imported Trojan)
-    val availableProtocols = remember(editingNode) {
-        val base = listOf(
-            VpnProtocol.VLESS,
-            VpnProtocol.VMESS,
-            VpnProtocol.SHADOWSOCKS,
-            VpnProtocol.SSH_WS,
-            VpnProtocol.SLOWDNS
-        )
-        if (editingNode?.protocol == VpnProtocol.TROJAN) base + VpnProtocol.TROJAN else base
-    }
-
-    var protocol by remember(editingNode) {
+    var activeTab by remember(editingNode, initialTab) {
         mutableStateOf(
             when (editingNode?.protocol) {
-                VpnProtocol.WEBSOCKET -> VpnProtocol.VLESS
-                null -> VpnProtocol.VLESS
-                else -> editingNode.protocol
+                VpnProtocol.SSH_WS -> 1
+                VpnProtocol.SLOWDNS, VpnProtocol.ZIVPN_UDP -> 2
+                null -> initialTab.coerceIn(0, 2)
+                else -> 0
             }
         )
     }
-    var name by remember(editingNode) { mutableStateOf(editingNode?.name ?: "") }
-    var countryCode by remember(editingNode) { mutableStateOf(editingNode?.countryCode ?: "sg") }
-    var host by remember(editingNode) { mutableStateOf(editingNode?.host ?: "") }
-    var portText by remember(editingNode) {
-        mutableStateOf((editingNode?.port ?: 443).toString())
-    }
-    var uuid by remember(editingNode) { mutableStateOf(editingNode?.uuid ?: "") }
 
-    // VLESS / VMess transport + TLS/Reality
-    var transport by remember(editingNode) {
+    var formError by remember { mutableStateOf<String?>(null) }
+    var statusNotice by remember { mutableStateOf<String?>(null) }
+
+    // Tab 0: Link / File state
+    var linkInput by remember(editingNode) { mutableStateOf("") }
+    val isEditingV2RayNode = editingNode != null && editingNode.protocol in listOf(
+        VpnProtocol.VLESS,
+        VpnProtocol.VMESS,
+        VpnProtocol.SHADOWSOCKS,
+        VpnProtocol.WEBSOCKET,
+        VpnProtocol.TROJAN
+    )
+    var v2rayName by remember(editingNode) { mutableStateOf(editingNode?.name ?: "") }
+    var v2rayHost by remember(editingNode) { mutableStateOf(editingNode?.host ?: "") }
+    var v2rayPortText by remember(editingNode) { mutableStateOf((editingNode?.port ?: 443).toString()) }
+    var v2rayUuidOrPass by remember(editingNode) {
+        mutableStateOf(editingNode?.uuid ?: editingNode?.password ?: "")
+    }
+    var v2raySni by remember(editingNode) { mutableStateOf(editingNode?.sni ?: "") }
+    var v2rayPath by remember(editingNode) { mutableStateOf(editingNode?.path ?: "/") }
+
+    // Tab 1: SSH Tunnel state
+    var sshName by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.name else "")
+    }
+    var sshHost by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.host else "")
+    }
+    var sshPortText by remember(editingNode) {
         mutableStateOf(
-            editingNode?.transport ?: if (editingNode?.protocol == VpnProtocol.WEBSOCKET) "ws" else "ws"
+            if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.port.toString() else "80"
         )
     }
-    var security by remember(editingNode) {
-        mutableStateOf(editingNode?.security ?: "tls")
+    val initialSshCreds = remember(editingNode) {
+        val raw = if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.password.orEmpty() else ""
+        if (raw.contains(":")) raw.split(":", limit = 2) else listOf(raw, "")
     }
-    var sni by remember(editingNode) { mutableStateOf(editingNode?.sni ?: "") }
-    var wsPath by remember(editingNode) { mutableStateOf(editingNode?.path ?: "/") }
-    var publicKey by remember(editingNode) { mutableStateOf(editingNode?.publicKey ?: "") }
-
-    // Shadowsocks method + password
-    val ssInitialParts = remember(editingNode) {
-        val raw = editingNode?.password.orEmpty()
-        if (raw.contains(":")) raw.split(":", limit = 2) else listOf("aes-256-gcm", raw)
+    var sshUser by remember(editingNode) { mutableStateOf(initialSshCreds[0]) }
+    var sshPass by remember(editingNode) { mutableStateOf(initialSshCreds.getOrElse(1) { "" }) }
+    var showSshPassword by remember { mutableStateOf(false) }
+    var sshHttpProxy by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.httpProxy.orEmpty() else "")
     }
-    var ssMethod by remember(editingNode) { mutableStateOf(ssInitialParts[0]) }
-    var ssPassword by remember(editingNode) { mutableStateOf(ssInitialParts.getOrElse(1) { "" }) }
-
-    // SSH WebSocket & SlowDNS credentials
-    val sshInitialParts = remember(editingNode) {
-        val raw = editingNode?.password.orEmpty()
-        if (raw.contains(":")) raw.split(":", limit = 2) else listOf("", raw)
+    var sshSni by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.sni.orEmpty() else "")
     }
-    var sshUsername by remember(editingNode) { mutableStateOf(sshInitialParts[0]) }
-    var sshPassword by remember(editingNode) { mutableStateOf(sshInitialParts.getOrElse(1) { "" }) }
-    var customPayload by remember(editingNode) {
+    var sshPayload by remember(editingNode) {
         mutableStateOf(
-            editingNode?.customPayload
-                ?: "GET [path] HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+            if (editingNode?.protocol == VpnProtocol.SSH_WS && !editingNode.customPayload.isNullOrBlank()) {
+                editingNode.customPayload
+            } else {
+                "GET [path] HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+            }
         )
     }
-    var dnsServer by remember(editingNode) { mutableStateOf(editingNode?.dnsServer ?: "1.1.1.1:53") }
-    var nameserver by remember(editingNode) { mutableStateOf(editingNode?.nameserver ?: "") }
+
+    // Tab 2: SlowDNS / UDP state
+    var tab2Mode by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) 1 else 0) // 0=SlowDNS, 1=ZIVPN UDP
+    }
+    var slowDnsName by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.name else "")
+    }
+    var slowDnsNameserver by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.nameserver.orEmpty() else "")
+    }
+    var slowDnsPublicKey by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.publicKey.orEmpty() else "")
+    }
+    var slowDnsResolver by remember(editingNode) {
+        mutableStateOf(
+            if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.dnsServer ?: "1.1.1.1:53" else "1.1.1.1:53"
+        )
+    }
+    var slowDnsSshHost by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.host else "")
+    }
+    var slowDnsPortText by remember(editingNode) {
+        mutableStateOf(
+            if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.port.toString() else "5300"
+        )
+    }
+    val initialSlowDnsCreds = remember(editingNode) {
+        val raw = if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.password.orEmpty() else ""
+        if (raw.contains(":")) raw.split(":", limit = 2) else listOf(raw, "")
+    }
+    var slowDnsUser by remember(editingNode) { mutableStateOf(initialSlowDnsCreds[0]) }
+    var slowDnsPass by remember(editingNode) { mutableStateOf(initialSlowDnsCreds.getOrElse(1) { "" }) }
+    var showSlowDnsPass by remember { mutableStateOf(false) }
+
+    var zivpnName by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.name else "")
+    }
+    var zivpnHost by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.host else "")
+    }
+    var zivpnPortText by remember(editingNode) {
+        mutableStateOf(
+            if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.port.toString() else "5667"
+        )
+    }
+    var zivpnPassword by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.password.orEmpty() else "")
+    }
+    var showZivpnPass by remember { mutableStateOf(false) }
+    var zivpnObfs by remember(editingNode) {
+        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.sni ?: editingNode.obfs.orEmpty() else "")
+    }
+
+    val openConfigFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val content = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader(Charsets.UTF_8).readText()
+                }.orEmpty()
+                val imported = ServerRepository.importConfigText(content)
+                imported.onSuccess { list ->
+                    onSaveServers(list)
+                }.onFailure { err ->
+                    formError = err.localizedMessage ?: "Failed to parse selected config file"
+                }
+            } catch (e: Exception) {
+                formError = "File read error: ${e.localizedMessage ?: "Permission denied"}"
+            }
+        }
+    }
+
+    val exportPaoFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val targetNode = editingNode ?: activeNodeForExport
+                val locked = ServerRepository.exportLockedConfig(targetNode)
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(locked.toByteArray(Charsets.UTF_8))
+                }
+                statusNotice = "Exported locked config (.pao) for ${targetNode.name}"
+                formError = null
+            } catch (e: Exception) {
+                formError = "Export failed: ${e.localizedMessage ?: "Cannot write file"}"
+            }
+        }
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = NeonGreen,
         unfocusedBorderColor = BorderSubtle,
         focusedTextColor = TextPrimary,
-        unfocusedTextColor = TextPrimary
+        unfocusedTextColor = TextPrimary,
+        focusedContainerColor = CardSurface,
+        unfocusedContainerColor = CardSurface
     )
 
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = CardSurface,
-        titleContentColor = TextPrimary,
-        textContentColor = TextSecondary,
-        title = {
-            Text(
-                text = if (editingNode != null) "Edit Custom Server" else "Add / Import Server",
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
+        sheetState = sheetState,
+        containerColor = BgDeep,
+        contentColor = TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (editingNode != null) "Edit Server Configuration" else "Add / Import Server",
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "V2Ray Links • .pao/.vip/.txt • SSH Tunnel • SlowDNS / ZIVPN",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        tint = TextSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 3-Tab Switcher
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = CardSurface,
+                border = BorderStroke(1.dp, BorderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        "Link / File",
+                        "SSH Tunnel",
+                        "SlowDNS / UDP"
+                    ).forEachIndexed { idx, label ->
+                        val selected = activeTab == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) NeonGreen else Color.Transparent)
+                                .clickable {
+                                    activeTab = idx
+                                    formError = null
+                                    statusNotice = null
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) BgDeep else TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 430.dp)
+                    .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (editingNode == null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChipButton(
-                            label = "Clipboard URI",
-                            selected = activeModeTab == 0,
-                            onClick = {
-                                activeModeTab = 0
-                                formError = null
+                when (activeTab) {
+                    // ============================================================
+                    // TAB 1: LINK / FILE
+                    // ============================================================
+                    0 -> {
+                        if (isEditingV2RayNode && editingNode != null) {
+                            Text(
+                                text = "Editing ${editingNode.protocol.displayName} Node",
+                                color = CyanBadge,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            OutlinedTextField(
+                                value = v2rayName,
+                                onValueChange = { v2rayName = it },
+                                label = { Text("Server Name", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = v2rayHost,
+                                    onValueChange = { v2rayHost = it },
+                                    label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.7f)
+                                )
+                                OutlinedTextField(
+                                    value = v2rayPortText,
+                                    onValueChange = { v2rayPortText = it.filter { ch -> ch.isDigit() } },
+                                    label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.9f)
+                                )
                             }
-                        )
-                        FilterChipButton(
-                            label = "Manual Form",
-                            selected = activeModeTab == 1,
-                            onClick = {
-                                activeModeTab = 1
-                                formError = null
+                            OutlinedTextField(
+                                value = v2rayUuidOrPass,
+                                onValueChange = { v2rayUuidOrPass = it },
+                                label = {
+                                    Text(
+                                        if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
+                                            "Password / Method:Password"
+                                        } else {
+                                            "UUID"
+                                        },
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = v2raySni,
+                                    onValueChange = { v2raySni = it },
+                                    label = { Text("SNI / Host", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = v2rayPath,
+                                    onValueChange = { v2rayPath = it },
+                                    label = { Text("WS Path / Service", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
-                        )
-                    }
-                }
-
-                if (activeModeTab == 0) {
-                    Text(
-                        text = "Paste a vless://, vmess://, ss://, or trojan:// share link from your clipboard.",
-                        fontSize = 12.sp
-                    )
-                    OutlinedTextField(
-                        value = uriText,
-                        onValueChange = {
-                            uriText = it
-                            formError = null
-                        },
-                        placeholder = {
-                            Text("vless://uuid@host:443?type=ws&security=tls#Node", color = TextMuted, fontSize = 11.sp)
-                        },
-                        colors = fieldColors,
-                        minLines = 3,
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            val clip = clipboard.getText()?.text?.trim().orEmpty()
-                            if (clip.isBlank()) {
-                                formError = "Clipboard is empty"
-                            } else {
-                                uriText = clip
-                                formError = null
-                            }
-                        },
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = null,
-                            tint = CyanBadge,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Paste from Clipboard", color = TextPrimary, fontSize = 12.sp)
-                    }
-                } else {
-                    Text("Protocol", fontSize = 11.sp, color = CyanBadge, fontWeight = FontWeight.Bold)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        availableProtocols.forEach { p ->
-                            FilterChipButton(
-                                label = p.shortBadge,
-                                selected = protocol == p,
+                            Button(
                                 onClick = {
-                                    protocol = p
-                                    formError = null
-                                    if (editingNode == null) {
-                                        portText = when (p) {
-                                            VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.TROJAN -> "443"
-                                            VpnProtocol.SHADOWSOCKS -> "8388"
-                                            VpnProtocol.SSH_WS -> "80"
-                                            VpnProtocol.SLOWDNS -> "5300"
-                                            VpnProtocol.WEBSOCKET -> "80"
-                                        }
+                                    val cleanHost = v2rayHost.trim()
+                                    val port = v2rayPortText.toIntOrNull()
+                                    if (cleanHost.isBlank()) {
+                                        formError = "Host / IP is required"
+                                        return@Button
                                     }
-                                }
+                                    if (port == null || port !in 1..65535) {
+                                        formError = "Port must be between 1 and 65535"
+                                        return@Button
+                                    }
+                                    val updated = editingNode.copy(
+                                        name = v2rayName.trim().ifBlank { editingNode.name },
+                                        host = cleanHost,
+                                        port = port,
+                                        uuid = if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
+                                            editingNode.uuid
+                                        } else {
+                                            v2rayUuidOrPass.trim()
+                                        },
+                                        password = if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
+                                            v2rayUuidOrPass.trim()
+                                        } else {
+                                            editingNode.password
+                                        },
+                                        sni = v2raySni.trim().ifBlank { null },
+                                        path = v2rayPath.trim().ifBlank { null },
+                                        subtitle = "Custom ${editingNode.protocol.displayName} • :$port",
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(updated))
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) {
+                                Text("Update Node", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Text(
+                                text = "Paste vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or encrypted paolock:// links (multiple lines supported).",
+                                color = TextSecondary,
+                                fontSize = 12.sp
                             )
-                        }
-                    }
+                            OutlinedTextField(
+                                value = linkInput,
+                                onValueChange = {
+                                    linkInput = it
+                                    formError = null
+                                },
+                                placeholder = {
+                                    Text(
+                                        "vless://uuid@host:443?type=ws&security=tls&sni=cdn.host#Node\npaolock://...",
+                                        color = TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                minLines = 4,
+                                maxLines = 6,
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Server Name", color = TextSecondary, fontSize = 11.sp) },
-                        placeholder = { Text("My Custom Server", color = TextMuted, fontSize = 11.sp) },
-                        colors = fieldColors,
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                        if (clip.isBlank()) {
+                                            formError = "Clipboard is empty"
+                                        } else {
+                                            linkInput = clip
+                                            formError = null
+                                        }
+                                    },
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentPaste,
+                                        contentDescription = null,
+                                        tint = CyanBadge,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Paste", color = TextPrimary, fontSize = 12.sp)
+                                }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = host,
-                            onValueChange = { host = it },
-                            label = {
+                                Button(
+                                    onClick = {
+                                        val imported = ServerRepository.importConfigText(linkInput)
+                                        imported.onSuccess { list ->
+                                            onSaveServers(list)
+                                        }.onFailure { err ->
+                                            formError = err.localizedMessage ?: "Invalid config link"
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1.4f)
+                                ) {
+                                    Text("Import & Save", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    formError = null
+                                    openConfigFileLauncher.launch(arrayOf("*/*"))
+                                },
+                                border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = CyanBadge,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    if (protocol == VpnProtocol.SLOWDNS) "SSH Host (optional)" else "Host / IP",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp
+                                    text = "Import Config File (.pao / .vip / .txt)",
+                                    color = CyanBadge,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
-                            },
-                            colors = fieldColors,
-                            singleLine = true,
-                            modifier = Modifier.weight(1.7f)
-                        )
-                        OutlinedTextField(
-                            value = portText,
-                            onValueChange = { portText = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = fieldColors,
-                            singleLine = true,
-                            modifier = Modifier.weight(0.9f)
-                        )
-                    }
+                            }
 
-                    OutlinedTextField(
-                        value = countryCode,
-                        onValueChange = { countryCode = it.take(2).lowercase() },
-                        label = { Text("Country Code (sg, th, jp, us, id)", color = TextSecondary, fontSize = 11.sp) },
-                        colors = fieldColors,
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
 
-                    when (protocol) {
-                        VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET -> {
-                            OutlinedTextField(
-                                value = uuid,
-                                onValueChange = { uuid = it },
-                                label = { Text("UUID", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                            Text(
+                                text = "Lock / Export Active Node (${activeNodeForExport.name})",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("ws", "tcp", "grpc").forEach { net ->
-                                    FilterChipButton(
-                                        label = net.uppercase(),
-                                        selected = transport == net,
-                                        onClick = { transport = net }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val locked = ServerRepository.exportLockedConfig(activeNodeForExport)
+                                        clipboard.setText(AnnotatedString(locked))
+                                        statusNotice = "Copied encrypted paolock:// link to clipboard"
+                                        formError = null
+                                    },
+                                    border = BorderStroke(1.dp, LockBlue.copy(alpha = 0.6f)),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = LockBlue,
+                                        modifier = Modifier.size(15.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Copy paolock://", color = TextPrimary, fontSize = 11.sp)
                                 }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                val secOptions = if (protocol == VpnProtocol.VMESS) {
-                                    listOf("tls", "none")
-                                } else {
-                                    listOf("tls", "reality", "none")
-                                }
-                                secOptions.forEach { sec ->
-                                    FilterChipButton(
-                                        label = sec.uppercase(),
-                                        selected = security == sec,
-                                        onClick = { security = sec }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val cleanFileName = activeNodeForExport.name
+                                            .lowercase(Locale.US)
+                                            .replace(Regex("[^a-z0-9]+"), "_")
+                                            .trim('_')
+                                            .ifBlank { "pao_config" }
+                                        exportPaoFileLauncher.launch("$cleanFileName.pao")
+                                    },
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Save,
+                                        contentDescription = null,
+                                        tint = NeonGreen,
+                                        modifier = Modifier.size(15.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Export .pao", color = TextPrimary, fontSize = 11.sp)
                                 }
-                            }
-                            OutlinedTextField(
-                                value = sni,
-                                onValueChange = { sni = it },
-                                label = { Text("SNI / Host Header", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            if (transport == "ws" || transport == "grpc") {
-                                OutlinedTextField(
-                                    value = wsPath,
-                                    onValueChange = { wsPath = it },
-                                    label = { Text("WS Path / gRPC Service", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            if (security == "reality") {
-                                OutlinedTextField(
-                                    value = publicKey,
-                                    onValueChange = { publicKey = it },
-                                    label = { Text("Reality Public Key (pbk)", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
                             }
                         }
+                    }
 
-                        VpnProtocol.SHADOWSOCKS -> {
-                            Text("Cipher Method", fontSize = 11.sp, color = TextSecondary)
+                    // ============================================================
+                    // TAB 2: SSH TUNNEL
+                    // ============================================================
+                    1 -> {
+                        OutlinedTextField(
+                            value = sshName,
+                            onValueChange = { sshName = it },
+                            label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                            placeholder = { Text("SG SSH-WS VIP", color = TextMuted, fontSize = 11.sp) },
+                            colors = fieldColors,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = sshHost,
+                                onValueChange = { sshHost = it },
+                                label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("ssh.example.com", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.weight(1.7f)
+                            )
+                            OutlinedTextField(
+                                value = sshPortText,
+                                onValueChange = { sshPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                label = { Text("Port (1-65535)", color = TextSecondary, fontSize = 11.sp) },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        // Quick Port Chips right below Port field
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Quick Port",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                listOf(
-                                    "2022-blake3-aes-256-gcm",
-                                    "aes-256-gcm",
-                                    "aes-128-gcm",
-                                    "chacha20-ietf-poly1305"
-                                ).forEach { m ->
+                                listOf("22", "80", "443", "2052", "2086", "8080", "8880").forEach { quickPort ->
                                     FilterChipButton(
-                                        label = m,
-                                        selected = ssMethod == m,
-                                        onClick = { ssMethod = m }
+                                        label = quickPort,
+                                        selected = sshPortText == quickPort,
+                                        onClick = { sshPortText = quickPort }
                                     )
                                 }
                             }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
-                                value = ssPassword,
-                                onValueChange = { ssPassword = it },
-                                label = { Text("Shadowsocks Password", color = TextSecondary, fontSize = 11.sp) },
+                                value = sshUser,
+                                onValueChange = { sshUser = it },
+                                label = { Text("Username", color = TextSecondary, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = sshPass,
+                                onValueChange = { sshPass = it },
+                                label = { Text("Password", color = TextSecondary, fontSize = 11.sp) },
+                                visualTransformation = if (showSshPassword) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                        Icon(
+                                            imageVector = if (showSshPassword) {
+                                                Icons.Rounded.VisibilityOff
+                                            } else {
+                                                Icons.Rounded.Visibility
+                                            },
+                                            contentDescription = "Toggle Password Visibility",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.weight(1.1f)
                             )
                         }
 
-                        VpnProtocol.TROJAN -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
-                                value = ssPassword,
-                                onValueChange = { ssPassword = it },
-                                label = { Text("Trojan Password", color = TextSecondary, fontSize = 11.sp) },
+                                value = sshHttpProxy,
+                                onValueChange = { sshHttpProxy = it },
+                                label = { Text("HTTP Proxy (Optional - IP:Port)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("104.16.0.1:80", color = TextMuted, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.weight(1.2f)
                             )
                             OutlinedTextField(
-                                value = sni,
-                                onValueChange = { sni = it },
+                                value = sshSni,
+                                onValueChange = { sshSni = it },
                                 label = { Text("SNI / Host", color = TextSecondary, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.weight(1f)
                             )
+                        }
+
+                        OutlinedTextField(
+                            value = sshPayload,
+                            onValueChange = { sshPayload = it },
+                            label = {
+                                Text(
+                                    "Payload (Custom HTTP Header)",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            },
+                            colors = fieldColors,
+                            minLines = 3,
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = {
+                                val cleanHost = sshHost.trim()
+                                val port = sshPortText.toIntOrNull()
+                                if (cleanHost.isBlank()) {
+                                    formError = "Please enter SSH Host / IP"
+                                    return@Button
+                                }
+                                if (port == null || port !in 1..65535) {
+                                    formError = "Port must be between 1 and 65535"
+                                    return@Button
+                                }
+                                val cleanUser = sshUser.trim().ifBlank { "root" }
+                                val cleanProxy = sshHttpProxy.trim().ifBlank { null }
+                                val node = ServerNode(
+                                    id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                    name = sshName.trim().ifBlank { "SSH $cleanHost" },
+                                    countryCode = editingNode?.countryCode ?: "sg",
+                                    countryName = editingNode?.countryName ?: "SG",
+                                    protocol = VpnProtocol.SSH_WS,
+                                    host = cleanHost,
+                                    port = port,
+                                    password = "$cleanUser:${sshPass.trim()}",
+                                    sni = sshSni.trim().ifBlank { null },
+                                    path = "/",
+                                    httpProxy = cleanProxy,
+                                    customPayload = sshPayload.trim().ifBlank { null },
+                                    subtitle = if (cleanProxy != null) {
+                                        "SSH Proxy ($cleanProxy) • :$port"
+                                    } else {
+                                        "SSH Tunnel • :$port"
+                                    },
+                                    pingMs = editingNode?.pingMs ?: 42,
+                                    isProtected = false,
+                                    isCustom = true
+                                )
+                                onSaveServers(listOf(node))
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Text(
+                                text = if (editingNode?.protocol == VpnProtocol.SSH_WS) "Update SSH" else "Save SSH",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+
+                    // ============================================================
+                    // TAB 3: SLOWDNS / UDP
+                    // ============================================================
+                    2 -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChipButton(
+                                label = "SlowDNS (dnstt)",
+                                selected = tab2Mode == 0,
+                                onClick = {
+                                    tab2Mode = 0
+                                    formError = null
+                                }
+                            )
+                            FilterChipButton(
+                                label = "ZIVPN UDP",
+                                selected = tab2Mode == 1,
+                                onClick = {
+                                    tab2Mode = 1
+                                    formError = null
+                                }
+                            )
+                        }
+
+                        if (tab2Mode == 0) {
                             OutlinedTextField(
-                                value = wsPath,
-                                onValueChange = { wsPath = it },
-                                label = { Text("WS Path (optional)", color = TextSecondary, fontSize = 11.sp) },
+                                value = slowDnsName,
+                                onValueChange = { slowDnsName = it },
+                                label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                        }
-
-                        VpnProtocol.SSH_WS -> {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = sshUsername,
-                                    onValueChange = { sshUsername = it },
-                                    label = { Text("SSH Username", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = sshPassword,
-                                    onValueChange = { sshPassword = it },
-                                    label = { Text("SSH Password", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = sni,
-                                    onValueChange = { sni = it },
-                                    label = { Text("SNI / Bug Host", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = wsPath,
-                                    onValueChange = { wsPath = it },
-                                    label = { Text("WS Path", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.8f)
-                                )
-                            }
                             OutlinedTextField(
-                                value = customPayload,
-                                onValueChange = { customPayload = it },
-                                label = {
-                                    Text(
-                                        "Custom Payload ([host], [sni], [path], [crlf])",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                colors = fieldColors,
-                                minLines = 3,
-                                maxLines = 5,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        VpnProtocol.SLOWDNS -> {
-                            OutlinedTextField(
-                                value = nameserver,
-                                onValueChange = { nameserver = it },
+                                value = slowDnsNameserver,
+                                onValueChange = { slowDnsNameserver = it },
                                 label = { Text("Nameserver (NS Domain)", color = TextSecondary, fontSize = 11.sp) },
                                 placeholder = { Text("ns1.example.com", color = TextMuted, fontSize = 11.sp) },
                                 colors = fieldColors,
@@ -2193,41 +2574,259 @@ fun CustomServerDialog(
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
-                                value = publicKey,
-                                onValueChange = { publicKey = it },
-                                label = { Text("SlowDNS Public Key (Hex)", color = TextSecondary, fontSize = 11.sp) },
+                                value = slowDnsPublicKey,
+                                onValueChange = { slowDnsPublicKey = it },
+                                label = { Text("Public Key (Hex)", color = TextSecondary, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
-                                value = dnsServer,
-                                onValueChange = { dnsServer = it },
-                                label = { Text("DNS Resolver (e.g. 1.1.1.1:53)", color = TextSecondary, fontSize = 11.sp) },
+                                value = slowDnsResolver,
+                                onValueChange = { slowDnsResolver = it },
+                                label = { Text("DNS Resolver (IP:53)", color = TextSecondary, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53").forEach { dns ->
+                                    FilterChipButton(
+                                        label = dns,
+                                        selected = slowDnsResolver == dns,
+                                        onClick = { slowDnsResolver = dns }
+                                    )
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
-                                    value = sshUsername,
-                                    onValueChange = { sshUsername = it },
+                                    value = slowDnsSshHost,
+                                    onValueChange = { slowDnsSshHost = it },
+                                    label = { Text("SSH Host (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.7f)
+                                )
+                                OutlinedTextField(
+                                    value = slowDnsPortText,
+                                    onValueChange = { slowDnsPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(0.9f)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = slowDnsUser,
+                                    onValueChange = { slowDnsUser = it },
                                     label = { Text("SSH Username", color = TextSecondary, fontSize = 11.sp) },
                                     colors = fieldColors,
                                     singleLine = true,
                                     modifier = Modifier.weight(1f)
                                 )
                                 OutlinedTextField(
-                                    value = sshPassword,
-                                    onValueChange = { sshPassword = it },
+                                    value = slowDnsPass,
+                                    onValueChange = { slowDnsPass = it },
                                     label = { Text("SSH Password", color = TextSecondary, fontSize = 11.sp) },
+                                    visualTransformation = if (showSlowDnsPass) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSlowDnsPass = !showSlowDnsPass }) {
+                                            Icon(
+                                                imageVector = if (showSlowDnsPass) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.1f)
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val ns = slowDnsNameserver.trim()
+                                    val pub = slowDnsPublicKey.trim()
+                                    val port = slowDnsPortText.toIntOrNull()
+                                    if (ns.isBlank() || pub.isBlank()) {
+                                        formError = "SlowDNS requires Nameserver and Public Key"
+                                        return@Button
+                                    }
+                                    if (port == null || port !in 1..65535) {
+                                        formError = "Port must be between 1 and 65535"
+                                        return@Button
+                                    }
+                                    val hostVal = slowDnsSshHost.trim().ifBlank { ns }
+                                    val resolverVal = slowDnsResolver.trim().ifBlank { "1.1.1.1:53" }
+                                    val userVal = slowDnsUser.trim().ifBlank { "root" }
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                        name = slowDnsName.trim().ifBlank { "SlowDNS $ns" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.SLOWDNS,
+                                        host = hostVal,
+                                        port = port,
+                                        password = "$userVal:${slowDnsPass.trim()}",
+                                        publicKey = pub,
+                                        dnsServer = resolverVal,
+                                        nameserver = ns,
+                                        subtitle = "SlowDNS ($resolverVal) • :$port",
+                                        pingMs = editingNode?.pingMs ?: 95,
+                                        isProtected = false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(
+                                    text = if (editingNode?.protocol == VpnProtocol.SLOWDNS) "Update SlowDNS" else "Save SlowDNS",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        } else {
+                            OutlinedTextField(
+                                value = zivpnName,
+                                onValueChange = { zivpnName = it },
+                                label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("SG ZIVPN UDP", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = zivpnHost,
+                                    onValueChange = { zivpnHost = it },
+                                    label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.7f)
+                                )
+                                OutlinedTextField(
+                                    value = zivpnPortText,
+                                    onValueChange = { zivpnPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = { Text("Port (1-65535)", color = TextSecondary, fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     colors = fieldColors,
                                     singleLine = true,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("5667", "443", "36712", "5300").forEach { quickPort ->
+                                    FilterChipButton(
+                                        label = quickPort,
+                                        selected = zivpnPortText == quickPort,
+                                        onClick = { zivpnPortText = quickPort }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = zivpnPassword,
+                                onValueChange = { zivpnPassword = it },
+                                label = { Text("Password / UDP Auth Key", color = TextSecondary, fontSize = 11.sp) },
+                                visualTransformation = if (showZivpnPass) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { showZivpnPass = !showZivpnPass }) {
+                                        Icon(
+                                            imageVector = if (showZivpnPass) {
+                                                Icons.Rounded.VisibilityOff
+                                            } else {
+                                                Icons.Rounded.Visibility
+                                            },
+                                            contentDescription = "Toggle Password Visibility",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = zivpnObfs,
+                                onValueChange = { zivpnObfs = it },
+                                label = { Text("Obfs / SNI (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    val cleanHost = zivpnHost.trim()
+                                    val port = zivpnPortText.toIntOrNull()
+                                    if (cleanHost.isBlank()) {
+                                        formError = "Please enter Host / IP"
+                                        return@Button
+                                    }
+                                    if (port == null || port !in 1..65535) {
+                                        formError = "Port must be between 1 and 65535"
+                                        return@Button
+                                    }
+                                    if (zivpnPassword.isBlank()) {
+                                        formError = "Please enter ZIVPN UDP Password / Auth Key"
+                                        return@Button
+                                    }
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                        name = zivpnName.trim().ifBlank { "ZIVPN $cleanHost" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.ZIVPN_UDP,
+                                        host = cleanHost,
+                                        port = port,
+                                        password = zivpnPassword.trim(),
+                                        sni = zivpnObfs.trim().ifBlank { null },
+                                        obfs = zivpnObfs.trim().ifBlank { null },
+                                        subtitle = "ZIVPN UDP • :$port",
+                                        pingMs = editingNode?.pingMs ?: 48,
+                                        isProtected = false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Text(
+                                    text = if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) "Update ZIVPN UDP" else "Save ZIVPN UDP",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                            }
                         }
                     }
+                }
+
+                if (!statusNotice.isNullOrBlank()) {
+                    Text(
+                        text = statusNotice!!,
+                        color = NeonGreen,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
 
                 if (!formError.isNullOrBlank()) {
@@ -2239,83 +2838,8 @@ fun CustomServerDialog(
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (activeModeTab == 0) {
-                        val parsed = ServerRepository.parseShareUri(uriText)
-                        parsed.onSuccess { node ->
-                            onSaveServer(node)
-                        }.onFailure { err ->
-                            formError = err.localizedMessage ?: "Invalid URI"
-                        }
-                    } else {
-                        val parsedPort = portText.toIntOrNull() ?: 443
-                        val cleanHost = host.trim().ifBlank { nameserver.trim() }
-                        if (cleanHost.isBlank()) {
-                            formError = "Please enter a Host or Nameserver"
-                            return@Button
-                        }
-                        if (protocol == VpnProtocol.SLOWDNS && (nameserver.isBlank() || publicKey.isBlank())) {
-                            formError = "SlowDNS requires Nameserver and Public Key"
-                            return@Button
-                        }
-                        val cleanCountry = countryCode.trim().lowercase().ifBlank { "sg" }
-                        val combinedCreds = when (protocol) {
-                            VpnProtocol.SHADOWSOCKS -> "${ssMethod.trim()}:${ssPassword.trim()}"
-                            VpnProtocol.TROJAN -> ssPassword.trim()
-                            VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS ->
-                                "${sshUsername.trim().ifBlank { "root" }}:${sshPassword.trim()}"
-                            else -> null
-                        }
-                        val displayTitle = name.trim().ifBlank { "${protocol.shortBadge} $cleanHost" }
-                        val node = ServerNode(
-                            id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
-                            name = displayTitle,
-                            countryCode = cleanCountry,
-                            countryName = cleanCountry.uppercase(),
-                            protocol = protocol,
-                            host = cleanHost,
-                            port = parsedPort,
-                            uuid = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) {
-                                uuid.trim()
-                            } else null,
-                            password = combinedCreds,
-                            sni = sni.trim().ifBlank { null },
-                            path = wsPath.trim().ifBlank { null },
-                            publicKey = publicKey.trim().ifBlank { null },
-                            dnsServer = if (protocol == VpnProtocol.SLOWDNS) dnsServer.trim().ifBlank { "1.1.1.1:53" } else null,
-                            nameserver = if (protocol == VpnProtocol.SLOWDNS) nameserver.trim().ifBlank { null } else null,
-                            customPayload = if (protocol == VpnProtocol.SSH_WS) customPayload.trim().ifBlank { null } else null,
-                            transport = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) transport else null,
-                            security = if (protocol in listOf(VpnProtocol.VLESS, VpnProtocol.VMESS, VpnProtocol.WEBSOCKET)) security else null,
-                            subtitle = "Custom ${protocol.displayName} • :$parsedPort",
-                            pingMs = editingNode?.pingMs ?: 45,
-                            isProtected = false,
-                            isCustom = true
-                        )
-                        onSaveServer(node)
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
-            ) {
-                Text(
-                    text = when {
-                        activeModeTab == 0 -> "Import & Save"
-                        editingNode != null -> "Update Server"
-                        else -> "Save Server"
-                    },
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextSecondary)
-            }
         }
-    )
+    }
 }
 
 @Composable

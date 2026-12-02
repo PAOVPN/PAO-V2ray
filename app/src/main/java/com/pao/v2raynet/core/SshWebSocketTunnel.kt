@@ -33,7 +33,7 @@ import javax.net.ssl.SSLSocketFactory
  * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
  *
  * Exposes a full SOCKS5 proxy on 127.0.0.1:10808 supporting both TCP CONNECT (0x01)
- * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding so hev-socks5-tunnel DNS works natively.
+ * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding for Xray direct TUN -> SOCKS routing.
  * All outbound sockets are explicitly passed to VpnService.protect(socket).
  */
 class SshWebSocketTunnel(
@@ -244,7 +244,7 @@ class SshWebSocketTunnel(
     }
 
     /**
-     * Handles SOCKS5 UDP ASSOCIATE (0x03) from hev-socks5-tunnel by relaying DNS queries
+     * Handles SOCKS5 UDP ASSOCIATE (0x03) from Xray SOCKS outbound by relaying DNS queries
      * (port 53) over SSH direct-tcpip TCP DNS (RFC 1035 2-byte length prefix).
      */
     private fun handleUdpAssociate(

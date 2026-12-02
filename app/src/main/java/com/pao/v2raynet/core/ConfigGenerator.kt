@@ -8,9 +8,9 @@ import com.pao.v2raynet.data.VpnProtocol
 
 /**
  * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Listens on local SOCKS5 127.0.0.1:10808, intercepts DNS (port 53) via dns-out -> tcp://1.1.1.1
- * over the proxy tunnel (preventing UDP DNS drops & bootstrap loops), and routes all TCP/UDP
- * traffic through VLESS, VMess, Shadowsocks, Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
+ * Uses Xray's native "tun" inbound driven directly via CoreController.startLoop(configJson, tunFd),
+ * with stats + policy enabled for queryAllOutboundTrafficStats() and routing for all protocols:
+ * VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP (Hysteria2), and local SOCKS5 (SSH-WS / SlowDNS).
  */
 object ConfigGenerator {
 
@@ -32,28 +32,43 @@ object ConfigGenerator {
             addProperty("loglevel", "warning")
         })
 
-        // Internal Xray DNS client used by dns-out (device port 53 queries).
-        // Prioritizing tcp://1.1.1.1 & tcp://8.8.8.8 ensures DNS resolves reliably
-        // even on WebSocket/CDN nodes that do not forward raw UDP datagrams.
+        // Enable Xray core stats so controller.queryAllOutboundTrafficStats() reports live bytes
+        root.add("stats", JsonObject())
+        root.add("policy", JsonObject().apply {
+            add("levels", JsonObject().apply {
+                add("0", JsonObject().apply {
+                    addProperty("statsUserUplink", true)
+                    addProperty("statsUserDownlink", true)
+                })
+            })
+            add("system", JsonObject().apply {
+                addProperty("statsOutboundUplink", true)
+                addProperty("statsOutboundDownlink", true)
+            })
+        })
+
+        // DNS configuration for Xray dns-out (port 53 interception from TUN)
         root.add("dns", JsonObject().apply {
             addProperty("tag", "dns-module")
             addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
-                add("tcp://1.1.1.1")
-                add("tcp://8.8.8.8")
                 add("1.1.1.1")
+                add("8.8.8.8")
+                add("tcp://1.1.1.1")
                 add("localhost")
             })
         })
 
-        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel.
-        // Setting settings.ip = "127.0.0.1" guarantees valid SOCKS5 UDP ASSOCIATE replies.
+        // Native Xray TUN inbound reading directly from xray.tun.fd set by Libv2ray.startLoop(configJson, tunFd)
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
-                addProperty("tag", "socks-in")
-                addProperty("port", LOCAL_SOCKS_PORT)
-                addProperty("listen", LOCAL_SOCKS_HOST)
-                addProperty("protocol", "socks")
+                addProperty("tag", "tun-in")
+                addProperty("protocol", "tun")
+                add("settings", JsonObject().apply {
+                    addProperty("name", "tun0")
+                    addProperty("MTU", 1500)
+                    addProperty("userLevel", 0)
+                })
                 add("sniffing", JsonObject().apply {
                     addProperty("enabled", true)
                     add("destOverride", JsonArray().apply {
@@ -62,12 +77,6 @@ object ConfigGenerator {
                         add("quic")
                     })
                     addProperty("routeOnly", false)
-                })
-                add("settings", JsonObject().apply {
-                    addProperty("auth", "noauth")
-                    addProperty("udp", true)
-                    addProperty("ip", LOCAL_SOCKS_HOST)
-                    addProperty("userLevel", 0)
                 })
             })
         })
@@ -94,10 +103,10 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
-                // 1. Intercept device DNS queries (port 53) entering socks-in -> dns-out
+                // 1. Intercept device DNS queries (port 53) from TUN -> dns-out
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    add("inboundTag", JsonArray().apply { add("tun-in") })
                     addProperty("port", "53")
                     addProperty("outboundTag", "dns-out")
                 })
@@ -130,10 +139,10 @@ object ConfigGenerator {
                     })
                 }
 
-                // 4. Route all remaining socks-in TCP & UDP traffic explicitly through proxy outbound
+                // 4. Route all remaining TUN TCP & UDP traffic explicitly through proxy outbound
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    add("inboundTag", JsonArray().apply { add("tun-in") })
                     addProperty("network", "tcp,udp")
                     addProperty("outboundTag", "proxy")
                 })
@@ -255,11 +264,21 @@ object ConfigGenerator {
             }
 
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
-                outbound.addProperty("protocol", "freedom")
+                // Route TUN packets via Xray's local SOCKS5 outbound into SshWebSocketTunnel on 127.0.0.1:10808
+                outbound.addProperty("protocol", "socks")
+                outbound.add("settings", JsonObject().apply {
+                    addProperty("address", LOCAL_SOCKS_HOST)
+                    addProperty("port", LOCAL_SOCKS_PORT)
+                })
             }
         }
 
-        if (muxEnabled && node.protocol != VpnProtocol.VLESS && node.protocol != VpnProtocol.ZIVPN_UDP) {
+        if (muxEnabled &&
+            node.protocol != VpnProtocol.VLESS &&
+            node.protocol != VpnProtocol.ZIVPN_UDP &&
+            node.protocol != VpnProtocol.SSH_WS &&
+            node.protocol != VpnProtocol.SLOWDNS
+        ) {
             outbound.add("mux", JsonObject().apply {
                 addProperty("enabled", true)
                 addProperty("concurrency", 8)

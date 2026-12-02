@@ -28,7 +28,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Android VpnService declaration for Xray-core, SSH-WS, SlowDNS & hev-socks5-tunnel -->
+        <!-- Android VpnService declaration for Libv2ray direct TUN, SSH-WS & SlowDNS -->
         <service
             android:name=".service.PaoVpnService"
             android:exported="false"

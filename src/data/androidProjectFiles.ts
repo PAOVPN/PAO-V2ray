@@ -72,7 +72,7 @@ android {
 
     packaging {
         jniLibs {
-            // Extracts libdnstt.so & libhev-socks5-tunnel.so to nativeLibraryDir
+            // Extracts libdnstt.so and libv2ray native libraries to nativeLibraryDir
             useLegacyPackaging = true
         }
         resources {
@@ -121,23 +121,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
-}
-`;
-
-export const TPROXY_SERVICE_KT = `package hev.htproxy
-
-/**
- * JNI bridge matching heiher/hev-socks5-tunnel (libhev-socks5-tunnel.so).
- * Package name must remain 'hev.htproxy' to match the native C JNI symbols.
- */
-object TProxyService {
-    init {
-        System.loadLibrary("hev-socks5-tunnel")
-    }
-
-    external fun TProxyStartService(configPath: String, fd: Int)
-    external fun TProxyStopService()
-    external fun TProxyGetStats(): LongArray?
 }
 `;
 
@@ -233,9 +216,9 @@ import com.pao.v2raynet.data.VpnProtocol
 
 /**
  * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Listens on local SOCKS5 127.0.0.1:10808, intercepts DNS (port 53) via dns-out -> tcp://1.1.1.1
- * over the proxy tunnel (preventing UDP DNS drops & bootstrap loops), and routes all TCP/UDP
- * traffic through VLESS, VMess, Shadowsocks, Trojan, WebSocket, or ZIVPN UDP (Hysteria2).
+ * Uses Xray's native "tun" inbound driven directly via CoreController.startLoop(configJson, tunFd),
+ * with stats + policy enabled for queryAllOutboundTrafficStats() and routing for all protocols:
+ * VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP (Hysteria2), and local SOCKS5 (SSH-WS / SlowDNS).
  */
 object ConfigGenerator {
 
@@ -257,28 +240,43 @@ object ConfigGenerator {
             addProperty("loglevel", "warning")
         })
 
-        // Internal Xray DNS client used by dns-out (device port 53 queries).
-        // Prioritizing tcp://1.1.1.1 & tcp://8.8.8.8 ensures DNS resolves reliably
-        // even on WebSocket/CDN nodes that do not forward raw UDP datagrams.
+        // Enable Xray core stats so controller.queryAllOutboundTrafficStats() reports live bytes
+        root.add("stats", JsonObject())
+        root.add("policy", JsonObject().apply {
+            add("levels", JsonObject().apply {
+                add("0", JsonObject().apply {
+                    addProperty("statsUserUplink", true)
+                    addProperty("statsUserDownlink", true)
+                })
+            })
+            add("system", JsonObject().apply {
+                addProperty("statsOutboundUplink", true)
+                addProperty("statsOutboundDownlink", true)
+            })
+        })
+
+        // DNS configuration for Xray dns-out (port 53 interception from TUN)
         root.add("dns", JsonObject().apply {
             addProperty("tag", "dns-module")
             addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
-                add("tcp://1.1.1.1")
-                add("tcp://8.8.8.8")
                 add("1.1.1.1")
+                add("8.8.8.8")
+                add("tcp://1.1.1.1")
                 add("localhost")
             })
         })
 
-        // Local SOCKS5 inbound on 127.0.0.1:10808 fed by hev-socks5-tunnel.
-        // Setting settings.ip = "127.0.0.1" guarantees valid SOCKS5 UDP ASSOCIATE replies.
+        // Native Xray TUN inbound reading directly from xray.tun.fd set by Libv2ray.startLoop(configJson, tunFd)
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
-                addProperty("tag", "socks-in")
-                addProperty("port", LOCAL_SOCKS_PORT)
-                addProperty("listen", LOCAL_SOCKS_HOST)
-                addProperty("protocol", "socks")
+                addProperty("tag", "tun-in")
+                addProperty("protocol", "tun")
+                add("settings", JsonObject().apply {
+                    addProperty("name", "tun0")
+                    addProperty("MTU", 1500)
+                    addProperty("userLevel", 0)
+                })
                 add("sniffing", JsonObject().apply {
                     addProperty("enabled", true)
                     add("destOverride", JsonArray().apply {
@@ -287,12 +285,6 @@ object ConfigGenerator {
                         add("quic")
                     })
                     addProperty("routeOnly", false)
-                })
-                add("settings", JsonObject().apply {
-                    addProperty("auth", "noauth")
-                    addProperty("udp", true)
-                    addProperty("ip", LOCAL_SOCKS_HOST)
-                    addProperty("userLevel", 0)
                 })
             })
         })
@@ -319,10 +311,10 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
-                // 1. Intercept device DNS queries (port 53) entering socks-in -> dns-out
+                // 1. Intercept device DNS queries (port 53) from TUN -> dns-out
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    add("inboundTag", JsonArray().apply { add("tun-in") })
                     addProperty("port", "53")
                     addProperty("outboundTag", "dns-out")
                 })
@@ -355,10 +347,10 @@ object ConfigGenerator {
                     })
                 }
 
-                // 4. Route all remaining socks-in TCP & UDP traffic explicitly through proxy outbound
+                // 4. Route all remaining TUN TCP & UDP traffic explicitly through proxy outbound
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply { add("socks-in") })
+                    add("inboundTag", JsonArray().apply { add("tun-in") })
                     addProperty("network", "tcp,udp")
                     addProperty("outboundTag", "proxy")
                 })
@@ -480,11 +472,21 @@ object ConfigGenerator {
             }
 
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
-                outbound.addProperty("protocol", "freedom")
+                // Route TUN packets via Xray's local SOCKS5 outbound into SshWebSocketTunnel on 127.0.0.1:10808
+                outbound.addProperty("protocol", "socks")
+                outbound.add("settings", JsonObject().apply {
+                    addProperty("address", LOCAL_SOCKS_HOST)
+                    addProperty("port", LOCAL_SOCKS_PORT)
+                })
             }
         }
 
-        if (muxEnabled && node.protocol != VpnProtocol.VLESS && node.protocol != VpnProtocol.ZIVPN_UDP) {
+        if (muxEnabled &&
+            node.protocol != VpnProtocol.VLESS &&
+            node.protocol != VpnProtocol.ZIVPN_UDP &&
+            node.protocol != VpnProtocol.SSH_WS &&
+            node.protocol != VpnProtocol.SLOWDNS
+        ) {
             outbound.add("mux", JsonObject().apply {
                 addProperty("enabled", true)
                 addProperty("concurrency", 8)
@@ -653,7 +655,7 @@ import javax.net.ssl.SSLSocketFactory
  * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
  *
  * Exposes a full SOCKS5 proxy on 127.0.0.1:10808 supporting both TCP CONNECT (0x01)
- * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding so hev-socks5-tunnel DNS works natively.
+ * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding for Xray direct TUN -> SOCKS routing.
  * All outbound sockets are explicitly passed to VpnService.protect(socket).
  */
 class SshWebSocketTunnel(
@@ -864,7 +866,7 @@ class SshWebSocketTunnel(
     }
 
     /**
-     * Handles SOCKS5 UDP ASSOCIATE (0x03) from hev-socks5-tunnel by relaying DNS queries
+     * Handles SOCKS5 UDP ASSOCIATE (0x03) from Xray SOCKS outbound by relaying DNS queries
      * (port 53) over SSH direct-tcpip TCP DNS (RFC 1035 2-byte length prefix).
      */
     private fun handleUdpAssociate(
@@ -1353,6 +1355,7 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
@@ -1364,7 +1367,6 @@ import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
-import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1376,17 +1378,16 @@ import kotlinx.coroutines.launch
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
-import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
- * Production Android VpnService implementing all tunneling engines:
- * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> AndroidLibXrayLite (libv2ray.aar) on SOCKS5 127.0.0.1:10808
- * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/HTTPS WebSocket Upgrade + SOCKS5 127.0.0.1:10808 (TCP + UDP DNS)
- * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (127.0.0.1:7000) -> JSch SOCKS5 :10808
- * 4. TUN Routing -> VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8) + detached FD -> hev-socks5-tunnel
- * 5. Loop Prevention -> addDisallowedApplication(packageName) for Xray-core & dnstt + explicit VpnService.protect() for SSH/UDP
+ * Production Android VpnService using 2dust/AndroidLibXrayLite (libv2ray.aar) direct TUN loop:
+ * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> Xray-core native "tun" inbound via startLoop(configJson, tunFd)
+ * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/WS Upgrade on 127.0.0.1:10808 bridged by Xray-core "tun" -> "socks" outbound
+ * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (:7000) -> JSch (:10808) bridged by Xray-core "tun" -> "socks"
+ * 4. Loop Prevention -> addDisallowedApplication(packageName) for Xray/dnstt + VpnService.protect() for SSH/UDP sockets
+ * 5. Real Telemetry -> CoreController.queryAllOutboundTrafficStats() parsed every second
  */
 class PaoVpnService : VpnService() {
 
@@ -1400,7 +1401,6 @@ class PaoVpnService : VpnService() {
 
     private var connectJob: Job? = null
     private var statsJob: Job? = null
-    private var tproxyRunning = false
 
     override fun onCreate() {
         super.onCreate()
@@ -1454,76 +1454,76 @@ class PaoVpnService : VpnService() {
 
         connectJob = serviceScope.launch {
             try {
+                // Ensure Xray environment variables & allow-insecure flags are set before starting core
+                Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+                runCatching {
+                    Os.setenv("xray.vless.allow_insecure", "1", true)
+                    Os.setenv("XRAY_VLESS_ALLOWINSECURE", "true", true)
+                }.onFailure { err ->
+                    VpnRuntimeState.appendLog("WARN", "Os.setenv warning: \${err.message}")
+                }
+
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[1/4] Establishing TUN interface (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8)..."
+                    "[1/3] Establishing TUN interface (10.0.0.2/24, DNS 1.1.1.1 / 8.8.8.8)..."
                 )
 
-                // Step 1: Establish TUN interface with addDisallowedApplication(packageName)
-                // so all Xray-core / dnstt / JSch outbound sockets bypass the VPN interface cleanly.
                 val tunPfd = establishVpnTun(node)
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 vpnInterface = tunPfd
 
-                // Step 2: Start protocol-specific engine listening on SOCKS5 127.0.0.1:10808
-                VpnRuntimeState.appendLog(
-                    "CORE",
-                    "[2/4] Starting \${node.protocol.displayName} engine -> \${node.host}:\${node.port}"
-                )
-                when (node.protocol) {
-                    VpnProtocol.VLESS,
-                    VpnProtocol.VMESS,
-                    VpnProtocol.SHADOWSOCKS,
-                    VpnProtocol.WEBSOCKET,
-                    VpnProtocol.TROJAN,
-                    VpnProtocol.ZIVPN_UDP -> {
-                        startXrayCore(node, bypassLan, muxEnabled)
-                    }
+                // If SSH-WS or SlowDNS, start local SOCKS5 forwarder on 127.0.0.1:10808 first
+                // so Xray's "tun-in" -> "socks" outbound has a live upstream bridge immediately.
+                if (node.protocol == VpnProtocol.SSH_WS) {
+                    VpnRuntimeState.appendLog(
+                        "CORE",
+                        "[2/3] Starting SSH WebSocket tunnel -> \${node.host}:\${node.port}"
+                    )
+                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                    sshTunnel = tunnel
+                    tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
+                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                } else if (node.protocol == VpnProtocol.SLOWDNS) {
+                    VpnRuntimeState.appendLog(
+                        "CORE",
+                        "[2/3] Starting SlowDNS (libdnstt.so) + SSH tunnel -> \${node.nameserver ?: node.host}"
+                    )
+                    val dnsTunnel = SlowDnsTunnel(
+                        nativeLibDir = applicationInfo.nativeLibraryDir,
+                        protectUdpSocket = { udpSocket -> protect(udpSocket) }
+                    )
+                    slowDnsTunnel = dnsTunnel
+                    dnsTunnel.start(node, scope = serviceScope)
 
-                    VpnProtocol.SSH_WS -> {
-                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                        sshTunnel = tunnel
-                        tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
-                    }
+                    delay(800L)
 
-                    VpnProtocol.SLOWDNS -> {
-                        val dnsTunnel = SlowDnsTunnel(
-                            nativeLibDir = applicationInfo.nativeLibraryDir,
-                            protectUdpSocket = { udpSocket -> protect(udpSocket) }
-                        )
-                        slowDnsTunnel = dnsTunnel
-                        dnsTunnel.start(node, scope = serviceScope)
-
-                        // Give dnstt-client time to bind 127.0.0.1:7000
-                        delay(800L)
-
-                        val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                        sshTunnel = tunnel
-                        tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
-                    }
+                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
+                    sshTunnel = tunnel
+                    tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
+                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
                 }
 
-                // Step 3: Verify SOCKS5 proxy port 127.0.0.1:10808 is accepting connections
-                waitForLocalSocksPort(
-                    ConfigGenerator.LOCAL_SOCKS_HOST,
-                    ConfigGenerator.LOCAL_SOCKS_PORT
-                )
-                VpnRuntimeState.appendLog(
-                    "INFO",
-                    "[3/4] Verified SOCKS5 listener ready on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                )
+                // Detach TUN FD and pass directly into Libv2ray CoreController.startLoop(configJson, tunFd)
+                val tunFd = tunPfd.detachFd()
+                vpnInterface = null
+                if (tunFd <= 0) {
+                    throw IllegalStateException("Invalid detached TUN fd: $tunFd")
+                }
 
-                // Step 4: Detach TUN FD ownership to hev-socks5-tunnel (JNI)
-                startHevSocks5Tunnel(tunPfd)
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "[3/3] Starting Libv2ray direct TUN loop (tunFd=$tunFd) -> \${node.protocol.displayName}"
+                )
+                startXrayDirectTun(node, bypassLan, muxEnabled, tunFd)
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
-                    "Connected • TUN 10.0.0.2/24 -> 127.0.0.1:\${ConfigGenerator.LOCAL_SOCKS_PORT} (\${node.protocol.displayName})"
+                    "Connected • Libv2ray direct TUN active (tunFd=$tunFd, \${node.protocol.displayName})"
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
-                // Step 5: Poll real tunnel/device TrafficStats and verify RX/TX flow
+                // Poll real outbound upload/download speeds from Libv2ray
                 startTrafficStatsMonitor(node.protocol.displayName)
             } catch (e: Exception) {
                 val fullError = buildString {
@@ -1541,11 +1541,16 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private fun startXrayCore(node: ServerNode, bypassLan: Boolean, muxEnabled: Boolean) {
+    private fun startXrayDirectTun(
+        node: ServerNode,
+        bypassLan: Boolean,
+        muxEnabled: Boolean,
+        tunFd: Int
+    ) {
         val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
         VpnRuntimeState.appendLog(
             "INFO",
-            "ConfigGenerator built \${node.protocol.displayName} JSON (DNS dns-out -> tcp://1.1.1.1, SOCKS5 127.0.0.1:10808)"
+            "ConfigGenerator built \${node.protocol.displayName} TUN JSON (DNS 1.1.1.1 / 8.8.8.8, stats enabled)"
         )
 
         val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -1568,10 +1573,8 @@ class PaoVpnService : VpnService() {
         })
         coreController = controller
 
-        // Passing tunFd = 0 keeps Xray as a local SOCKS5 proxy on 127.0.0.1:10808
-        // while hev-socks5-tunnel drives the detached TUN file descriptor.
         try {
-            controller.startLoop(configJson, 0)
+            controller.startLoop(configJson, tunFd)
         } catch (e: Exception) {
             val detail = e.message ?: e.localizedMessage ?: e.toString()
             VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
@@ -1591,7 +1594,7 @@ class PaoVpnService : VpnService() {
             if (ready) return
             delay(150L)
         }
-        throw IllegalStateException("Local SOCKS5 proxy $host:$port did not start listening")
+        throw IllegalStateException("Local SOCKS5 bridge $host:$port did not start listening")
     }
 
     private fun establishVpnTun(node: ServerNode): ParcelFileDescriptor? {
@@ -1607,13 +1610,13 @@ class PaoVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        // Crucial: Exclude this app's UID from the VPN TUN so Xray-core (Go sockets),
-        // dnstt, and JSch outbound sockets never loop back into tun0.
+        // Exclude this app's UID from the VPN TUN so Xray-core, dnstt, and JSch
+        // outbound sockets never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
                 "INFO",
-                "Loop prevention: excluded $packageName from TUN routing"
+                "Socket protection: addDisallowedApplication($packageName) active"
             )
         } catch (e: Exception) {
             VpnRuntimeState.appendLog(
@@ -1625,87 +1628,54 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startHevSocks5Tunnel(tunPfd: ParcelFileDescriptor) {
-        val configFile = File(filesDir, "hev-socks5-tunnel.yml")
-        configFile.writeText(
-            """
-            tunnel:
-              name: tun0
-              mtu: 1500
-              multi-queue: false
-              ipv4: 10.0.0.2
-            socks5:
-              port: \${ConfigGenerator.LOCAL_SOCKS_PORT}
-              address: \${ConfigGenerator.LOCAL_SOCKS_HOST}
-              udp: 'udp'
-            misc:
-              task-stack-size: 81920
-              log-level: warn
-            """.trimIndent()
-        )
-
-        // Transfer native TUN fd ownership via detachFd() to hev-socks5-tunnel
-        val detachedFd = tunPfd.detachFd()
-        vpnInterface = null
-        if (detachedFd <= 0) {
-            throw IllegalStateException("Invalid detached TUN fd: $detachedFd")
-        }
-
-        VpnRuntimeState.appendLog(
-            "INFO",
-            "[4/4] Starting hev-socks5-tunnel (detachedFd=$detachedFd, \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}, udp='udp')"
-        )
-        TProxyService.TProxyStartService(configFile.absolutePath, detachedFd)
-        tproxyRunning = true
-    }
-
     private fun startTrafficStatsMonitor(protocolName: String) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            var prevDown = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-            var prevUp = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var sessionDown = 0L
             var sessionUp = 0L
-            var loggedActiveRx = false
-            var txWithoutRxSeconds = 0
+            var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
+            var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
+            var loggedActiveFlow = false
 
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
 
-                val tproxyStats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
-                if (tproxyStats != null && tproxyStats.size >= 4) {
-                    // hev-socks5-tunnel stats array: [txPackets, txBytes, rxPackets, rxBytes]
-                    val currUp = tproxyStats[1].coerceAtLeast(0L)
-                    val currDown = tproxyStats[3].coerceAtLeast(0L)
-                    val downBps = (currDown - sessionDown).coerceAtLeast(0L)
-                    val upBps = (currUp - sessionUp).coerceAtLeast(0L)
-                    sessionDown = currDown
-                    sessionUp = currUp
-                    VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+                val statsRaw = runCatching {
+                    coreController?.queryAllOutboundTrafficStats().orEmpty()
+                }.getOrDefault("")
 
-                    if (!loggedActiveRx && sessionDown > 0L) {
-                        loggedActiveRx = true
+                if (statsRaw.isNotBlank()) {
+                    var deltaDown = 0L
+                    var deltaUp = 0L
+                    statsRaw.split(";").forEach { entry ->
+                        val parts = entry.split(",")
+                        if (parts.size == 3 && parts[0] != "block") {
+                            val bytes = parts[2].toLongOrNull() ?: 0L
+                            when (parts[1]) {
+                                "downlink" -> deltaDown += bytes
+                                "uplink" -> deltaUp += bytes
+                            }
+                        }
+                    }
+                    sessionDown += deltaDown
+                    sessionUp += deltaUp
+                    VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
+
+                    if (!loggedActiveFlow && sessionDown > 0L) {
+                        loggedActiveFlow = true
                         VpnRuntimeState.appendLog(
                             "OK",
-                            "Packet flow confirmed via $protocolName (TX=\${tproxyStats[0]} pkts, RX=\${tproxyStats[2]} pkts)"
+                            "Live traffic verified via $protocolName (DL=\${sessionDown}B / UL=\${sessionUp}B)"
                         )
-                    } else if (sessionUp > 0L && sessionDown == 0L) {
-                        txWithoutRxSeconds++
-                        if (txWithoutRxSeconds == 6) {
-                            VpnRuntimeState.appendLog(
-                                "WARN",
-                                "TUN TX active (\${tproxyStats[0]} pkts) with 0 RX yet — verify remote server credentials, host/SNI, or port reachability"
-                            )
-                        }
                     }
                 } else {
                     val currRx = TrafficStats.getTotalRxBytes()
                     val currTx = TrafficStats.getTotalTxBytes()
                     if (currRx != TrafficStats.UNSUPPORTED.toLong() && currTx != TrafficStats.UNSUPPORTED.toLong()) {
-                        val downBps = (currRx - prevDown).coerceAtLeast(0L)
-                        val upBps = (currTx - prevUp).coerceAtLeast(0L)
-                        prevDown = currRx
-                        prevUp = currTx
+                        val downBps = (currRx - prevRx).coerceAtLeast(0L)
+                        val upBps = (currTx - prevTx).coerceAtLeast(0L)
+                        prevRx = currRx
+                        prevTx = currTx
                         sessionDown += downBps
                         sessionUp += upBps
                         VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
@@ -1719,11 +1689,6 @@ class PaoVpnService : VpnService() {
         statsJob?.cancel()
         statsJob = null
 
-        if (tproxyRunning) {
-            runCatching { TProxyService.TProxyStopService() }
-            tproxyRunning = false
-        }
-
         runCatching { coreController?.stopLoop() }
         coreController = null
 
@@ -1733,7 +1698,7 @@ class PaoVpnService : VpnService() {
         slowDnsTunnel?.stop()
         slowDnsTunnel = null
 
-        // Only close vpnInterface if detachFd() was not yet handed to hev-socks5-tunnel
+        // Only close vpnInterface if detachFd() had not yet transferred ownership to Xray
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -5843,7 +5808,7 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
             </intent-filter>
         </activity>
 
-        <!-- Android VpnService declaration for Xray-core, SSH-WS, SlowDNS & hev-socks5-tunnel -->
+        <!-- Android VpnService declaration for Libv2ray direct TUN, SSH-WS & SlowDNS -->
         <service
             android:name=".service.PaoVpnService"
             android:exported="false"
@@ -5874,12 +5839,11 @@ export const THEMES_XML = `<?xml version="1.0" encoding="utf-8"?>
 </resources>
 `;
 
-export const PROGUARD_RULES = `# Keep Gson, JSch, Libv2ray & hev.htproxy JNI symbols intact for release builds
+export const PROGUARD_RULES = `# Keep Gson, JSch & Libv2ray symbols intact for release builds
 -keepattributes Signature
 -keepattributes *Annotation*
 -keep class com.pao.v2raynet.data.** { *; }
 -keep class com.pao.v2raynet.core.** { *; }
--keep class hev.htproxy.** { *; }
 -keep class libv2ray.** { *; }
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn okhttp3.**
@@ -5970,29 +5934,8 @@ jobs:
       - name: Fetch AndroidLibXrayLite (libv2ray.aar)
         run: |
           mkdir -p app/libs
-          curl -fSL "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar" \\
-            -o app/libs/libv2ray.aar
+          curl -L -o app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar
           ls -lh app/libs/libv2ray.aar
-
-      - name: Build libhev-socks5-tunnel.so via Android NDK
-        run: |
-          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
-          echo "Using Android NDK: $NDK_DIR"
-          rm -rf /tmp/hev-socks5-tunnel
-          git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git /tmp/hev-socks5-tunnel
-          cd /tmp/hev-socks5-tunnel
-          "$NDK_DIR/ndk-build" \\
-            NDK_PROJECT_PATH=. \\
-            APP_BUILD_SCRIPT=Android.mk \\
-            NDK_APPLICATION_MK=Application.mk \\
-            APP_MODULES=hev-socks5-tunnel \\
-            APP_ABI="arm64-v8a armeabi-v7a" \\
-            APP_PLATFORM=android-24 \\
-            -j"$(nproc)"
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
-          cp /tmp/hev-socks5-tunnel/libs/arm64-v8a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
-          cp /tmp/hev-socks5-tunnel/libs/armeabi-v7a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
-          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
 
       - name: Build SlowDNS libdnstt.so (arm64-v8a & armeabi-v7a)
         run: |
@@ -6209,7 +6152,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'VPN Engine Core',
     language: 'kotlin',
     summary:
-      'Real VpnService orchestrating libv2ray.aar, SshWebSocketTunnel, SlowDnsTunnel, VpnService.Builder + hev-socks5-tunnel & socket protection.',
+      'Real VpnService running Libv2ray direct TUN loop (startLoop with detached tunFd), Os.setenv flags, queryAllOutboundTrafficStats, SSH-WS, and SlowDNS.',
     content: PAO_VPN_SERVICE_KT,
   },
   {
@@ -6218,7 +6161,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'VPN Engine Core',
     language: 'kotlin',
     summary:
-      'Dynamic Xray JSON builder (SOCKS5 127.0.0.1:10808) for VLESS, VMess, Shadowsocks, WebSocket, TLS & Reality.',
+      'Dynamic Xray v26 JSON builder with native tun inbound, stats/policy, DNS routing, and local SOCKS5 outbound for SSH/SlowDNS.',
     content: CONFIG_GENERATOR_KT,
   },
   {
@@ -6240,21 +6183,12 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     content: SLOW_DNS_TUNNEL_KT,
   },
   {
-    path: 'app/src/main/java/hev/htproxy/TProxyService.kt',
-    name: 'hev/htproxy/TProxyService.kt',
-    group: 'VPN Engine Core',
-    language: 'kotlin',
-    summary:
-      'JNI interface for libhev-socks5-tunnel.so (TProxyStartService, TProxyStopService, TProxyGetStats).',
-    content: TPROXY_SERVICE_KT,
-  },
-  {
     path: 'app/src/main/java/com/pao/v2raynet/core/VpnRuntimeState.kt',
     name: 'VpnRuntimeState.kt',
     group: 'VPN Engine Core',
     language: 'kotlin',
     summary:
-      'StateFlow telemetry bus streaming tunnel status, TrafficStats/TProxy stats, and live logs to Compose UI.',
+      'StateFlow telemetry bus streaming tunnel status, Libv2ray outbound traffic stats, and live logs to Compose UI.',
     content: VPN_RUNTIME_STATE_KT,
   },
   {
@@ -6402,7 +6336,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'proguard-rules.pro',
     group: 'Manifest & Resources',
     language: 'proguard',
-    summary: 'R8 keep rules for libv2ray, hev.htproxy JNI, Gson, and JSch.',
+    summary: 'R8 keep rules for libv2ray, Gson, and JSch.',
     content: PROGUARD_RULES,
   },
   {
@@ -6411,7 +6345,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'GitHub Actions & Config',
     language: 'yaml',
     summary:
-      'Fetches libv2ray.aar, compiles libhev-socks5-tunnel.so via NDK, builds libdnstt.so via Go, and runs ./gradlew assembleDebug.',
+      'Downloads official AndroidLibXrayLite (libv2ray.aar), builds libdnstt.so via Go, and runs ./gradlew assembleDebug.',
     content: GITHUB_WORKFLOW_YML,
   },
   {

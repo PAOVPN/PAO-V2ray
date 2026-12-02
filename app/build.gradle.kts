@@ -56,7 +56,7 @@ android {
 
     packaging {
         jniLibs {
-            // Extracts libdnstt.so & libhev-socks5-tunnel.so to nativeLibraryDir
+            // Extracts libdnstt.so and libv2ray native libraries to nativeLibraryDir
             useLegacyPackaging = true
         }
         resources {

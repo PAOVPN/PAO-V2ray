@@ -139,6 +139,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.google.gson.Gson
+import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.LogEntry
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
@@ -173,6 +174,7 @@ enum class BottomTab(val label: String) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashReporter.install(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -232,7 +234,9 @@ fun PaoV2RayApp() {
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
     var activeTab by remember { mutableStateOf(BottomTab.APP) }
 
-    var isLogExpanded by remember { mutableStateOf(false) }
+    val restoredCrash = remember { CrashReporter.restorePendingCrashToLog(context) }
+
+    var isLogExpanded by remember { mutableStateOf(restoredCrash) }
     var showServerSheet by remember { mutableStateOf(false) }
     var showCustomServerDialog by remember { mutableStateOf(false) }
     var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = Link/File, 1 = Manual Config
@@ -254,24 +258,39 @@ fun PaoV2RayApp() {
             showServerSheet = true
             return
         }
-        val intent = Intent(context, PaoVpnService::class.java).apply {
-            action = PaoVpnService.ACTION_START
-            putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(target))
-            putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
-            putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        try {
+            val intent = Intent(context, PaoVpnService::class.java).apply {
+                action = PaoVpnService.ACTION_START
+                putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(target))
+                putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
+                putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Failed to launch VPN service (${t.javaClass.simpleName}): ${t.message}"
+            )
+            isLogExpanded = true
         }
     }
 
     fun stopVpnService() {
-        val intent = Intent(context, PaoVpnService::class.java).apply {
-            action = PaoVpnService.ACTION_STOP
+        try {
+            val intent = Intent(context, PaoVpnService::class.java).apply {
+                action = PaoVpnService.ACTION_STOP
+            }
+            context.startService(intent)
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Failed to stop VPN service (${t.javaClass.simpleName}): ${t.message}"
+            )
         }
-        context.startService(intent)
     }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(

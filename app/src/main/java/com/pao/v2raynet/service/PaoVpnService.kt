@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -15,10 +16,12 @@ import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
+import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
 import hev.htproxy.TProxyService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,8 +61,14 @@ class PaoVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(this)
         configureXrayAllowInsecureEnv()
-        Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+        try {
+            filesDir.mkdirs()
+            Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Libv2ray.initCoreEnv failed: ${buildThrowableSummary(t)}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -77,24 +86,55 @@ class PaoVpnService : VpnService() {
 
                 val node = try {
                     gson.fromJson(nodeJson, ServerNode::class.java)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     null
                 }
 
                 if (node == null || node.host.isBlank()) {
+                    // Always satisfy startForeground contract before stopping on API 26+/34+
+                    startForegroundCompat(
+                        buildNotification("PAO V2Ray NET", "Xray", "Stopping...")
+                    )
                     VpnRuntimeState.appendLog("WARN", "Cannot start VPN: no valid server selected")
+                    stopForegroundCompat()
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
-                startForeground(
-                    NOTIFICATION_ID,
+                startForegroundCompat(
                     buildNotification(node.name, node.protocol.displayName, "Connecting...")
                 )
                 launchTunnelPipeline(node, bypassLan, muxEnabled)
             }
         }
         return START_STICKY
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "startForeground failed: ${buildThrowableSummary(t)}"
+            )
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+            // Ignore
+        }
     }
 
     private fun launchTunnelPipeline(
@@ -110,7 +150,12 @@ class PaoVpnService : VpnService() {
         connectJob = serviceScope.launch {
             try {
                 configureXrayAllowInsecureEnv()
-                Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+                try {
+                    filesDir.mkdirs()
+                    Libv2ray.initCoreEnv(filesDir.absolutePath, "")
+                } catch (t: Throwable) {
+                    throw IllegalStateException("Libv2ray.initCoreEnv failed: ${buildThrowableSummary(t)}", t)
+                }
 
                 // Step 1: Start Xray-core listening on local SOCKS5 127.0.0.1:10808 (UDP + TCP)
                 VpnRuntimeState.appendLog(
@@ -142,9 +187,15 @@ class PaoVpnService : VpnService() {
                 val yamlFile = writeHevSocks5Yaml()
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, udp=udp)"
+                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, cfg=${yamlFile.name})"
                 )
-                TProxyService.TProxyStartService(yamlFile.absolutePath, tunFd)
+                val startRes = TProxyService.safeStartService(yamlFile.absolutePath, tunFd)
+                startRes.onFailure { t ->
+                    throw IllegalStateException(
+                        "hev-socks5-tunnel native error: ${buildThrowableSummary(t)}",
+                        t
+                    )
+                }
                 tproxyStarted = true
 
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
@@ -156,17 +207,10 @@ class PaoVpnService : VpnService() {
 
                 // Poll real outbound + TUN traffic counters
                 startTrafficStatsMonitor(node.protocol.displayName)
-            } catch (e: Exception) {
-                val fullError = buildString {
-                    append(e.message ?: e.localizedMessage ?: e.toString())
-                    var cause = e.cause
-                    while (cause != null) {
-                        append(" -> ")
-                        append(cause.message ?: cause.toString())
-                        cause = cause.cause
-                    }
-                }
-                VpnRuntimeState.appendLog("WARN", "Tunnel start failed: $fullError")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                VpnRuntimeState.appendLog("WARN", "Tunnel start failed: ${buildThrowableSummary(t)}")
                 stopAllTunnels(userInitiated = false)
             }
         }
@@ -184,66 +228,82 @@ class PaoVpnService : VpnService() {
             "Xray config ready: ${node.protocol.displayName} • net=${node.transport ?: "tcp"} • sec=${node.security ?: "none"} • port=${node.port}"
         )
 
-        val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
-            override fun startup(): Long {
-                VpnRuntimeState.appendLog("CORE", "AndroidLibXrayLite core startup complete")
-                return 0L
-            }
-
-            override fun shutdown(): Long {
-                VpnRuntimeState.appendLog("WARN", "AndroidLibXrayLite core shut down")
-                return 0L
-            }
-
-            override fun onEmitStatus(code: Long, message: String?): Long {
-                val raw = message?.trim().orEmpty()
-                if (raw.isNotEmpty()) {
-                    raw.lineSequence()
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .forEach { line ->
-                            val level = when {
-                                line.contains("error", ignoreCase = true) ||
-                                    line.contains("failed", ignoreCase = true) ||
-                                    line.contains("warn", ignoreCase = true) -> "WARN"
-                                else -> "INFO"
-                            }
-                            VpnRuntimeState.appendLog(level, "[XRAY] $line")
-                        }
+        val controller = try {
+            Libv2ray.newCoreController(object : CoreCallbackHandler {
+                override fun startup(): Long {
+                    return try {
+                        VpnRuntimeState.appendLog("CORE", "AndroidLibXrayLite core startup complete")
+                        0L
+                    } catch (_: Throwable) {
+                        0L
+                    }
                 }
-                return 0L
-            }
-        })
+
+                override fun shutdown(): Long {
+                    return try {
+                        VpnRuntimeState.appendLog("WARN", "AndroidLibXrayLite core shut down")
+                        0L
+                    } catch (_: Throwable) {
+                        0L
+                    }
+                }
+
+                override fun onEmitStatus(code: Long, message: String?): Long {
+                    return try {
+                        val raw = message?.trim().orEmpty()
+                        if (raw.isNotEmpty()) {
+                            raw.lineSequence()
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                                .forEach { line ->
+                                    val level = when {
+                                        line.contains("error", ignoreCase = true) ||
+                                            line.contains("failed", ignoreCase = true) ||
+                                            line.contains("warn", ignoreCase = true) -> "WARN"
+                                        else -> "INFO"
+                                    }
+                                    VpnRuntimeState.appendLog(level, "[XRAY] $line")
+                                }
+                        }
+                        0L
+                    } catch (_: Throwable) {
+                        0L
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Libv2ray.newCoreController error: ${buildThrowableSummary(t)}")
+            throw t
+        }
         coreController = controller
 
         try {
             // Pass tunFd = 0 because hev-socks5-tunnel owns TUN packet I/O and forwards into 127.0.0.1:10808
             controller.startLoop(configJson, 0)
-        } catch (e: Exception) {
-            val detail = e.message ?: e.localizedMessage ?: e.toString()
-            VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
-            throw e
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Xray startLoop error: ${buildThrowableSummary(t)}")
+            throw t
         }
     }
 
     private fun configureXrayAllowInsecureEnv() {
-        runCatching {
+        try {
             Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
             Os.setenv("XRAY_VLESS_ALLOWINSECURE", "true", true)
             Os.setenv("xray.vless.allowInsecure", "true", true)
             Os.setenv("xray.vless.allow_insecure", "1", true)
-        }.onFailure { err ->
-            VpnRuntimeState.appendLog("WARN", "Os.setenv warning: ${err.message}")
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Os.setenv warning: ${t.message}")
         }
 
-        runCatching {
+        try {
             System.setProperty("xray.vless.allowInsecure", "true")
             System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
-        }.onFailure { err ->
-            VpnRuntimeState.appendLog("WARN", "System.setProperty warning: ${err.message}")
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "System.setProperty warning: ${t.message}")
         }
 
-        runCatching {
+        try {
             val envSetter = Libv2ray::class.java.methods.firstOrNull { method ->
                 (method.name == "setEnv" || method.name == "setEnvVariable") &&
                     method.parameterTypes.size == 2 &&
@@ -252,25 +312,22 @@ class PaoVpnService : VpnService() {
             }
             envSetter?.invoke(null, "XRAY_VLESS_ALLOW_INSECURE", "true")
             envSetter?.invoke(null, "xray.vless.allowInsecure", "true")
+        } catch (_: Throwable) {
+            // Optional helper depending on Libv2ray build
         }
     }
 
     private fun writeHevSocks5Yaml(): File {
+        cacheDir.mkdirs()
         val yaml = """
             tunnel:
-              name: tun0
               mtu: 1500
-              ipv4: 10.0.0.2
             socks5:
               port: ${ConfigGenerator.LOCAL_SOCKS_PORT}
               address: ${ConfigGenerator.LOCAL_SOCKS_HOST}
               udp: 'udp'
             misc:
               task-stack-size: 81920
-              tcp-read-write-timeout: 300000
-              udp-read-write-timeout: 60000
-              log-file: stderr
-              log-level: warn
         """.trimIndent() + "\n"
 
         val configFile = File(cacheDir, "hev-socks5-tunnel.yaml")
@@ -280,13 +337,15 @@ class PaoVpnService : VpnService() {
 
     private suspend fun waitForLocalSocksPort(host: String, port: Int) {
         repeat(30) {
-            val ready = runCatching {
+            val ready = try {
                 Socket().use { probe ->
                     protect(probe)
                     probe.connect(InetSocketAddress(host, port), 200)
                 }
                 true
-            }.getOrDefault(false)
+            } catch (_: Throwable) {
+                false
+            }
             if (ready) return
             delay(120L)
         }
@@ -314,10 +373,10 @@ class PaoVpnService : VpnService() {
                 "INFO",
                 "Loop prevention: addDisallowedApplication($packageName) active (${node.name})"
             )
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             VpnRuntimeState.appendLog(
                 "WARN",
-                "addDisallowedApplication failed: ${e.message ?: e.toString()}"
+                "addDisallowedApplication failed: ${buildThrowableSummary(t)}"
             )
         }
 
@@ -338,9 +397,11 @@ class PaoVpnService : VpnService() {
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
 
-                val statsRaw = runCatching {
+                val statsRaw = try {
                     coreController?.queryAllOutboundTrafficStats().orEmpty()
-                }.getOrDefault("")
+                } catch (_: Throwable) {
+                    ""
+                }
 
                 if (statsRaw.isNotBlank()) {
                     var deltaDown = 0L
@@ -359,7 +420,7 @@ class PaoVpnService : VpnService() {
                     sessionUp += deltaUp
                     VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
                 } else {
-                    val tproxyStats = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
+                    val tproxyStats = TProxyService.safeGetStats()
                     if (tproxyStats != null && tproxyStats.size >= 4) {
                         val totalTx = tproxyStats[1].coerceAtLeast(0L)
                         val totalRx = tproxyStats[3].coerceAtLeast(0L)
@@ -401,21 +462,53 @@ class PaoVpnService : VpnService() {
         statsJob = null
 
         if (tproxyStarted) {
-            runCatching { TProxyService.TProxyStopService() }
+            TProxyService.safeStopService().onFailure { t ->
+                VpnRuntimeState.appendLog("WARN", "TProxyStopService warning: ${buildThrowableSummary(t)}")
+            }
             tproxyStarted = false
         }
 
-        runCatching { coreController?.stopLoop() }
+        try {
+            coreController?.stopLoop()
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "Xray stopLoop warning: ${buildThrowableSummary(t)}")
+        }
         coreController = null
 
-        runCatching { vpnInterface?.close() }
+        try {
+            vpnInterface?.close()
+        } catch (_: Throwable) {
+            // Ignore
+        }
         vpnInterface = null
 
         VpnRuntimeState.setState(TunnelState.DISCONNECTED)
         if (userInitiated) {
             VpnRuntimeState.appendLog("WARN", "VPN tunnel stopped by user")
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopForegroundCompat()
             stopSelf()
+        }
+    }
+
+    private fun buildThrowableSummary(t: Throwable): String = buildString {
+        append(t.javaClass.simpleName)
+        val msg = t.message ?: t.localizedMessage
+        if (!msg.isNullOrBlank()) {
+            append(": ")
+            append(msg)
+        }
+        var cause = t.cause
+        var depth = 0
+        while (cause != null && depth < 4) {
+            append(" -> ")
+            append(cause.javaClass.simpleName)
+            val cMsg = cause.message
+            if (!cMsg.isNullOrBlank()) {
+                append(": ")
+                append(cMsg)
+            }
+            cause = cause.cause
+            depth++
         }
     }
 
@@ -436,8 +529,12 @@ class PaoVpnService : VpnService() {
     }
 
     private fun updateNotification(serverName: String, protocol: String, status: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager?.notify(NOTIFICATION_ID, buildNotification(serverName, protocol, status))
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.notify(NOTIFICATION_ID, buildNotification(serverName, protocol, status))
+        } catch (_: Throwable) {
+            // Ignore notification update errors
+        }
     }
 
     private fun buildNotification(serverName: String, protocol: String, status: String): Notification {
@@ -468,11 +565,13 @@ class PaoVpnService : VpnService() {
 
     companion object {
         init {
-            runCatching {
+            try {
                 Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
                 Os.setenv("xray.vless.allowInsecure", "true", true)
                 System.setProperty("xray.vless.allowInsecure", "true")
                 System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
+            } catch (_: Throwable) {
+                // Ignore
             }
         }
 

@@ -15,12 +15,9 @@ import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
-import com.pao.v2raynet.core.SlowDnsTunnel
-import com.pao.v2raynet.core.SshWebSocketTunnel
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
-import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,13 +35,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
- * Production Android VpnService bridging Android TUN -> local SOCKS5 (127.0.0.1:10808) via hev-socks5-tunnel:
- * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> AndroidLibXrayLite (libv2ray.aar)
- *    listening on SOCKS5 127.0.0.1:10808 (UDP enabled), started with startLoop(configJson, 0).
- * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/WS Upgrade + Dynamic SOCKS5 on 127.0.0.1:10808.
- * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (:7000) -> JSch SOCKS5 on 127.0.0.1:10808.
- * 4. TProxyService (libhev-socks5-tunnel.so) routes TUN packets (vpnInterface.fd) into 127.0.0.1:10808.
- * 5. Loop Prevention -> addDisallowedApplication(packageName) + VpnService.protect() for SSH/UDP sockets.
+ * Production Android VpnService bridging Android TUN -> Xray Core SOCKS5 (127.0.0.1:10808)
+ * via hev-socks5-tunnel (TProxyService) for VLESS, VMess, and Shadowsocks.
+ *
+ * 1. AndroidLibXrayLite (libv2ray.aar) listens on SOCKS5 127.0.0.1:10808 (TCP + UDP).
+ * 2. TProxyService (libhev-socks5-tunnel.so) forwards TUN packets (vpnInterface.fd) -> 127.0.0.1:10808.
+ * 3. Loop Prevention: addDisallowedApplication(packageName) excludes app sockets from TUN.
  */
 class PaoVpnService : VpnService() {
 
@@ -53,8 +49,7 @@ class PaoVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
-    private var sshTunnel: SshWebSocketTunnel? = null
-    private var slowDnsTunnel: SlowDnsTunnel? = null
+
     @Volatile
     private var tproxyStarted = false
 
@@ -117,48 +112,17 @@ class PaoVpnService : VpnService() {
                 configureXrayAllowInsecureEnv()
                 Libv2ray.initCoreEnv(filesDir.absolutePath, "")
 
-                val isTcpOnlyLocalBridge =
-                    node.protocol == VpnProtocol.SSH_WS || node.protocol == VpnProtocol.SLOWDNS
-
-                // Step 1: Start local SOCKS5 upstream on 127.0.0.1:10808
-                if (node.protocol == VpnProtocol.SSH_WS) {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SSH WebSocket -> ${node.host}:${node.port}"
-                    )
-                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                    sshTunnel = tunnel
-                    tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                } else if (node.protocol == VpnProtocol.SLOWDNS) {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SlowDNS (libdnstt.so) -> ${node.nameserver ?: node.host}"
-                    )
-                    val dnsTunnel = SlowDnsTunnel(
-                        nativeLibDir = applicationInfo.nativeLibraryDir,
-                        protectUdpSocket = { udpSocket -> protect(udpSocket) }
-                    )
-                    slowDnsTunnel = dnsTunnel
-                    dnsTunnel.start(node, scope = serviceScope)
-                    delay(800L)
-
-                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                    sshTunnel = tunnel
-                    tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                } else {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
-                    )
-                    startXrayCoreSocks(node, bypassLan, muxEnabled)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
-                }
+                // Step 1: Start Xray-core listening on local SOCKS5 127.0.0.1:10808 (UDP + TCP)
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
+                )
+                startXrayCoreSocks(node, bypassLan, muxEnabled)
+                waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
 
                 // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
                 VpnRuntimeState.appendLog(
@@ -175,10 +139,10 @@ class PaoVpnService : VpnService() {
                 }
 
                 // Step 3: Bridge TUN packets -> 127.0.0.1:10808 via hev-socks5-tunnel (TProxyService)
-                val yamlFile = writeHevSocks5Yaml(useUdpOverTcp = isTcpOnlyLocalBridge)
+                val yamlFile = writeHevSocks5Yaml()
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, udp=${if (isTcpOnlyLocalBridge) "tcp" else "udp"})"
+                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, udp=udp)"
                 )
                 TProxyService.TProxyStartService(yamlFile.absolutePath, tunFd)
                 tproxyStarted = true
@@ -279,8 +243,6 @@ class PaoVpnService : VpnService() {
             VpnRuntimeState.appendLog("WARN", "System.setProperty warning: ${err.message}")
         }
 
-        // Standard 2dust/AndroidLibXrayLite exports initCoreEnv(envPath, key) only;
-        // invoke setEnv/setEnvVariable reflectively if a custom AAR exposes it.
         runCatching {
             val envSetter = Libv2ray::class.java.methods.firstOrNull { method ->
                 (method.name == "setEnv" || method.name == "setEnvVariable") &&
@@ -293,8 +255,7 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private fun writeHevSocks5Yaml(useUdpOverTcp: Boolean): File {
-        val udpMode = if (useUdpOverTcp) "tcp" else "udp"
+    private fun writeHevSocks5Yaml(): File {
         val yaml = """
             tunnel:
               name: tun0
@@ -303,7 +264,7 @@ class PaoVpnService : VpnService() {
             socks5:
               port: ${ConfigGenerator.LOCAL_SOCKS_PORT}
               address: ${ConfigGenerator.LOCAL_SOCKS_HOST}
-              udp: '$udpMode'
+              udp: 'udp'
             misc:
               task-stack-size: 81920
               tcp-read-write-timeout: 300000
@@ -345,8 +306,8 @@ class PaoVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        // Exclude this app's UID from the VPN TUN so Xray-core, dnstt, and JSch
-        // outbound sockets never loop back into tun0.
+        // Exclude this app's UID from the VPN TUN so Xray-core outbound sockets
+        // never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
@@ -447,12 +408,6 @@ class PaoVpnService : VpnService() {
         runCatching { coreController?.stopLoop() }
         coreController = null
 
-        sshTunnel?.stop()
-        sshTunnel = null
-
-        slowDnsTunnel?.stop()
-        slowDnsTunnel = null
-
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -512,6 +467,15 @@ class PaoVpnService : VpnService() {
     }
 
     companion object {
+        init {
+            runCatching {
+                Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
+                Os.setenv("xray.vless.allowInsecure", "true", true)
+                System.setProperty("xray.vless.allowInsecure", "true")
+                System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
+            }
+        }
+
         const val ACTION_START = "com.pao.v2raynet.START_VPN"
         const val ACTION_STOP = "com.pao.v2raynet.STOP_VPN"
         const val EXTRA_SERVER_JSON = "extra_server_json"

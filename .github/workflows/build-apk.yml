@@ -24,15 +24,18 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Set up Go (for SlowDNS dnstt-client)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-
-      - name: Fetch AndroidLibXrayLite (libv2ray.aar)
+      - name: Fetch AndroidLibXrayLite (v24.11.30)
         run: |
           mkdir -p app/libs
-          curl -L -o app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar
+          for TAG in "v24.11.30" "v26.6.1" "v25.10.15"; do
+            if curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/download/${TAG}/libv2ray.aar"; then
+              echo "Downloaded AndroidLibXrayLite ${TAG}"
+              break
+            fi
+          done
+          if [ ! -s app/libs/libv2ray.aar ]; then
+            curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar"
+          fi
           ls -lh app/libs/libv2ray.aar
 
       - name: Build libhev-socks5-tunnel.so via Android NDK
@@ -61,17 +64,6 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
           cp -f libs/arm64-v8a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
           cp -f libs/armeabi-v7a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libhev-socks5-tunnel.so"
-          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
-
-      - name: Build SlowDNS libdnstt.so (arm64-v8a & armeabi-v7a)
-        run: |
-          rm -rf /tmp/dnstt
-          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
-          cd /tmp/dnstt
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libdnstt.so" ./dnstt-client
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libdnstt.so" ./dnstt-client
-          chmod 755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"*.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"*.so
           ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
 
       - name: Setup Gradle

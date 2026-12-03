@@ -72,7 +72,7 @@ android {
 
     packaging {
         jniLibs {
-            // Extracts libdnstt.so and libv2ray native libraries to nativeLibraryDir
+            // Extracts libhev-socks5-tunnel.so and libv2ray native libraries to nativeLibraryDir
             useLegacyPackaging = true
         }
         resources {
@@ -108,9 +108,6 @@ dependencies {
     // OkHttp & Gson for Online Server JSON Fetching + Xray Config Generation
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
-
-    // JSch for SSH WebSocket Tunneling & Local SOCKS5 Dynamic Port Forwarding
-    implementation("com.github.mwiede:jsch:0.2.20")
 
     // Kotlin Coroutines for async network fetch, engine supervision & stats
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
@@ -215,16 +212,14 @@ import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 
 /**
- * Dynamically builds canonical Xray-core v26 JSON configs consumed by AndroidLibXrayLite (libv2ray.aar).
+ * Dynamically builds canonical Xray-core JSON configs consumed by AndroidLibXrayLite (libv2ray.aar).
  * Listens on local SOCKS5 127.0.0.1:10808 (TCP + UDP) so hev-socks5-tunnel (TProxyService) bridges
- * Android VpnService's TUN interface cleanly to Xray-core without packet loops or DNS leaks.
+ * Android VpnService's TUN interface cleanly to Xray-core for VLESS, VMess, and Shadowsocks.
  */
 object ConfigGenerator {
 
     const val LOCAL_SOCKS_HOST = "127.0.0.1"
     const val LOCAL_SOCKS_PORT = 10808
-    const val LOCAL_SLOWDNS_PORT = 7000
-    const val LOCAL_UDP_RELAY_PORT = 5353
 
     private val gson = GsonBuilder().setPrettyPrinting().create()
 
@@ -364,7 +359,7 @@ object ConfigGenerator {
             ?: "00000000-0000-0000-0000-000000000000"
 
         when (node.protocol) {
-            VpnProtocol.VLESS, VpnProtocol.WEBSOCKET -> {
+            VpnProtocol.VLESS -> {
                 val streamSettings = buildStreamSettings(node)
                 val security = streamSettings.get("security")?.asString.orEmpty()
                 val network = streamSettings.get("network")?.asString.orEmpty()
@@ -461,69 +456,9 @@ object ConfigGenerator {
                     addProperty("security", "none")
                 })
             }
-
-            VpnProtocol.TROJAN -> {
-                outbound.addProperty("protocol", "trojan")
-                outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", cleanHost)
-                            addProperty("port", validPort)
-                            addProperty("password", node.password?.takeIf { it.isNotBlank() } ?: safeUuid)
-                            addProperty("level", 8)
-                        })
-                    })
-                })
-                outbound.add("streamSettings", buildStreamSettings(node))
-            }
-
-            VpnProtocol.ZIVPN_UDP -> {
-                outbound.addProperty("protocol", "hysteria")
-                outbound.add("settings", JsonObject().apply {
-                    addProperty("version", 2)
-                    addProperty("address", cleanHost)
-                    addProperty("port", validPort)
-                })
-                outbound.add("streamSettings", JsonObject().apply {
-                    addProperty("network", "hysteria")
-                    add("hysteriaSettings", JsonObject().apply {
-                        addProperty("version", 2)
-                        val auth = node.password?.trim()?.takeIf { it.isNotBlank() }
-                            ?: node.obfs?.trim().orEmpty()
-                        if (auth.isNotBlank()) {
-                            addProperty("auth", auth)
-                        }
-                    })
-                    addProperty("security", "tls")
-                    add("tlsSettings", JsonObject().apply {
-                        addProperty(
-                            "serverName",
-                            node.sni?.trim()?.takeIf { it.isNotBlank() } ?: cleanHost
-                        )
-                        addProperty("allowInsecure", true)
-                    })
-                })
-            }
-
-            VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
-                outbound.addProperty("protocol", "socks")
-                outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", LOCAL_SOCKS_HOST)
-                            addProperty("port", LOCAL_SOCKS_PORT)
-                        })
-                    })
-                })
-            }
         }
 
-        if (muxEnabled &&
-            node.protocol != VpnProtocol.VLESS &&
-            node.protocol != VpnProtocol.ZIVPN_UDP &&
-            node.protocol != VpnProtocol.SSH_WS &&
-            node.protocol != VpnProtocol.SLOWDNS
-        ) {
+        if (muxEnabled && node.protocol == VpnProtocol.VMESS) {
             outbound.add("mux", JsonObject().apply {
                 addProperty("enabled", true)
                 addProperty("concurrency", 8)
@@ -543,7 +478,7 @@ object ConfigGenerator {
             "grpc" -> "grpc"
             "httpupgrade" -> "httpupgrade"
             "xhttp", "splithttp" -> "xhttp"
-            else -> if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
+            else -> if (hasPath) "ws" else "tcp"
         }
 
         val normalizedSecurity = when (node.security?.trim()?.lowercase()) {
@@ -552,7 +487,6 @@ object ConfigGenerator {
             "none" -> "none"
             else -> when {
                 !node.publicKey.isNullOrBlank() -> "reality"
-                node.protocol == VpnProtocol.TROJAN -> "tls"
                 node.port in listOf(443, 2053, 2083, 2087, 2096, 8443) -> "tls"
                 else -> "none"
             }
@@ -675,730 +609,6 @@ object ConfigGenerator {
 }
 `;
 
-export const SSH_WEBSOCKET_TUNNEL_KT = `package com.pao.v2raynet.core
-
-import android.util.Base64
-import com.jcraft.jsch.ChannelDirectTCPIP
-import com.jcraft.jsch.JSch
-import com.jcraft.jsch.Session
-import com.jcraft.jsch.SocketFactory
-import com.pao.v2raynet.data.ServerNode
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.security.SecureRandom
-import java.util.Properties
-import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
-
-/**
- * Real JSch SSH client supporting:
- * 1. Direct SSH (port 22 or SlowDNS local 127.0.0.1:7000 forwarder)
- * 2. SSH over HTTP Proxy (IP:Port) with optional custom HTTP Payload injection
- * 3. SSH over HTTP/HTTPS WebSocket Upgrade (GET /path HTTP/1.1 + Upgrade: websocket + SNI)
- *
- * Exposes a full SOCKS5 proxy on 127.0.0.1:10808 supporting both TCP CONNECT (0x01)
- * and UDP ASSOCIATE (0x03) DNS-over-TCP forwarding for Xray direct TUN -> SOCKS routing.
- * All outbound sockets are explicitly passed to VpnService.protect(socket).
- */
-class SshWebSocketTunnel(
-    private val protectSocket: (Socket) -> Boolean
-) {
-    private var session: Session? = null
-    private var socksServerSocket: ServerSocket? = null
-    private var acceptJob: Job? = null
-
-    fun start(
-        node: ServerNode,
-        useLocalSlowDnsForwarder: Boolean,
-        scope: CoroutineScope
-    ) {
-        stop()
-
-        val rawCredentials = node.password ?: "pao:pao"
-        val (username, password) = if (rawCredentials.contains(":")) {
-            val parts = rawCredentials.split(":", limit = 2)
-            parts[0].ifBlank { "root" } to parts[1]
-        } else {
-            "root" to rawCredentials
-        }
-
-        val targetHost = if (useLocalSlowDnsForwarder) "127.0.0.1" else node.host
-        val targetPort = if (useLocalSlowDnsForwarder) ConfigGenerator.LOCAL_SLOWDNS_PORT else node.port
-
-        val jsch = JSch()
-        val jschSession = jsch.getSession(username, targetHost, targetPort)
-        jschSession.setPassword(password)
-
-        val config = Properties().apply {
-            put("StrictHostKeyChecking", "no")
-            put("PreferredAuthentications", "password,keyboard-interactive")
-            put("Compression", "no")
-        }
-        jschSession.setConfig(config)
-        jschSession.timeout = 18_000
-
-        val hasHttpProxy = !node.httpProxy.isNullOrBlank()
-        val hasPayload = !node.customPayload.isNullOrBlank()
-        val isPlainDirectSsh = useLocalSlowDnsForwarder ||
-            (!hasHttpProxy && !hasPayload && node.port == 22)
-
-        if (isPlainDirectSsh) {
-            jschSession.setSocketFactory(ProtectedDirectSocketFactory(protectSocket))
-        } else {
-            val sniHost = node.sni?.takeIf { it.isNotBlank() } ?: node.host
-            val wsPath = node.path?.takeIf { it.isNotBlank() } ?: "/"
-            val tlsPorts = setOf(443, 8443, 2053, 2083, 2087, 2096)
-            val useTls = !hasHttpProxy &&
-                (node.port in tlsPorts) &&
-                !node.security.equals("none", ignoreCase = true)
-
-            jschSession.setSocketFactory(
-                PayloadAndWsSocketFactory(
-                    remoteHost = node.host,
-                    remotePort = node.port,
-                    httpProxy = node.httpProxy?.trim()?.takeIf { it.isNotBlank() },
-                    sniHost = sniHost,
-                    wsPath = wsPath,
-                    customPayload = node.customPayload,
-                    useTls = useTls,
-                    protectSocket = protectSocket
-                )
-            )
-        }
-
-        VpnRuntimeState.appendLog("CORE", "Connecting JSch SSH session -> $targetHost:$targetPort")
-        jschSession.connect(18_000)
-        jschSession.sendKeepAliveMsg()
-        session = jschSession
-        VpnRuntimeState.appendLog("OK", "SSH session authenticated as $username")
-
-        startLocalSocks5Bridge(jschSession, scope)
-    }
-
-    private fun startLocalSocks5Bridge(activeSession: Session, scope: CoroutineScope) {
-        val server = ServerSocket(
-            ConfigGenerator.LOCAL_SOCKS_PORT,
-            128,
-            InetAddress.getByName(ConfigGenerator.LOCAL_SOCKS_HOST)
-        )
-        socksServerSocket = server
-        VpnRuntimeState.appendLog(
-            "INFO",
-            "SOCKS5 dynamic tunnel listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT} (TCP + UDP DNS)"
-        )
-
-        acceptJob = scope.launch(Dispatchers.IO) {
-            while (isActive && !server.isClosed) {
-                try {
-                    val client = server.accept()
-                    launch { handleSocks5Client(client, activeSession, scope) }
-                } catch (_: Exception) {
-                    break
-                }
-            }
-        }
-    }
-
-    private fun handleSocks5Client(
-        client: Socket,
-        activeSession: Session,
-        scope: CoroutineScope
-    ) {
-        client.use { socket ->
-            socket.soTimeout = 30_000
-            val input = socket.getInputStream()
-            val output = socket.getOutputStream()
-
-            // 1. SOCKS5 Method Selection
-            val ver = input.read()
-            val nMethods = input.read()
-            if (ver != 0x05 || nMethods <= 0) return
-            val methods = ByteArray(nMethods)
-            if (readFully(input, methods) < nMethods) return
-            output.write(byteArrayOf(0x05, 0x00))
-            output.flush()
-
-            // 2. SOCKS5 Request Header
-            val reqHead = ByteArray(4)
-            if (readFully(input, reqHead) < 4) return
-            val cmd = reqHead[1].toInt() and 0xFF
-            val atyp = reqHead[3].toInt() and 0xFF
-
-            val destHost = when (atyp) {
-                0x01 -> {
-                    val ip = ByteArray(4)
-                    if (readFully(input, ip) < 4) return
-                    InetAddress.getByAddress(ip).hostAddress ?: return
-                }
-                0x03 -> {
-                    val len = input.read()
-                    if (len <= 0) return
-                    val domain = ByteArray(len)
-                    if (readFully(input, domain) < len) return
-                    String(domain, Charsets.UTF_8)
-                }
-                0x04 -> {
-                    val ip6 = ByteArray(16)
-                    if (readFully(input, ip6) < 16) return
-                    InetAddress.getByAddress(ip6).hostAddress ?: return
-                }
-                else -> return
-            }
-
-            val portHi = input.read()
-            val portLo = input.read()
-            if (portHi < 0 || portLo < 0) return
-            val destPort = (portHi shl 8) or portLo
-
-            when (cmd) {
-                0x01 -> handleTcpConnect(input, output, activeSession, destHost, destPort)
-                0x03 -> handleUdpAssociate(socket, input, output, activeSession, scope)
-                else -> {
-                    output.write(byteArrayOf(0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                    output.flush()
-                }
-            }
-        }
-    }
-
-    private fun handleTcpConnect(
-        input: InputStream,
-        output: OutputStream,
-        activeSession: Session,
-        destHost: String,
-        destPort: Int
-    ) {
-        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
-        channel.setHost(destHost)
-        channel.setPort(destPort)
-        channel.connect(12_000)
-
-        output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-        output.flush()
-
-        val chanIn = channel.inputStream
-        val chanOut = channel.outputStream
-
-        val pumpUp = Thread {
-            try {
-                val buf = ByteArray(16_384)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    chanOut.write(buf, 0, n)
-                    chanOut.flush()
-                }
-            } catch (_: Exception) {
-            }
-        }
-        pumpUp.start()
-
-        try {
-            val buf = ByteArray(16_384)
-            while (true) {
-                val n = chanIn.read(buf)
-                if (n < 0) break
-                output.write(buf, 0, n)
-                output.flush()
-            }
-        } catch (_: Exception) {
-        } finally {
-            channel.disconnect()
-        }
-    }
-
-    /**
-     * Handles SOCKS5 UDP ASSOCIATE (0x03) from Xray SOCKS outbound by relaying DNS queries
-     * (port 53) over SSH direct-tcpip TCP DNS (RFC 1035 2-byte length prefix).
-     */
-    private fun handleUdpAssociate(
-        controlSocket: Socket,
-        input: InputStream,
-        output: OutputStream,
-        activeSession: Session,
-        scope: CoroutineScope
-    ) {
-        val udpSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
-        val localPort = udpSocket.localPort
-        controlSocket.soTimeout = 0
-
-        output.write(
-            byteArrayOf(
-                0x05,
-                0x00,
-                0x00,
-                0x01,
-                127,
-                0,
-                0,
-                1,
-                ((localPort ushr 8) and 0xFF).toByte(),
-                (localPort and 0xFF).toByte()
-            )
-        )
-        output.flush()
-
-        val relayJob = scope.launch(Dispatchers.IO) {
-            val buf = ByteArray(4096)
-            while (isActive && !udpSocket.isClosed && !controlSocket.isClosed) {
-                try {
-                    val packet = DatagramPacket(buf, buf.size)
-                    udpSocket.receive(packet)
-                    val len = packet.length
-                    if (len < 10) continue
-
-                    val data = packet.data
-                    val frag = data[2].toInt() and 0xFF
-                    if (frag != 0) continue
-
-                    val atyp = data[3].toInt() and 0xFF
-                    var offset = 4
-                    val dstHost: String = when (atyp) {
-                        0x01 -> {
-                            if (len < offset + 6) continue
-                            val ip = InetAddress.getByAddress(data.copyOfRange(offset, offset + 4)).hostAddress
-                            offset += 4
-                            ip ?: continue
-                        }
-                        0x03 -> {
-                            val dLen = data[offset].toInt() and 0xFF
-                            offset += 1
-                            if (len < offset + dLen + 2) continue
-                            val host = String(data, offset, dLen, Charsets.UTF_8)
-                            offset += dLen
-                            host
-                        }
-                        0x04 -> {
-                            if (len < offset + 18) continue
-                            val ip6 = InetAddress.getByAddress(data.copyOfRange(offset, offset + 16)).hostAddress
-                            offset += 16
-                            ip6 ?: continue
-                        }
-                        else -> continue
-                    }
-
-                    val dstPort = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
-                    offset += 2
-                    val payload = data.copyOfRange(offset, len)
-                    val headerPrefix = data.copyOfRange(0, offset)
-                    val clientSockAddr = packet.socketAddress
-
-                    if (dstPort == 53 && payload.isNotEmpty()) {
-                        launch(Dispatchers.IO) {
-                            runCatching {
-                                val dnsReply = queryDnsOverSshTcp(activeSession, dstHost, 53, payload)
-                                if (dnsReply != null && dnsReply.isNotEmpty() && !udpSocket.isClosed) {
-                                    val respBytes = ByteArray(headerPrefix.size + dnsReply.size)
-                                    System.arraycopy(headerPrefix, 0, respBytes, 0, headerPrefix.size)
-                                    System.arraycopy(dnsReply, 0, respBytes, headerPrefix.size, dnsReply.size)
-                                    udpSocket.send(DatagramPacket(respBytes, respBytes.size, clientSockAddr))
-                                }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {
-                    break
-                }
-            }
-        }
-
-        try {
-            // Per RFC 1928, UDP association stays open until the TCP control connection closes
-            val sink = ByteArray(64)
-            while (input.read(sink) >= 0) {
-                // Keepalive loop
-            }
-        } catch (_: Exception) {
-        } finally {
-            relayJob.cancel()
-            runCatching { udpSocket.close() }
-        }
-    }
-
-    private fun queryDnsOverSshTcp(
-        activeSession: Session,
-        dnsHost: String,
-        dnsPort: Int,
-        query: ByteArray
-    ): ByteArray? {
-        val channel = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
-        return try {
-            channel.setHost(dnsHost)
-            channel.setPort(dnsPort)
-            channel.connect(8_000)
-
-            val out = channel.outputStream
-            val input = channel.inputStream
-            val framed = ByteArray(2 + query.size)
-            framed[0] = ((query.size ushr 8) and 0xFF).toByte()
-            framed[1] = (query.size and 0xFF).toByte()
-            System.arraycopy(query, 0, framed, 2, query.size)
-            out.write(framed)
-            out.flush()
-
-            val lenBytes = ByteArray(2)
-            if (readFully(input, lenBytes) < 2) return null
-            val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
-            if (respLen <= 0 || respLen > 4096) return null
-
-            val resp = ByteArray(respLen)
-            if (readFully(input, resp) < respLen) return null
-            resp
-        } finally {
-            runCatching { channel.disconnect() }
-        }
-    }
-
-    private fun readFully(input: InputStream, buffer: ByteArray): Int {
-        var total = 0
-        while (total < buffer.size) {
-            val read = input.read(buffer, total, buffer.size - total)
-            if (read < 0) break
-            total += read
-        }
-        return total
-    }
-
-    fun stop() {
-        acceptJob?.cancel()
-        acceptJob = null
-        try {
-            socksServerSocket?.close()
-        } catch (_: Exception) {
-        }
-        socksServerSocket = null
-        try {
-            session?.disconnect()
-        } catch (_: Exception) {
-        }
-        session = null
-    }
-
-    private class ProtectedDirectSocketFactory(
-        private val protectSocket: (Socket) -> Boolean
-    ) : SocketFactory {
-        override fun createSocket(host: String, port: Int): Socket {
-            val socket = Socket()
-            val protected = protectSocket(socket)
-            VpnRuntimeState.appendLog("INFO", "SSH direct socket protect()=$protected -> $host:$port")
-            socket.connect(InetSocketAddress(host, port), 15_000)
-            return socket
-        }
-
-        override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
-        override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
-    }
-
-    private class PayloadAndWsSocketFactory(
-        private val remoteHost: String,
-        private val remotePort: Int,
-        private val httpProxy: String?,
-        private val sniHost: String,
-        private val wsPath: String,
-        private val customPayload: String?,
-        private val useTls: Boolean,
-        private val protectSocket: (Socket) -> Boolean
-    ) : SocketFactory {
-        override fun createSocket(host: String, port: Int): Socket {
-            val (connectHost, connectPort) = if (!httpProxy.isNullOrBlank()) {
-                val colon = httpProxy.lastIndexOf(':')
-                if (colon > 0) {
-                    val h = httpProxy.substring(0, colon).trim('[', ']')
-                    val p = httpProxy.substring(colon + 1).trim().toIntOrNull() ?: 8080
-                    h to p
-                } else {
-                    httpProxy.trim() to 8080
-                }
-            } else {
-                remoteHost to remotePort
-            }
-
-            // 1. Open raw TCP socket and immediately protect with VpnService.protect()
-            val rawSocket = Socket()
-            val protected = protectSocket(rawSocket)
-            VpnRuntimeState.appendLog(
-                "INFO",
-                if (!httpProxy.isNullOrBlank()) {
-                    "SSH HTTP Proxy socket protect()=$protected -> $connectHost:$connectPort (Target: $remoteHost:$remotePort)"
-                } else {
-                    "SSH-WS socket protect()=$protected -> $connectHost:$connectPort (SNI: $sniHost)"
-                }
-            )
-            rawSocket.connect(InetSocketAddress(connectHost, connectPort), 15_000)
-
-            // 2. Wrap with TLS + SNI if HTTPS WebSocket port
-            val transportSocket: Socket = if (useTls) {
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val sslSocket = sslFactory.createSocket(
-                    rawSocket,
-                    sniHost,
-                    connectPort,
-                    true
-                ) as SSLSocket
-                val params = sslSocket.sslParameters
-                params.serverNames = listOf(SNIHostName(sniHost))
-                sslSocket.sslParameters = params
-                sslSocket.startHandshake()
-                sslSocket
-            } else {
-                rawSocket
-            }
-
-            // 3. Build payload / WebSocket Upgrade / HTTP CONNECT handshake
-            val keyBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-            val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
-
-            val handshake = if (!customPayload.isNullOrBlank()) {
-                val expanded = customPayload
-                    .replace("[host_port]", "$remoteHost:$remotePort")
-                    .replace("[host]", remoteHost)
-                    .replace("[port]", remotePort.toString())
-                    .replace("[sni]", sniHost)
-                    .replace("[path]", wsPath)
-                    .replace("[ws_key]", wsKey)
-                    .replace("[protocol]", "SSH-2.0")
-                    .replace("[ua]", "PAO-V2Ray-NET/1.0")
-                    .replace("[crlf]", "\\r\\n")
-                    .replace("[lf]", "\\n")
-                    .replace("[cr]", "\\r")
-                    .replace("\\\\r\\\\n", "\\r\\n")
-                if (expanded.endsWith("\\r\\n\\r\\n")) expanded else "$expanded\\r\\n\\r\\n"
-            } else if (!httpProxy.isNullOrBlank()) {
-                buildString {
-                    append("CONNECT $remoteHost:$remotePort HTTP/1.1\\r\\n")
-                    append("Host: $remoteHost:$remotePort\\r\\n")
-                    append("Proxy-Connection: Keep-Alive\\r\\n")
-                    append("User-Agent: PAO-V2Ray-NET/1.0\\r\\n")
-                    append("\\r\\n")
-                }
-            } else {
-                buildString {
-                    append("GET $wsPath HTTP/1.1\\r\\n")
-                    append("Host: $sniHost\\r\\n")
-                    append("Upgrade: websocket\\r\\n")
-                    append("Connection: Upgrade\\r\\n")
-                    append("Sec-WebSocket-Key: $wsKey\\r\\n")
-                    append("Sec-WebSocket-Version: 13\\r\\n")
-                    append("User-Agent: PAO-V2Ray-NET/1.0\\r\\n")
-                    append("\\r\\n")
-                }
-            }
-
-            val out = transportSocket.getOutputStream()
-            val chunks = handshake.split("[split]", "[delay_split]")
-            chunks.forEachIndexed { idx, chunk ->
-                if (idx > 0) Thread.sleep(150L)
-                out.write(chunk.toByteArray(Charsets.UTF_8))
-                out.flush()
-            }
-
-            // 4. Read until end of HTTP response headers (\\r\\n\\r\\n)
-            val input = transportSocket.getInputStream()
-            val headerBytes = ByteArrayOutputStream()
-            var state = 0
-            while (headerBytes.size() < 4096) {
-                val b = input.read()
-                if (b == -1) break
-                headerBytes.write(b)
-                state = when {
-                    state == 0 && b == '\\r'.code -> 1
-                    state == 1 && b == '\\n'.code -> 2
-                    state == 2 && b == '\\r'.code -> 3
-                    state == 3 && b == '\\n'.code -> 4
-                    b == '\\r'.code -> 1
-                    else -> 0
-                }
-                if (state == 4) break
-            }
-
-            val responseText = headerBytes.toString(Charsets.UTF_8.name())
-            val statusLine = responseText.lineSequence().firstOrNull().orEmpty()
-            VpnRuntimeState.appendLog("CORE", "HTTP/WS handshake response: $statusLine")
-
-            if (!statusLine.contains("101") && !statusLine.contains("200")) {
-                transportSocket.close()
-                throw IllegalStateException("Handshake rejected by server/proxy: $statusLine")
-            }
-
-            return transportSocket
-        }
-
-        override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
-        override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
-    }
-}
-`;
-
-export const SLOW_DNS_TUNNEL_KT = `package com.pao.v2raynet.core
-
-import com.pao.v2raynet.data.ServerNode
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import java.io.File
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.util.concurrent.ConcurrentHashMap
-
-/**
- * SlowDNS (dnstt-client) Tunnel Engine:
- * 1. Opens a local UDP relay on 127.0.0.1:5353 backed by DatagramSockets explicitly
- *    protected with VpnService.protect(udpSocket) so DNS tunnel packets bypass the TUN interface.
- * 2. Launches native libdnstt.so pointing at -udp 127.0.0.1:5353 -> 127.0.0.1:7000.
- * 3. Chains SshWebSocketTunnel to 127.0.0.1:7000 to expose SOCKS5 on 127.0.0.1:10808.
- */
-class SlowDnsTunnel(
-    private val nativeLibDir: String,
-    private val protectUdpSocket: (DatagramSocket) -> Boolean
-) {
-    private var dnsttProcess: Process? = null
-    private var localRelaySocket: DatagramSocket? = null
-    private var relayJob: Job? = null
-
-    fun start(node: ServerNode, scope: CoroutineScope) {
-        stop()
-
-        val dnsttBinary = File(nativeLibDir, "libdnstt.so")
-        if (!dnsttBinary.exists()) {
-            throw IllegalStateException("Missing libdnstt.so in \$nativeLibDir")
-        }
-
-        val remoteDnsIp = (node.dnsServer ?: "1.1.1.1").substringBefore(":").ifBlank { "1.1.1.1" }
-        val remoteDnsPort = (node.dnsServer?.substringAfter(":", "53")?.toIntOrNull()) ?: 53
-        val pubKey = node.publicKey?.takeIf { it.isNotBlank() }
-            ?: throw IllegalArgumentException("SlowDNS requires server publicKey")
-        val nameserver = node.nameserver?.takeIf { it.isNotBlank() }
-            ?: throw IllegalArgumentException("SlowDNS requires server nameserver (NS)")
-
-        // 1. Start protected UDP relay on 127.0.0.1:5353 -> remoteDnsIp:remoteDnsPort
-        startProtectedUdpRelay(remoteDnsIp, remoteDnsPort, scope)
-
-        // 2. Execute libdnstt.so pointing to the protected local UDP relay
-        val localUdpEndpoint = "127.0.0.1:\${ConfigGenerator.LOCAL_UDP_RELAY_PORT}"
-        val localTcpForward = "127.0.0.1:\${ConfigGenerator.LOCAL_SLOWDNS_PORT}"
-
-        VpnRuntimeState.appendLog(
-            "CORE",
-            "Starting libdnstt.so (-udp \$localUdpEndpoint -> \$remoteDnsIp:\$remoteDnsPort, NS=\$nameserver)"
-        )
-
-        val proc = ProcessBuilder(
-            dnsttBinary.absolutePath,
-            "-udp",
-            localUdpEndpoint,
-            "-pubkey",
-            pubKey,
-            nameserver,
-            localTcpForward
-        ).redirectErrorStream(true).start()
-        dnsttProcess = proc
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        if (line.isNotBlank()) {
-                            VpnRuntimeState.appendLog("INFO", "[DNSTT] \${line.take(140)}")
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun startProtectedUdpRelay(
-        remoteDnsIp: String,
-        remoteDnsPort: Int,
-        scope: CoroutineScope
-    ) {
-        val localSocket = DatagramSocket(
-            ConfigGenerator.LOCAL_UDP_RELAY_PORT,
-            InetAddress.getByName("127.0.0.1")
-        )
-        localRelaySocket = localSocket
-        val targetAddr = InetAddress.getByName(remoteDnsIp)
-        val upstreamSockets = ConcurrentHashMap<Int, DatagramSocket>()
-
-        relayJob = scope.launch(Dispatchers.IO) {
-            val rxBuf = ByteArray(4096)
-            while (isActive && !localSocket.isClosed) {
-                try {
-                    val packet = DatagramPacket(rxBuf, rxBuf.size)
-                    localSocket.receive(packet)
-                    val clientPort = packet.port
-                    val clientAddr = packet.address
-                    val payload = packet.data.copyOf(packet.length)
-
-                    val upstream = upstreamSockets.getOrPut(clientPort) {
-                        val outSock = DatagramSocket()
-                        val protected = protectUdpSocket(outSock)
-                        if (!protected) {
-                            VpnRuntimeState.appendLog("WARN", "SlowDNS UDP protect() returned false")
-                        }
-                        outSock.soTimeout = 10_000
-
-                        // Listener returning DNS responses back to dnstt-client
-                        launch(Dispatchers.IO) {
-                            val respBuf = ByteArray(4096)
-                            while (isActive && !outSock.isClosed && !localSocket.isClosed) {
-                                try {
-                                    val respPacket = DatagramPacket(respBuf, respBuf.size)
-                                    outSock.receive(respPacket)
-                                    val reply = DatagramPacket(
-                                        respPacket.data,
-                                        respPacket.length,
-                                        clientAddr,
-                                        clientPort
-                                    )
-                                    localSocket.send(reply)
-                                } catch (_: Exception) {
-                                    break
-                                }
-                            }
-                            upstreamSockets.remove(clientPort)
-                            outSock.close()
-                        }
-                        outSock
-                    }
-
-                    upstream.send(DatagramPacket(payload, payload.size, targetAddr, remoteDnsPort))
-                } catch (_: Exception) {
-                    break
-                }
-            }
-            upstreamSockets.values.forEach { runCatching { it.close() } }
-            upstreamSockets.clear()
-        }
-    }
-
-    fun stop() {
-        relayJob?.cancel()
-        relayJob = null
-        runCatching { localRelaySocket?.close() }
-        localRelaySocket = null
-        runCatching { dnsttProcess?.destroy() }
-        dnsttProcess = null
-    }
-}
-`;
-
 export const TPROXY_SERVICE_KT = `package hev.htproxy
 
 /**
@@ -1438,12 +648,9 @@ import com.google.gson.Gson
 import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
-import com.pao.v2raynet.core.SlowDnsTunnel
-import com.pao.v2raynet.core.SshWebSocketTunnel
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
-import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1461,13 +668,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
- * Production Android VpnService bridging Android TUN -> local SOCKS5 (127.0.0.1:10808) via hev-socks5-tunnel:
- * 1. VLESS, VMess, Shadowsocks, Trojan, WebSocket, ZIVPN UDP -> AndroidLibXrayLite (libv2ray.aar)
- *    listening on SOCKS5 127.0.0.1:10808 (UDP enabled), started with startLoop(configJson, 0).
- * 2. SSH WebSocket (ssh_ws) -> JSch + HTTP/WS Upgrade + Dynamic SOCKS5 on 127.0.0.1:10808.
- * 3. SlowDNS (slowdns) -> Protected UDP Relay + libdnstt.so (:7000) -> JSch SOCKS5 on 127.0.0.1:10808.
- * 4. TProxyService (libhev-socks5-tunnel.so) routes TUN packets (vpnInterface.fd) into 127.0.0.1:10808.
- * 5. Loop Prevention -> addDisallowedApplication(packageName) + VpnService.protect() for SSH/UDP sockets.
+ * Production Android VpnService bridging Android TUN -> Xray Core SOCKS5 (127.0.0.1:10808)
+ * via hev-socks5-tunnel (TProxyService) for VLESS, VMess, and Shadowsocks.
+ *
+ * 1. AndroidLibXrayLite (libv2ray.aar) listens on SOCKS5 127.0.0.1:10808 (TCP + UDP).
+ * 2. TProxyService (libhev-socks5-tunnel.so) forwards TUN packets (vpnInterface.fd) -> 127.0.0.1:10808.
+ * 3. Loop Prevention: addDisallowedApplication(packageName) excludes app sockets from TUN.
  */
 class PaoVpnService : VpnService() {
 
@@ -1476,8 +682,7 @@ class PaoVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var coreController: CoreController? = null
-    private var sshTunnel: SshWebSocketTunnel? = null
-    private var slowDnsTunnel: SlowDnsTunnel? = null
+
     @Volatile
     private var tproxyStarted = false
 
@@ -1540,48 +745,17 @@ class PaoVpnService : VpnService() {
                 configureXrayAllowInsecureEnv()
                 Libv2ray.initCoreEnv(filesDir.absolutePath, "")
 
-                val isTcpOnlyLocalBridge =
-                    node.protocol == VpnProtocol.SSH_WS || node.protocol == VpnProtocol.SLOWDNS
-
-                // Step 1: Start local SOCKS5 upstream on 127.0.0.1:10808
-                if (node.protocol == VpnProtocol.SSH_WS) {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SSH WebSocket -> \${node.host}:\${node.port}"
-                    )
-                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                    sshTunnel = tunnel
-                    tunnel.start(node, useLocalSlowDnsForwarder = false, scope = serviceScope)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                } else if (node.protocol == VpnProtocol.SLOWDNS) {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SlowDNS (libdnstt.so) -> \${node.nameserver ?: node.host}"
-                    )
-                    val dnsTunnel = SlowDnsTunnel(
-                        nativeLibDir = applicationInfo.nativeLibraryDir,
-                        protectUdpSocket = { udpSocket -> protect(udpSocket) }
-                    )
-                    slowDnsTunnel = dnsTunnel
-                    dnsTunnel.start(node, scope = serviceScope)
-                    delay(800L)
-
-                    val tunnel = SshWebSocketTunnel { socket -> protect(socket) }
-                    sshTunnel = tunnel
-                    tunnel.start(node, useLocalSlowDnsForwarder = true, scope = serviceScope)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                } else {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> \${node.protocol.displayName} \${node.host}:\${node.port}"
-                    )
-                    startXrayCoreSocks(node, bypassLan, muxEnabled)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "Xray-core listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
-                }
+                // Step 1: Start Xray-core listening on local SOCKS5 127.0.0.1:10808 (UDP + TCP)
+                VpnRuntimeState.appendLog(
+                    "CORE",
+                    "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> \${node.protocol.displayName} \${node.host}:\${node.port}"
+                )
+                startXrayCoreSocks(node, bypassLan, muxEnabled)
+                waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Xray-core listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                )
 
                 // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
                 VpnRuntimeState.appendLog(
@@ -1598,10 +772,10 @@ class PaoVpnService : VpnService() {
                 }
 
                 // Step 3: Bridge TUN packets -> 127.0.0.1:10808 via hev-socks5-tunnel (TProxyService)
-                val yamlFile = writeHevSocks5Yaml(useUdpOverTcp = isTcpOnlyLocalBridge)
+                val yamlFile = writeHevSocks5Yaml()
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, udp=\${if (isTcpOnlyLocalBridge) "tcp" else "udp"})"
+                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, udp=udp)"
                 )
                 TProxyService.TProxyStartService(yamlFile.absolutePath, tunFd)
                 tproxyStarted = true
@@ -1702,8 +876,6 @@ class PaoVpnService : VpnService() {
             VpnRuntimeState.appendLog("WARN", "System.setProperty warning: \${err.message}")
         }
 
-        // Standard 2dust/AndroidLibXrayLite exports initCoreEnv(envPath, key) only;
-        // invoke setEnv/setEnvVariable reflectively if a custom AAR exposes it.
         runCatching {
             val envSetter = Libv2ray::class.java.methods.firstOrNull { method ->
                 (method.name == "setEnv" || method.name == "setEnvVariable") &&
@@ -1716,8 +888,7 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private fun writeHevSocks5Yaml(useUdpOverTcp: Boolean): File {
-        val udpMode = if (useUdpOverTcp) "tcp" else "udp"
+    private fun writeHevSocks5Yaml(): File {
         val yaml = """
             tunnel:
               name: tun0
@@ -1726,7 +897,7 @@ class PaoVpnService : VpnService() {
             socks5:
               port: \${ConfigGenerator.LOCAL_SOCKS_PORT}
               address: \${ConfigGenerator.LOCAL_SOCKS_HOST}
-              udp: '$udpMode'
+              udp: 'udp'
             misc:
               task-stack-size: 81920
               tcp-read-write-timeout: 300000
@@ -1768,8 +939,8 @@ class PaoVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        // Exclude this app's UID from the VPN TUN so Xray-core, dnstt, and JSch
-        // outbound sockets never loop back into tun0.
+        // Exclude this app's UID from the VPN TUN so Xray-core outbound sockets
+        // never loop back into tun0.
         try {
             builder.addDisallowedApplication(packageName)
             VpnRuntimeState.appendLog(
@@ -1870,12 +1041,6 @@ class PaoVpnService : VpnService() {
         runCatching { coreController?.stopLoop() }
         coreController = null
 
-        sshTunnel?.stop()
-        sshTunnel = null
-
-        slowDnsTunnel?.stop()
-        slowDnsTunnel = null
-
         runCatching { vpnInterface?.close() }
         vpnInterface = null
 
@@ -1935,6 +1100,15 @@ class PaoVpnService : VpnService() {
     }
 
     companion object {
+        init {
+            runCatching {
+                Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
+                Os.setenv("xray.vless.allowInsecure", "true", true)
+                System.setProperty("xray.vless.allowInsecure", "true")
+                System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
+            }
+        }
+
         const val ACTION_START = "com.pao.v2raynet.START_VPN"
         const val ACTION_STOP = "com.pao.v2raynet.STOP_VPN"
         const val EXTRA_SERVER_JSON = "extra_server_json"
@@ -1970,26 +1144,21 @@ import javax.crypto.spec.SecretKeySpec
 enum class VpnProtocol(
     val jsonKey: String,
     val displayName: String,
-    val shortBadge: String
+    val shortBadge: String,
+    val filterLabel: String
 ) {
-    VLESS("vless", "VLESS", "VLESS"),
-    VMESS("vmess", "VMess", "VMess"),
-    SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS-AEAD"),
-    WEBSOCKET("ws", "WebSocket (WS)", "WS-CDN"),
-    SSH_WS("ssh_ws", "SSH WebSocket", "SSH-WS"),
-    SLOWDNS("slowdns", "SlowDNS", "SlowDNS"),
-    ZIVPN_UDP("zivpn", "ZIVPN UDP", "ZIVPN"),
-    TROJAN("trojan", "Trojan", "Trojan");
+    VLESS("vless", "VLESS", "VLESS", "VLESS"),
+    VMESS("vmess", "VMess", "VMess", "VMess"),
+    SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)");
 
     companion object {
-        fun fromJsonKey(key: String?): VpnProtocol {
+        fun fromJsonKey(key: String?): VpnProtocol? {
             val normalized = key?.trim()?.lowercase()
             return when (normalized) {
-                "ss" -> SHADOWSOCKS
-                "ssh", "ssh_ws", "sshws" -> SSH_WS
-                "dnstt", "slowdns" -> SLOWDNS
-                "zivpn", "zivpn_udp", "hysteria", "hysteria2", "udp" -> ZIVPN_UDP
-                else -> entries.firstOrNull { it.jsonKey.equals(normalized, ignoreCase = true) } ?: VLESS
+                "vless" -> VLESS
+                "vmess" -> VMESS
+                "ss", "shadowsocks" -> SHADOWSOCKS
+                else -> null
             }
         }
     }
@@ -2009,11 +1178,6 @@ data class RemoteServerItem(
     val wsHost: String? = null,
     val path: String? = null,
     val publicKey: String? = null,
-    val dnsServer: String? = null,
-    val nameserver: String? = null,
-    val customPayload: String? = null,
-    val httpProxy: String? = null,
-    val obfs: String? = null,
     val transport: String? = null,
     val security: String? = null,
     val flow: String? = null,
@@ -2052,11 +1216,6 @@ data class ServerNode(
     val wsHost: String? = null,
     val path: String? = null,
     val publicKey: String? = null,
-    val dnsServer: String? = null,
-    val nameserver: String? = null,
-    val customPayload: String? = null,
-    val httpProxy: String? = null,
-    val obfs: String? = null,
     val transport: String? = null,
     val security: String? = null,
     val flow: String? = null,
@@ -2118,7 +1277,9 @@ class ServerRepository(context: Context) {
         return try {
             val type = object : TypeToken<List<ServerNode>>() {}.type
             val list: List<ServerNode>? = gson.fromJson(raw, type)
-            list?.map { it.copy(isCustom = true) }.orEmpty()
+            list.orEmpty()
+                .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
+                .map { it.copy(isCustom = true) }
         } catch (_: Exception) {
             emptyList()
         }
@@ -2162,7 +1323,9 @@ class ServerRepository(context: Context) {
             try {
                 val parsed = gson.fromJson(rawBundle, CachedServerBundle::class.java)
                 if (parsed != null) {
-                    return parsed.servers.map { it.copy(isCustom = false) }
+                    return parsed.servers
+                        .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
+                        .map { it.copy(isCustom = false) }
                 }
             } catch (_: Exception) {
             }
@@ -2180,8 +1343,11 @@ class ServerRepository(context: Context) {
         if (!rawBundle.isNullOrBlank()) {
             try {
                 val parsed = gson.fromJson(rawBundle, CachedServerBundle::class.java)
-                if (parsed != null && (parsed.servers.isNotEmpty() || customServers.isNotEmpty())) {
-                    return parsed.copy(servers = customServers + parsed.servers.map { it.copy(isCustom = false) })
+                val validRemote = parsed?.servers.orEmpty()
+                    .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
+                    .map { it.copy(isCustom = false) }
+                if (parsed != null && (validRemote.isNotEmpty() || customServers.isNotEmpty())) {
+                    return parsed.copy(servers = customServers + validRemote)
                 }
             } catch (_: Exception) {
             }
@@ -2201,7 +1367,7 @@ class ServerRepository(context: Context) {
     /**
      * Fetches subscription from user's configured URL.
      * Supports JSON (RemoteServerResponse or JSON array), plain multi-line share URIs,
-     * and Base64-encoded subscription bodies. Preserves user's custom servers untouched.
+     * and Base64-encoded subscription bodies (VLESS, VMess, Shadowsocks). Preserves custom servers.
      */
     suspend fun fetchOnlineServers(customUrl: String? = null): Result<CachedServerBundle> =
         withContext(Dispatchers.IO) {
@@ -2237,7 +1403,7 @@ class ServerRepository(context: Context) {
 
                     if (remoteBundle.servers.isEmpty()) {
                         return@withContext Result.failure(
-                            IllegalStateException("Subscription contains 0 valid servers")
+                            IllegalStateException("Subscription contains 0 valid VLESS/VMess/SS servers")
                         )
                     }
 
@@ -2263,10 +1429,11 @@ class ServerRepository(context: Context) {
                     if (obj.has("servers") && obj.get("servers").isJsonArray) {
                         val resp = gson.fromJson(obj, RemoteServerResponse::class.java)
                         val mapped = resp?.servers.orEmpty()
-                            .filter { it.host.isNotBlank() && it.port in 1..65535 }
-                            .mapIndexed { idx, item ->
+                            .mapIndexedNotNull { idx, item ->
+                                if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
+                                val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                                 item.toServerNode(
-                                    fallbackId = "sub-\${VpnProtocol.fromJsonKey(item.protocol).jsonKey}-$idx",
+                                    fallbackId = "sub-\${proto.jsonKey}-$idx",
                                     isCustom = false
                                 )
                             }
@@ -2285,10 +1452,11 @@ class ServerRepository(context: Context) {
                     val type = object : TypeToken<List<RemoteServerItem>>() {}.type
                     val items: List<RemoteServerItem>? = gson.fromJson(element, type)
                     val mapped = items.orEmpty()
-                        .filter { it.host.isNotBlank() && it.port in 1..65535 }
-                        .mapIndexed { idx, item ->
+                        .mapIndexedNotNull { idx, item ->
+                            if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
+                            val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                             item.toServerNode(
-                                fallbackId = "sub-\${VpnProtocol.fromJsonKey(item.protocol).jsonKey}-$idx",
+                                fallbackId = "sub-\${proto.jsonKey}-$idx",
                                 isCustom = false
                             )
                         }
@@ -2318,7 +1486,7 @@ class ServerRepository(context: Context) {
     }
 
     companion object {
-        private const val PREFS_NAME = "pao_v2ray_prefs_v2"
+        private const val PREFS_NAME = "pao_v2ray_prefs_v3"
         private const val KEY_SUBSCRIPTION_BUNDLE = "subscription_bundle_json"
         private const val KEY_CUSTOM_SERVERS_JSON = "custom_servers_json"
         private const val KEY_UPDATE_URL = "server_update_url"
@@ -2334,8 +1502,8 @@ class ServerRepository(context: Context) {
 
         private val staticGson = Gson()
 
-        private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode {
-            val proto = VpnProtocol.fromJsonKey(protocol)
+        private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
+            val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
             val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
             val validPort = port.coerceIn(1, 65535)
             return ServerNode(
@@ -2352,11 +1520,6 @@ class ServerRepository(context: Context) {
                 wsHost = wsHost?.trim(),
                 path = path?.trim(),
                 publicKey = publicKey?.trim(),
-                dnsServer = dnsServer?.trim(),
-                nameserver = nameserver?.trim(),
-                customPayload = customPayload,
-                httpProxy = httpProxy?.trim(),
-                obfs = obfs?.trim(),
                 transport = transport?.trim()?.lowercase(),
                 security = security?.trim()?.lowercase(),
                 flow = flow?.trim(),
@@ -2415,6 +1578,10 @@ class ServerRepository(context: Context) {
                 val decryptedJson = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
                 val parsed = staticGson.fromJson(decryptedJson, ServerNode::class.java)
                     ?: return Result.failure(IllegalArgumentException("Invalid decrypted server JSON"))
+                @Suppress("SENSELESS_COMPARISON")
+                if (parsed.protocol == null) {
+                    return Result.failure(IllegalArgumentException("Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks supported)"))
+                }
                 Result.success(
                     parsed.copy(
                         id = "custom-\${System.currentTimeMillis()}",
@@ -2450,30 +1617,17 @@ class ServerRepository(context: Context) {
                             val resp = staticGson.fromJson(obj, RemoteServerResponse::class.java)
                             resp?.servers?.forEachIndexed { idx, item ->
                                 if (item.host.isNotBlank() && item.port in 1..65535) {
-                                    imported.add(
-                                        item.toServerNode(
-                                            fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
-                                            isCustom = markAsCustom
-                                        )
-                                    )
+                                    item.toServerNode(
+                                        fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
+                                        isCustom = markAsCustom
+                                    )?.let { imported.add(it) }
                                 }
                             }
                         } else if (obj.has("host") && obj.has("protocol")) {
-                            val node = staticGson.fromJson(obj, ServerNode::class.java)
-                            if (node != null && node.host.isNotBlank()) {
-                                imported.add(
-                                    node.copy(
-                                        id = "$idPrefix-\${System.currentTimeMillis()}",
-                                        isCustom = markAsCustom
-                                    )
-                                )
-                            } else {
-                                val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
-                                if (item != null && item.host.isNotBlank()) {
-                                    imported.add(
-                                        item.toServerNode("$idPrefix-\${System.currentTimeMillis()}", isCustom = markAsCustom)
-                                    )
-                                }
+                            val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
+                            if (item != null && item.host.isNotBlank()) {
+                                item.toServerNode("$idPrefix-\${System.currentTimeMillis()}", isCustom = markAsCustom)
+                                    ?.let { imported.add(it) }
                             }
                         }
                     } else if (element.isJsonArray) {
@@ -2481,12 +1635,10 @@ class ServerRepository(context: Context) {
                         val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
                         list?.forEachIndexed { idx, item ->
                             if (item.host.isNotBlank() && item.port in 1..65535) {
-                                imported.add(
-                                    item.toServerNode(
-                                        fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
-                                        isCustom = markAsCustom
-                                    )
-                                )
+                                item.toServerNode(
+                                    fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
+                                    isCustom = markAsCustom
+                                )?.let { imported.add(it) }
                             }
                         }
                     }
@@ -2535,7 +1687,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock:// config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, or paolock:// config found")
             )
         }
 
@@ -2551,12 +1703,9 @@ class ServerRepository(context: Context) {
                     raw.startsWith("vless://", ignoreCase = true) -> parseVlessUri(raw)
                     raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
                     raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
-                    raw.startsWith("trojan://", ignoreCase = true) -> parseTrojanUri(raw)
-                    raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
-                    raw.startsWith("zivpn://", ignoreCase = true) -> parseZivpnUri(raw)
                     else -> Result.failure(
                         IllegalArgumentException(
-                            "Unsupported scheme. Use vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock://"
+                            "Unsupported scheme. Use vless://, vmess://, ss://, or paolock://"
                         )
                     )
                 }
@@ -2821,128 +1970,6 @@ class ServerRepository(context: Context) {
                     password = "$method:$secret",
                     cipher = method,
                     subtitle = "Shadowsocks • $method • :$validPort",
-                    pingMs = 0,
-                    isProtected = false,
-                    isCustom = true
-                )
-            )
-        }
-
-        private fun parseTrojanUri(raw: String): Result<ServerNode> {
-            val parts = splitUriParts(raw, 443)
-            val host = parts.host.takeIf { it.isNotBlank() }
-                ?: throw IllegalArgumentException("Missing host in trojan:// URI")
-            val port = parts.port?.takeIf { it in 1..65535 }
-                ?: throw IllegalArgumentException("Invalid port in trojan:// URI (must be 1-65535)")
-            val password = parts.userInfo.takeIf { it.isNotBlank() }
-                ?: throw IllegalArgumentException("Missing password in trojan:// URI")
-            val params = parts.params
-            val remark = parts.fragment ?: "Trojan $host:$port"
-            val network = params["type"]?.lowercase()?.ifBlank { "tcp" } ?: "tcp"
-            val security = params["security"]?.lowercase()?.ifBlank { "tls" } ?: "tls"
-            val wsHost = params["host"]?.takeIf { it.isNotBlank() }
-            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: wsHost
-            val path = params["path"]?.takeIf { it.isNotBlank() }
-                ?: params["serviceName"]?.takeIf { it.isNotBlank() }
-            val fp = params["fp"]?.takeIf { it.isNotBlank() }
-            val allowInsecure = params["allowInsecure"] == "1" ||
-                params["allowInsecure"].equals("true", ignoreCase = true) ||
-                params["insecure"] == "1" ||
-                params["insecure"].equals("true", ignoreCase = true)
-            val country = inferCountryCode(remark, host)
-
-            return Result.success(
-                ServerNode(
-                    id = "custom-\${System.currentTimeMillis()}",
-                    name = remark,
-                    countryCode = country,
-                    countryName = country.uppercase(),
-                    protocol = VpnProtocol.TROJAN,
-                    host = host,
-                    port = port,
-                    password = password,
-                    sni = sni,
-                    wsHost = wsHost,
-                    path = path,
-                    fingerprint = fp,
-                    allowInsecure = allowInsecure,
-                    transport = network,
-                    security = security,
-                    subtitle = "Trojan • \${network.uppercase()} / \${security.uppercase()} • :$port",
-                    pingMs = 0,
-                    isProtected = false,
-                    isCustom = true
-                )
-            )
-        }
-
-        private fun parseSshUri(raw: String): Result<ServerNode> {
-            val parts = splitUriParts(raw, 80)
-            val host = parts.host.takeIf { it.isNotBlank() }
-                ?: throw IllegalArgumentException("Missing host in ssh:// URI")
-            val port = parts.port?.takeIf { it in 1..65535 }
-                ?: throw IllegalArgumentException("Invalid port in ssh:// URI (must be 1-65535)")
-            val params = parts.params
-            val remark = parts.fragment ?: "SSH $host:$port"
-            val credentials = parts.userInfo.ifBlank {
-                val u = params["user"] ?: params["username"] ?: "root"
-                val p = params["pass"] ?: params["password"] ?: ""
-                "$u:$p"
-            }
-            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: params["host"]?.takeIf { it.isNotBlank() }
-            val path = params["path"]?.takeIf { it.isNotBlank() } ?: "/"
-            val httpProxy = params["proxy"]?.takeIf { it.isNotBlank() }
-            val payload = params["payload"]?.takeIf { it.isNotBlank() }
-            val country = inferCountryCode(remark, host)
-
-            return Result.success(
-                ServerNode(
-                    id = "custom-\${System.currentTimeMillis()}",
-                    name = remark,
-                    countryCode = country,
-                    countryName = country.uppercase(),
-                    protocol = VpnProtocol.SSH_WS,
-                    host = host,
-                    port = port,
-                    password = credentials,
-                    sni = sni,
-                    path = path,
-                    httpProxy = httpProxy,
-                    customPayload = payload,
-                    subtitle = if (httpProxy != null) "SSH Proxy ($httpProxy) • :$port" else "SSH Tunnel • :$port",
-                    pingMs = 0,
-                    isProtected = false,
-                    isCustom = true
-                )
-            )
-        }
-
-        private fun parseZivpnUri(raw: String): Result<ServerNode> {
-            val parts = splitUriParts(raw, 5667)
-            val host = parts.host.takeIf { it.isNotBlank() }
-                ?: throw IllegalArgumentException("Missing host in zivpn:// URI")
-            val port = parts.port?.takeIf { it in 1..65535 }
-                ?: throw IllegalArgumentException("Invalid port in zivpn:// URI (must be 1-65535)")
-            val params = parts.params
-            val remark = parts.fragment ?: "ZIVPN UDP $host"
-            val password = parts.userInfo.ifBlank { params["password"] ?: params["auth"] ?: "" }
-            val obfs = params["obfs"]?.takeIf { it.isNotBlank() }
-            val sni = params["sni"]?.takeIf { it.isNotBlank() } ?: host
-            val country = inferCountryCode(remark, host)
-
-            return Result.success(
-                ServerNode(
-                    id = "custom-\${System.currentTimeMillis()}",
-                    name = remark,
-                    countryCode = country,
-                    countryName = country.uppercase(),
-                    protocol = VpnProtocol.ZIVPN_UDP,
-                    host = host,
-                    port = port,
-                    password = password,
-                    obfs = obfs,
-                    sni = sni,
-                    subtitle = "ZIVPN UDP • :$port",
                     pingMs = 0,
                     isProtected = false,
                     isCustom = true
@@ -3247,7 +2274,7 @@ fun PaoV2RayApp() {
     var isLogExpanded by remember { mutableStateOf(false) }
     var showServerSheet by remember { mutableStateOf(false) }
     var showCustomServerDialog by remember { mutableStateOf(false) }
-    var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = Link/File, 1 = SSH, 2 = SlowDNS/UDP
+    var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = Link/File, 1 = Manual Config
     var editingCustomServer by remember { mutableStateOf<ServerNode?>(null) }
     var showServerUpdateUrlDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
@@ -3460,11 +2487,7 @@ fun PaoV2RayApp() {
             onEditCustomServer = { node ->
                 showServerSheet = false
                 editingCustomServer = node
-                customDialogInitialTab = when (node.protocol) {
-                    VpnProtocol.SSH_WS -> 1
-                    VpnProtocol.SLOWDNS, VpnProtocol.ZIVPN_UDP -> 2
-                    else -> 0
-                }
+                customDialogInitialTab = 1
                 showCustomServerDialog = true
             },
             onDeleteCustomServer = { node ->
@@ -3584,7 +2607,7 @@ fun PaoV2RayApp() {
             textContentColor = TextSecondary,
             title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks, SSH WebSocket & SlowDNS updates.")
+                Text("Join @paov2raynet on Telegram for daily VLESS, VMess & Shadowsocks updates.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -3687,7 +2710,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Xray Core • VLESS / VMess / SSH / SlowDNS",
+                    text = "Xray Core • VLESS / VMess / Shadowsocks",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -4458,7 +3481,7 @@ fun ServerSelectionBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH-WS • SlowDNS",
+                        text = "VLESS • VMess • Shadowsocks",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -4510,7 +3533,7 @@ fun ServerSelectionBottomSheet(
                 )
                 VpnProtocol.entries.forEach { protocol ->
                     FilterChipButton(
-                        label = protocol.shortBadge,
+                        label = protocol.filterLabel,
                         selected = activeFilter == protocol,
                         onClick = { activeFilter = protocol }
                     )
@@ -4629,9 +3652,9 @@ fun ServerSelectionBottomSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val detailLine = buildString {
-                                        append(node.host.ifBlank { node.nameserver ?: "slowdns" })
+                                        append(node.host)
                                         node.sni?.let { append(" • SNI: $it") }
-                                        node.nameserver?.let { append(" • NS: $it") }
+                                        node.path?.let { append(" • Path: $it") }
                                     }
                                     Text(
                                         text = detailLine,
@@ -4891,14 +3914,7 @@ fun AddImportServerBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var activeTab by remember(editingNode, initialTab) {
-        mutableStateOf(
-            when (editingNode?.protocol) {
-                VpnProtocol.SSH_WS -> 1
-                VpnProtocol.SLOWDNS, VpnProtocol.ZIVPN_UDP -> 2
-                null -> initialTab.coerceIn(0, 2)
-                else -> 0
-            }
-        )
+        mutableStateOf(if (editingNode != null) 1 else initialTab.coerceIn(0, 1))
     }
 
     var formError by remember { mutableStateOf<String?>(null) }
@@ -4906,108 +3922,53 @@ fun AddImportServerBottomSheet(
 
     // Tab 0: Link / File state
     var linkInput by remember(editingNode) { mutableStateOf("") }
-    val isEditingV2RayNode = editingNode != null && editingNode.protocol in listOf(
-        VpnProtocol.VLESS,
-        VpnProtocol.VMESS,
-        VpnProtocol.SHADOWSOCKS,
-        VpnProtocol.WEBSOCKET,
-        VpnProtocol.TROJAN
-    )
-    var v2rayName by remember(editingNode) { mutableStateOf(editingNode?.name ?: "") }
-    var v2rayHost by remember(editingNode) { mutableStateOf(editingNode?.host ?: "") }
-    var v2rayPortText by remember(editingNode) { mutableStateOf((editingNode?.port ?: 443).toString()) }
-    var v2rayUuidOrPass by remember(editingNode) {
-        mutableStateOf(editingNode?.uuid ?: editingNode?.password ?: "")
-    }
-    var v2raySni by remember(editingNode) { mutableStateOf(editingNode?.sni ?: "") }
-    var v2rayPath by remember(editingNode) { mutableStateOf(editingNode?.path ?: "/") }
 
-    // Tab 1: SSH Tunnel state
-    var sshName by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.name else "")
+    // Tab 1: Manual VLESS / VMess / Shadowsocks Config state
+    var selectedProtocol by remember(editingNode) {
+        mutableStateOf(editingNode?.protocol ?: VpnProtocol.VLESS)
     }
-    var sshHost by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.host else "")
+    var serverName by remember(editingNode) { mutableStateOf(editingNode?.name ?: "") }
+    var serverHost by remember(editingNode) { mutableStateOf(editingNode?.host ?: "") }
+    var serverPortText by remember(editingNode) {
+        mutableStateOf(editingNode?.port?.toString() ?: "443")
     }
-    var sshPortText by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.port.toString() else "80"
-        )
+    var uuidInput by remember(editingNode) { mutableStateOf(editingNode?.uuid ?: "") }
+    var ssCipher by remember(editingNode) {
+        val rawPass = editingNode?.password.orEmpty()
+        val inferred = editingNode?.cipher?.takeIf { it.isNotBlank() }
+            ?: if (rawPass.contains(":")) rawPass.substringBefore(":").trim() else "aes-256-gcm"
+        mutableStateOf(inferred.ifBlank { "aes-256-gcm" })
     }
-    val initialSshCreds = remember(editingNode) {
-        val raw = if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.password.orEmpty() else ""
-        if (raw.contains(":")) raw.split(":", limit = 2) else listOf(raw, "")
+    var ssPassword by remember(editingNode) {
+        val rawPass = editingNode?.password.orEmpty()
+        val cipherPrefix = editingNode?.cipher?.takeIf { it.isNotBlank() }
+        val secret = when {
+            cipherPrefix != null && rawPass.startsWith("$cipherPrefix:") ->
+                rawPass.removePrefix("$cipherPrefix:")
+            rawPass.contains(":") -> rawPass.substringAfter(":")
+            else -> rawPass
+        }
+        mutableStateOf(secret)
     }
-    var sshUser by remember(editingNode) { mutableStateOf(initialSshCreds[0]) }
-    var sshPass by remember(editingNode) { mutableStateOf(initialSshCreds.getOrElse(1) { "" }) }
-    var showSshPassword by remember { mutableStateOf(false) }
-    var sshHttpProxy by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.httpProxy.orEmpty() else "")
-    }
-    var sshSni by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SSH_WS) editingNode.sni.orEmpty() else "")
-    }
-    var sshPayload by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.SSH_WS && !editingNode.customPayload.isNullOrBlank()) {
-                editingNode.customPayload
-            } else {
-                "GET [path] HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
-            }
-        )
-    }
+    var showSsPassword by remember { mutableStateOf(false) }
 
-    // Tab 2: SlowDNS / UDP state
-    var tab2Mode by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) 1 else 0) // 0=SlowDNS, 1=ZIVPN UDP
+    var transport by remember(editingNode) {
+        mutableStateOf(editingNode?.transport ?: "ws")
     }
-    var slowDnsName by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.name else "")
+    var security by remember(editingNode) {
+        mutableStateOf(editingNode?.security ?: "none")
     }
-    var slowDnsNameserver by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.nameserver.orEmpty() else "")
+    var sniHost by remember(editingNode) {
+        mutableStateOf(editingNode?.sni ?: editingNode?.wsHost ?: "")
     }
-    var slowDnsPublicKey by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.publicKey.orEmpty() else "")
+    var pathInput by remember(editingNode) { mutableStateOf(editingNode?.path ?: "/") }
+    var publicKey by remember(editingNode) { mutableStateOf(editingNode?.publicKey ?: "") }
+    var shortId by remember(editingNode) { mutableStateOf(editingNode?.shortId ?: "") }
+    var alterIdText by remember(editingNode) {
+        mutableStateOf((editingNode?.alterId ?: 0).toString())
     }
-    var slowDnsResolver by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.dnsServer ?: "1.1.1.1:53" else "1.1.1.1:53"
-        )
-    }
-    var slowDnsSshHost by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.host else "")
-    }
-    var slowDnsPortText by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.port.toString() else "5300"
-        )
-    }
-    val initialSlowDnsCreds = remember(editingNode) {
-        val raw = if (editingNode?.protocol == VpnProtocol.SLOWDNS) editingNode.password.orEmpty() else ""
-        if (raw.contains(":")) raw.split(":", limit = 2) else listOf(raw, "")
-    }
-    var slowDnsUser by remember(editingNode) { mutableStateOf(initialSlowDnsCreds[0]) }
-    var slowDnsPass by remember(editingNode) { mutableStateOf(initialSlowDnsCreds.getOrElse(1) { "" }) }
-    var showSlowDnsPass by remember { mutableStateOf(false) }
-
-    var zivpnName by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.name else "")
-    }
-    var zivpnHost by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.host else "")
-    }
-    var zivpnPortText by remember(editingNode) {
-        mutableStateOf(
-            if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.port.toString() else "5667"
-        )
-    }
-    var zivpnPassword by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.password.orEmpty() else "")
-    }
-    var showZivpnPass by remember { mutableStateOf(false) }
-    var zivpnObfs by remember(editingNode) {
-        mutableStateOf(if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) editingNode.sni ?: editingNode.obfs.orEmpty() else "")
+    var vmessSecurity by remember(editingNode) {
+        mutableStateOf(editingNode?.vmessSecurity ?: "auto")
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -5088,7 +4049,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "V2Ray Links • .pao/.vip/.txt • SSH Tunnel • SlowDNS / ZIVPN",
+                        text = "VLESS • VMess • Shadowsocks • .pao/.vip/.txt",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -5104,7 +4065,7 @@ fun AddImportServerBottomSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 3-Tab Switcher
+            // 2-Tab Switcher
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = CardSurface,
@@ -5119,8 +4080,7 @@ fun AddImportServerBottomSheet(
                 ) {
                     listOf(
                         "Link / File",
-                        "SSH Tunnel",
-                        "SlowDNS / UDP"
+                        "Manual Config"
                     ).forEachIndexed { idx, label ->
                         val selected = activeTab == idx
                         Box(
@@ -5139,7 +4099,7 @@ fun AddImportServerBottomSheet(
                             Text(
                                 text = label,
                                 color = if (selected) BgDeep else TextSecondary,
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -5154,7 +4114,7 @@ fun AddImportServerBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = 470.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -5163,280 +4123,196 @@ fun AddImportServerBottomSheet(
                     // TAB 1: LINK / FILE
                     // ============================================================
                     0 -> {
-                        if (isEditingV2RayNode && editingNode != null) {
+                        Text(
+                            text = "Paste vless://, vmess://, ss://, or encrypted paolock:// links (multiple lines supported).",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        OutlinedTextField(
+                            value = linkInput,
+                            onValueChange = {
+                                linkInput = it
+                                formError = null
+                            },
+                            placeholder = {
+                                Text(
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\\npaolock://...",
+                                    color = TextMuted,
+                                    fontSize = 11.sp
+                                )
+                            },
+                            colors = fieldColors,
+                            minLines = 4,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clip.isBlank()) {
+                                        formError = "Clipboard is empty"
+                                    } else {
+                                        linkInput = clip
+                                        formError = null
+                                    }
+                                },
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = null,
+                                    tint = CyanBadge,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Paste", color = TextPrimary, fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    val imported = ServerRepository.importConfigText(linkInput)
+                                    imported.onSuccess { list ->
+                                        onSaveServers(list)
+                                    }.onFailure { err ->
+                                        formError = err.localizedMessage ?: "Invalid config link"
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1.4f)
+                            ) {
+                                Text("Import & Save", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                formError = null
+                                openConfigFileLauncher.launch(arrayOf("*/*"))
+                            },
+                            border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().height(46.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = CyanBadge,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Editing \${editingNode.protocol.displayName} Node",
+                                text = "Import Config File (.pao / .vip / .txt)",
                                 color = CyanBadge,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            OutlinedTextField(
-                                value = v2rayName,
-                                onValueChange = { v2rayName = it },
-                                label = { Text("Server Name", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = v2rayHost,
-                                    onValueChange = { v2rayHost = it },
-                                    label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.7f)
-                                )
-                                OutlinedTextField(
-                                    value = v2rayPortText,
-                                    onValueChange = { v2rayPortText = it.filter { ch -> ch.isDigit() } },
-                                    label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.9f)
-                                )
-                            }
-                            OutlinedTextField(
-                                value = v2rayUuidOrPass,
-                                onValueChange = { v2rayUuidOrPass = it },
-                                label = {
-                                    Text(
-                                        if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
-                                            "Password / Method:Password"
-                                        } else {
-                                            "UUID"
-                                        },
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = v2raySni,
-                                    onValueChange = { v2raySni = it },
-                                    label = { Text("SNI / Host", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = v2rayPath,
-                                    onValueChange = { v2rayPath = it },
-                                    label = { Text("WS Path / Service", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    val cleanHost = v2rayHost.trim()
-                                    val port = v2rayPortText.toIntOrNull()
-                                    if (cleanHost.isBlank()) {
-                                        formError = "Host / IP is required"
-                                        return@Button
-                                    }
-                                    if (port == null || port !in 1..65535) {
-                                        formError = "Port must be between 1 and 65535"
-                                        return@Button
-                                    }
-                                    val updated = editingNode.copy(
-                                        name = v2rayName.trim().ifBlank { editingNode.name },
-                                        host = cleanHost,
-                                        port = port,
-                                        uuid = if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
-                                            editingNode.uuid
-                                        } else {
-                                            v2rayUuidOrPass.trim()
-                                        },
-                                        password = if (editingNode.protocol in listOf(VpnProtocol.SHADOWSOCKS, VpnProtocol.TROJAN)) {
-                                            v2rayUuidOrPass.trim()
-                                        } else {
-                                            editingNode.password
-                                        },
-                                        sni = v2raySni.trim().ifBlank { null },
-                                        path = v2rayPath.trim().ifBlank { null },
-                                        subtitle = "Custom \${editingNode.protocol.displayName} • :$port",
-                                        isCustom = true
-                                    )
-                                    onSaveServers(listOf(updated))
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().height(46.dp)
-                            ) {
-                                Text("Update Node", fontWeight = FontWeight.Bold)
-                            }
-                        } else {
-                            Text(
-                                text = "Paste vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or encrypted paolock:// links (multiple lines supported).",
-                                color = TextSecondary,
-                                fontSize = 12.sp
-                            )
-                            OutlinedTextField(
-                                value = linkInput,
-                                onValueChange = {
-                                    linkInput = it
-                                    formError = null
-                                },
-                                placeholder = {
-                                    Text(
-                                        "vless://uuid@host:443?type=ws&security=tls&sni=cdn.host#Node\\npaolock://...",
-                                        color = TextMuted,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                colors = fieldColors,
-                                minLines = 4,
-                                maxLines = 6,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                        }
 
+                        val exportNode = editingNode ?: activeNodeForExport
+                        if (exportNode != null) {
+                            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+
+                            Text(
+                                text = "Lock / Export Active Node (\${exportNode.name})",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        val clip = clipboard.getText()?.text?.trim().orEmpty()
-                                        if (clip.isBlank()) {
-                                            formError = "Clipboard is empty"
-                                        } else {
-                                            linkInput = clip
-                                            formError = null
-                                        }
+                                        val locked = ServerRepository.exportLockedConfig(exportNode)
+                                        clipboard.setText(AnnotatedString(locked))
+                                        statusNotice = "Copied encrypted paolock:// link to clipboard"
+                                        formError = null
+                                    },
+                                    border = BorderStroke(1.dp, LockBlue.copy(alpha = 0.6f)),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = LockBlue,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Copy paolock://", color = TextPrimary, fontSize = 11.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val cleanFileName = exportNode.name
+                                            .lowercase(Locale.US)
+                                            .replace(Regex("[^a-z0-9]+"), "_")
+                                            .trim('_')
+                                            .ifBlank { "pao_config" }
+                                        exportPaoFileLauncher.launch("$cleanFileName.pao")
                                     },
                                     border = BorderStroke(1.dp, BorderSubtle),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.ContentPaste,
+                                        imageVector = Icons.Rounded.Save,
                                         contentDescription = null,
-                                        tint = CyanBadge,
-                                        modifier = Modifier.size(16.dp)
+                                        tint = NeonGreen,
+                                        modifier = Modifier.size(15.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Paste", color = TextPrimary, fontSize = 12.sp)
-                                }
-
-                                Button(
-                                    onClick = {
-                                        val imported = ServerRepository.importConfigText(linkInput)
-                                        imported.onSuccess { list ->
-                                            onSaveServers(list)
-                                        }.onFailure { err ->
-                                            formError = err.localizedMessage ?: "Invalid config link"
-                                        }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1.4f)
-                                ) {
-                                    Text("Import & Save", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    formError = null
-                                    openConfigFileLauncher.launch(arrayOf("*/*"))
-                                },
-                                border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.6f)),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().height(46.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.FolderOpen,
-                                    contentDescription = null,
-                                    tint = CyanBadge,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Import Config File (.pao / .vip / .txt)",
-                                    color = CyanBadge,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-
-                            val exportNode = editingNode ?: activeNodeForExport
-                            if (exportNode != null) {
-                                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
-
-                                Text(
-                                    text = "Lock / Export Active Node (\${exportNode.name})",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val locked = ServerRepository.exportLockedConfig(exportNode)
-                                            clipboard.setText(AnnotatedString(locked))
-                                            statusNotice = "Copied encrypted paolock:// link to clipboard"
-                                            formError = null
-                                        },
-                                        border = BorderStroke(1.dp, LockBlue.copy(alpha = 0.6f)),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Lock,
-                                            contentDescription = null,
-                                            tint = LockBlue,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Copy paolock://", color = TextPrimary, fontSize = 11.sp)
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = {
-                                            val cleanFileName = exportNode.name
-                                                .lowercase(Locale.US)
-                                                .replace(Regex("[^a-z0-9]+"), "_")
-                                                .trim('_')
-                                                .ifBlank { "pao_config" }
-                                            exportPaoFileLauncher.launch("$cleanFileName.pao")
-                                        },
-                                        border = BorderStroke(1.dp, BorderSubtle),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Save,
-                                            contentDescription = null,
-                                            tint = NeonGreen,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Export .pao", color = TextPrimary, fontSize = 11.sp)
-                                    }
+                                    Text("Export .pao", color = TextPrimary, fontSize = 11.sp)
                                 }
                             }
                         }
                     }
 
                     // ============================================================
-                    // TAB 2: SSH TUNNEL
+                    // TAB 2: MANUAL XRAY CONFIG (VLESS, VMess, Shadowsocks)
                     // ============================================================
                     1 -> {
+                        Text(
+                            text = "Protocol",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VpnProtocol.entries.forEach { proto ->
+                                FilterChipButton(
+                                    label = proto.filterLabel,
+                                    selected = selectedProtocol == proto,
+                                    onClick = {
+                                        selectedProtocol = proto
+                                        formError = null
+                                        if (proto == VpnProtocol.VMESS && security == "reality") {
+                                            security = "none"
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
-                            value = sshName,
-                            onValueChange = { sshName = it },
+                            value = serverName,
+                            onValueChange = { serverName = it },
                             label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                            placeholder = { Text("SG SSH-WS VIP", color = TextMuted, fontSize = 11.sp) },
+                            placeholder = { Text("SG \${selectedProtocol.displayName}", color = TextMuted, fontSize = 11.sp) },
                             colors = fieldColors,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -5444,17 +4320,17 @@ fun AddImportServerBottomSheet(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
-                                value = sshHost,
-                                onValueChange = { sshHost = it },
+                                value = serverHost,
+                                onValueChange = { serverHost = it },
                                 label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
-                                placeholder = { Text("ssh.example.com", color = TextMuted, fontSize = 11.sp) },
+                                placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
                                 modifier = Modifier.weight(1.7f)
                             )
                             OutlinedTextField(
-                                value = sshPortText,
-                                onValueChange = { sshPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                value = serverPortText,
+                                onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
                                 label = { Text("Port (1-65535)", color = TextSecondary, fontSize = 11.sp) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 colors = fieldColors,
@@ -5463,7 +4339,6 @@ fun AddImportServerBottomSheet(
                             )
                         }
 
-                        // Quick Port Chips right below Port field
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = "Quick Port",
@@ -5477,38 +4352,57 @@ fun AddImportServerBottomSheet(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                listOf("22", "80", "443", "2052", "2086", "8080", "8880").forEach { quickPort ->
+                                listOf("80", "443", "2052", "2086", "8080", "8443", "8880").forEach { qp ->
                                     FilterChipButton(
-                                        label = quickPort,
-                                        selected = sshPortText == quickPort,
-                                        onClick = { sshPortText = quickPort }
+                                        label = qp,
+                                        selected = serverPortText == qp,
+                                        onClick = { serverPortText = qp }
                                     )
                                 }
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = sshUser,
-                                onValueChange = { sshUser = it },
-                                label = { Text("Username", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
+                        if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
+                            Text(
+                                text = "Cipher (AEAD & 2022)",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    "aes-256-gcm",
+                                    "chacha20-ietf-poly1305",
+                                    "aes-128-gcm",
+                                    "2022-blake3-aes-256-gcm",
+                                    "2022-blake3-aes-128-gcm"
+                                ).forEach { cipherOpt ->
+                                    FilterChipButton(
+                                        label = cipherOpt,
+                                        selected = ssCipher == cipherOpt,
+                                        onClick = { ssCipher = cipherOpt }
+                                    )
+                                }
+                            }
+
                             OutlinedTextField(
-                                value = sshPass,
-                                onValueChange = { sshPass = it },
-                                label = { Text("Password", color = TextSecondary, fontSize = 11.sp) },
-                                visualTransformation = if (showSshPassword) {
+                                value = ssPassword,
+                                onValueChange = { ssPassword = it },
+                                label = { Text("Shadowsocks Password / Key", color = TextSecondary, fontSize = 11.sp) },
+                                visualTransformation = if (showSsPassword) {
                                     VisualTransformation.None
                                 } else {
                                     PasswordVisualTransformation()
                                 },
                                 trailingIcon = {
-                                    IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                    IconButton(onClick = { showSsPassword = !showSsPassword }) {
                                         Icon(
-                                            imageVector = if (showSshPassword) {
+                                            imageVector = if (showSsPassword) {
                                                 Icons.Rounded.VisibilityOff
                                             } else {
                                                 Icons.Rounded.Visibility
@@ -5521,383 +4415,214 @@ fun AddImportServerBottomSheet(
                                 },
                                 colors = fieldColors,
                                 singleLine = true,
-                                modifier = Modifier.weight(1.1f)
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        } else {
                             OutlinedTextField(
-                                value = sshHttpProxy,
-                                onValueChange = { sshHttpProxy = it },
-                                label = { Text("HTTP Proxy (Optional - IP:Port)", color = TextSecondary, fontSize = 11.sp) },
-                                placeholder = { Text("104.16.0.1:80", color = TextMuted, fontSize = 11.sp) },
+                                value = uuidInput,
+                                onValueChange = { uuidInput = it },
+                                label = { Text("UUID", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", color = TextMuted, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
-                                modifier = Modifier.weight(1.2f)
+                                modifier = Modifier.fillMaxWidth()
                             )
-                            OutlinedTextField(
-                                value = sshSni,
-                                onValueChange = { sshSni = it },
-                                label = { Text("SNI / Host", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
 
-                        OutlinedTextField(
-                            value = sshPayload,
-                            onValueChange = { sshPayload = it },
-                            label = {
-                                Text(
-                                    "Payload (Custom HTTP Header)",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp
+                            if (selectedProtocol == VpnProtocol.VMESS) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = alterIdText,
+                                        onValueChange = { alterIdText = it.filter { ch -> ch.isDigit() }.take(4) },
+                                        label = { Text("AlterId", color = TextSecondary, fontSize = 11.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        colors = fieldColors,
+                                        singleLine = true,
+                                        modifier = Modifier.weight(0.8f)
+                                    )
+                                    OutlinedTextField(
+                                        value = vmessSecurity,
+                                        onValueChange = { vmessSecurity = it },
+                                        label = { Text("Cipher (auto/none)", color = TextSecondary, fontSize = 11.sp) },
+                                        colors = fieldColors,
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1.2f)
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "Transport",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf("ws", "tcp", "grpc", "httpupgrade").forEach { net ->
+                                    FilterChipButton(
+                                        label = net.uppercase(),
+                                        selected = transport == net,
+                                        onClick = { transport = net }
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "Security",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                val secOptions = if (selectedProtocol == VpnProtocol.VLESS) {
+                                    listOf("none", "tls", "reality")
+                                } else {
+                                    listOf("none", "tls")
+                                }
+                                secOptions.forEach { sec ->
+                                    FilterChipButton(
+                                        label = sec.uppercase(),
+                                        selected = security == sec,
+                                        onClick = { security = sec }
+                                    )
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sniHost,
+                                    onValueChange = { sniHost = it },
+                                    label = { Text("SNI / WS Host", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
                                 )
-                            },
-                            colors = fieldColors,
-                            minLines = 3,
-                            maxLines = 5,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                                OutlinedTextField(
+                                    value = pathInput,
+                                    onValueChange = { pathInput = it },
+                                    label = { Text("WS Path / Service", color = TextSecondary, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            if (selectedProtocol == VpnProtocol.VLESS && security == "reality") {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = publicKey,
+                                        onValueChange = { publicKey = it },
+                                        label = { Text("Reality Public Key (pbk)", color = TextSecondary, fontSize = 11.sp) },
+                                        colors = fieldColors,
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1.4f)
+                                    )
+                                    OutlinedTextField(
+                                        value = shortId,
+                                        onValueChange = { shortId = it },
+                                        label = { Text("ShortId (sid)", color = TextSecondary, fontSize = 11.sp) },
+                                        colors = fieldColors,
+                                        singleLine = true,
+                                        modifier = Modifier.weight(0.8f)
+                                    )
+                                }
+                            }
+                        }
 
                         Button(
                             onClick = {
-                                val cleanHost = sshHost.trim()
-                                val port = sshPortText.toIntOrNull()
+                                val cleanHost = serverHost.trim()
+                                val port = serverPortText.toIntOrNull()
                                 if (cleanHost.isBlank()) {
-                                    formError = "Please enter SSH Host / IP"
+                                    formError = "Please enter Host / IP"
                                     return@Button
                                 }
                                 if (port == null || port !in 1..65535) {
                                     formError = "Port must be between 1 and 65535"
                                     return@Button
                                 }
-                                val cleanUser = sshUser.trim().ifBlank { "root" }
-                                val cleanProxy = sshHttpProxy.trim().ifBlank { null }
-                                val node = ServerNode(
-                                    id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
-                                    name = sshName.trim().ifBlank { "SSH $cleanHost" },
-                                    countryCode = editingNode?.countryCode ?: "sg",
-                                    countryName = editingNode?.countryName ?: "SG",
-                                    protocol = VpnProtocol.SSH_WS,
-                                    host = cleanHost,
-                                    port = port,
-                                    password = "$cleanUser:\${sshPass.trim()}",
-                                    sni = sshSni.trim().ifBlank { null },
-                                    path = "/",
-                                    httpProxy = cleanProxy,
-                                    customPayload = sshPayload.trim().ifBlank { null },
-                                    subtitle = if (cleanProxy != null) {
-                                        "SSH Proxy ($cleanProxy) • :$port"
-                                    } else {
-                                        "SSH Tunnel • :$port"
-                                    },
-                                    pingMs = editingNode?.pingMs ?: 42,
-                                    isProtected = false,
-                                    isCustom = true
-                                )
-                                onSaveServers(listOf(node))
+                                if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
+                                    if (ssPassword.isBlank()) {
+                                        formError = "Please enter Shadowsocks password"
+                                        return@Button
+                                    }
+                                    val cipherVal = ssCipher.trim().ifBlank { "aes-256-gcm" }
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
+                                        name = serverName.trim().ifBlank { "SS $cleanHost:$port" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.SHADOWSOCKS,
+                                        host = cleanHost,
+                                        port = port,
+                                        password = "$cipherVal:\${ssPassword.trim()}",
+                                        cipher = cipherVal,
+                                        subtitle = "Shadowsocks • $cipherVal • :$port",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                } else {
+                                    val cleanUuid = uuidInput.trim()
+                                    if (cleanUuid.isBlank()) {
+                                        formError = "Please enter UUID"
+                                        return@Button
+                                    }
+                                    val cleanSni = sniHost.trim().ifBlank { null }
+                                    val cleanPath = pathInput.trim().ifBlank { null }
+                                    val cleanPubKey = publicKey.trim().ifBlank { null }
+                                    if (selectedProtocol == VpnProtocol.VLESS && security == "reality" && cleanPubKey == null) {
+                                        formError = "Reality requires Public Key (pbk)"
+                                        return@Button
+                                    }
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
+                                        name = serverName.trim().ifBlank { "\${selectedProtocol.displayName} $cleanHost:$port" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = selectedProtocol,
+                                        host = cleanHost,
+                                        port = port,
+                                        uuid = cleanUuid,
+                                        sni = cleanSni,
+                                        wsHost = cleanSni,
+                                        path = cleanPath,
+                                        publicKey = cleanPubKey,
+                                        shortId = shortId.trim().ifBlank { null },
+                                        fingerprint = editingNode?.fingerprint,
+                                        flow = editingNode?.flow,
+                                        alpn = editingNode?.alpn,
+                                        alterId = alterIdText.toIntOrNull() ?: 0,
+                                        vmessSecurity = vmessSecurity.trim().ifBlank { "auto" },
+                                        encryption = editingNode?.encryption ?: "none",
+                                        allowInsecure = editingNode?.allowInsecure ?: false,
+                                        transport = transport,
+                                        security = security,
+                                        subtitle = "\${selectedProtocol.displayName} • \${transport.uppercase()} / \${security.uppercase()} • :$port",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth().height(48.dp)
                         ) {
                             Text(
-                                text = if (editingNode?.protocol == VpnProtocol.SSH_WS) "Update SSH" else "Save SSH",
+                                text = if (editingNode != null) "Update Server" else "Save Server",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp
                             )
-                        }
-                    }
-
-                    // ============================================================
-                    // TAB 3: SLOWDNS / UDP
-                    // ============================================================
-                    2 -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FilterChipButton(
-                                label = "SlowDNS (dnstt)",
-                                selected = tab2Mode == 0,
-                                onClick = {
-                                    tab2Mode = 0
-                                    formError = null
-                                }
-                            )
-                            FilterChipButton(
-                                label = "ZIVPN UDP",
-                                selected = tab2Mode == 1,
-                                onClick = {
-                                    tab2Mode = 1
-                                    formError = null
-                                }
-                            )
-                        }
-
-                        if (tab2Mode == 0) {
-                            OutlinedTextField(
-                                value = slowDnsName,
-                                onValueChange = { slowDnsName = it },
-                                label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = slowDnsNameserver,
-                                onValueChange = { slowDnsNameserver = it },
-                                label = { Text("Nameserver (NS Domain)", color = TextSecondary, fontSize = 11.sp) },
-                                placeholder = { Text("ns1.example.com", color = TextMuted, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = slowDnsPublicKey,
-                                onValueChange = { slowDnsPublicKey = it },
-                                label = { Text("Public Key (Hex)", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = slowDnsResolver,
-                                onValueChange = { slowDnsResolver = it },
-                                label = { Text("DNS Resolver (IP:53)", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53").forEach { dns ->
-                                    FilterChipButton(
-                                        label = dns,
-                                        selected = slowDnsResolver == dns,
-                                        onClick = { slowDnsResolver = dns }
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = slowDnsSshHost,
-                                    onValueChange = { slowDnsSshHost = it },
-                                    label = { Text("SSH Host (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.7f)
-                                )
-                                OutlinedTextField(
-                                    value = slowDnsPortText,
-                                    onValueChange = { slowDnsPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                    label = { Text("Port", color = TextSecondary, fontSize = 11.sp) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.9f)
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = slowDnsUser,
-                                    onValueChange = { slowDnsUser = it },
-                                    label = { Text("SSH Username", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = slowDnsPass,
-                                    onValueChange = { slowDnsPass = it },
-                                    label = { Text("SSH Password", color = TextSecondary, fontSize = 11.sp) },
-                                    visualTransformation = if (showSlowDnsPass) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    trailingIcon = {
-                                        IconButton(onClick = { showSlowDnsPass = !showSlowDnsPass }) {
-                                            Icon(
-                                                imageVector = if (showSlowDnsPass) {
-                                                    Icons.Rounded.VisibilityOff
-                                                } else {
-                                                    Icons.Rounded.Visibility
-                                                },
-                                                contentDescription = "Toggle Password Visibility",
-                                                tint = TextSecondary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.1f)
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    val ns = slowDnsNameserver.trim()
-                                    val pub = slowDnsPublicKey.trim()
-                                    val port = slowDnsPortText.toIntOrNull()
-                                    if (ns.isBlank() || pub.isBlank()) {
-                                        formError = "SlowDNS requires Nameserver and Public Key"
-                                        return@Button
-                                    }
-                                    if (port == null || port !in 1..65535) {
-                                        formError = "Port must be between 1 and 65535"
-                                        return@Button
-                                    }
-                                    val hostVal = slowDnsSshHost.trim().ifBlank { ns }
-                                    val resolverVal = slowDnsResolver.trim().ifBlank { "1.1.1.1:53" }
-                                    val userVal = slowDnsUser.trim().ifBlank { "root" }
-                                    val node = ServerNode(
-                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
-                                        name = slowDnsName.trim().ifBlank { "SlowDNS $ns" },
-                                        countryCode = editingNode?.countryCode ?: "sg",
-                                        countryName = editingNode?.countryName ?: "SG",
-                                        protocol = VpnProtocol.SLOWDNS,
-                                        host = hostVal,
-                                        port = port,
-                                        password = "$userVal:\${slowDnsPass.trim()}",
-                                        publicKey = pub,
-                                        dnsServer = resolverVal,
-                                        nameserver = ns,
-                                        subtitle = "SlowDNS ($resolverVal) • :$port",
-                                        pingMs = editingNode?.pingMs ?: 95,
-                                        isProtected = false,
-                                        isCustom = true
-                                    )
-                                    onSaveServers(listOf(node))
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().height(48.dp)
-                            ) {
-                                Text(
-                                    text = if (editingNode?.protocol == VpnProtocol.SLOWDNS) "Update SlowDNS" else "Save SlowDNS",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
-                        } else {
-                            OutlinedTextField(
-                                value = zivpnName,
-                                onValueChange = { zivpnName = it },
-                                label = { Text("Server Name (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                placeholder = { Text("SG ZIVPN UDP", color = TextMuted, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = zivpnHost,
-                                    onValueChange = { zivpnHost = it },
-                                    label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.7f)
-                                )
-                                OutlinedTextField(
-                                    value = zivpnPortText,
-                                    onValueChange = { zivpnPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                    label = { Text("Port (1-65535)", color = TextSecondary, fontSize = 11.sp) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    colors = fieldColors,
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("5667", "443", "36712", "5300").forEach { quickPort ->
-                                    FilterChipButton(
-                                        label = quickPort,
-                                        selected = zivpnPortText == quickPort,
-                                        onClick = { zivpnPortText = quickPort }
-                                    )
-                                }
-                            }
-                            OutlinedTextField(
-                                value = zivpnPassword,
-                                onValueChange = { zivpnPassword = it },
-                                label = { Text("Password / UDP Auth Key", color = TextSecondary, fontSize = 11.sp) },
-                                visualTransformation = if (showZivpnPass) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                trailingIcon = {
-                                    IconButton(onClick = { showZivpnPass = !showZivpnPass }) {
-                                        Icon(
-                                            imageVector = if (showZivpnPass) {
-                                                Icons.Rounded.VisibilityOff
-                                            } else {
-                                                Icons.Rounded.Visibility
-                                            },
-                                            contentDescription = "Toggle Password Visibility",
-                                            tint = TextSecondary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = zivpnObfs,
-                                onValueChange = { zivpnObfs = it },
-                                label = { Text("Obfs / SNI (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                onClick = {
-                                    val cleanHost = zivpnHost.trim()
-                                    val port = zivpnPortText.toIntOrNull()
-                                    if (cleanHost.isBlank()) {
-                                        formError = "Please enter Host / IP"
-                                        return@Button
-                                    }
-                                    if (port == null || port !in 1..65535) {
-                                        formError = "Port must be between 1 and 65535"
-                                        return@Button
-                                    }
-                                    if (zivpnPassword.isBlank()) {
-                                        formError = "Please enter ZIVPN UDP Password / Auth Key"
-                                        return@Button
-                                    }
-                                    val node = ServerNode(
-                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
-                                        name = zivpnName.trim().ifBlank { "ZIVPN $cleanHost" },
-                                        countryCode = editingNode?.countryCode ?: "sg",
-                                        countryName = editingNode?.countryName ?: "SG",
-                                        protocol = VpnProtocol.ZIVPN_UDP,
-                                        host = cleanHost,
-                                        port = port,
-                                        password = zivpnPassword.trim(),
-                                        sni = zivpnObfs.trim().ifBlank { null },
-                                        obfs = zivpnObfs.trim().ifBlank { null },
-                                        subtitle = "ZIVPN UDP • :$port",
-                                        pingMs = editingNode?.pingMs ?: 48,
-                                        isProtected = false,
-                                        isCustom = true
-                                    )
-                                    onSaveServers(listOf(node))
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().height(48.dp)
-                            ) {
-                                Text(
-                                    text = if (editingNode?.protocol == VpnProtocol.ZIVPN_UDP) "Update ZIVPN UDP" else "Save ZIVPN UDP",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
                         }
                     }
                 }
@@ -6128,7 +4853,7 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
             </intent-filter>
         </activity>
 
-        <!-- Android VpnService declaration for Libv2ray direct TUN, SSH-WS & SlowDNS -->
+        <!-- Android VpnService declaration for Xray-core + hev-socks5-tunnel -->
         <service
             android:name=".service.PaoVpnService"
             android:exported="false"
@@ -6159,14 +4884,13 @@ export const THEMES_XML = `<?xml version="1.0" encoding="utf-8"?>
 </resources>
 `;
 
-export const PROGUARD_RULES = `# Keep Gson, JSch, Libv2ray & hev-socks5-tunnel JNI symbols intact for release builds
+export const PROGUARD_RULES = `# Keep Gson, Libv2ray & hev-socks5-tunnel JNI symbols intact for release builds
 -keepattributes Signature
 -keepattributes *Annotation*
 -keep class com.pao.v2raynet.data.** { *; }
 -keep class com.pao.v2raynet.core.** { *; }
 -keep class libv2ray.** { *; }
 -keep class hev.htproxy.** { *; }
--keep class com.jcraft.jsch.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**
 `;
@@ -6247,15 +4971,18 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Set up Go (for SlowDNS dnstt-client)
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.23'
-
-      - name: Fetch AndroidLibXrayLite (libv2ray.aar)
+      - name: Fetch AndroidLibXrayLite (v24.11.30)
         run: |
           mkdir -p app/libs
-          curl -L -o app/libs/libv2ray.aar https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar
+          for TAG in "v24.11.30" "v26.6.1" "v25.10.15"; do
+            if curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/download/\${TAG}/libv2ray.aar"; then
+              echo "Downloaded AndroidLibXrayLite \${TAG}"
+              break
+            fi
+          done
+          if [ ! -s app/libs/libv2ray.aar ]; then
+            curl -fsSL -o app/libs/libv2ray.aar "https://github.com/2dust/AndroidLibXrayLite/releases/latest/download/libv2ray.aar"
+          fi
           ls -lh app/libs/libv2ray.aar
 
       - name: Build libhev-socks5-tunnel.so via Android NDK
@@ -6284,17 +5011,6 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
           cp -f libs/arm64-v8a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
           cp -f libs/armeabi-v7a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libhev-socks5-tunnel.so"
-          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
-
-      - name: Build SlowDNS libdnstt.so (arm64-v8a & armeabi-v7a)
-        run: |
-          rm -rf /tmp/dnstt
-          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
-          cd /tmp/dnstt
-          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a"
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libdnstt.so" ./dnstt-client
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libdnstt.so" ./dnstt-client
-          chmod 755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"*.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"*.so
           ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/" "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/"
 
       - name: Setup Gradle
@@ -6488,7 +5204,7 @@ export const IC_VPN_NOTIFICATION_XML = `<?xml version="1.0" encoding="utf-8"?>
 </vector>
 `;
 
-export const SAMPLE_SERVERS_JSON_STRING = JSON.stringify(EMPTY_SERVERS_PAYLOAD, null, 2);
+export const SAMPLE_SERVERS_JSON_STRING = JSON.stringify(EMPTY_SERVERS_PAYLOAD, null, 2) + '\n';
 
 export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
   {
@@ -6505,7 +5221,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'VPN Engine Core',
     language: 'kotlin',
     summary:
-      'Real VpnService running Libv2ray direct TUN loop (startLoop with detached tunFd), Os.setenv flags, queryAllOutboundTrafficStats, SSH-WS, and SlowDNS.',
+      'Real VpnService with companion Os.setenv(XRAY_VLESS_ALLOW_INSECURE) flags, Libv2ray SOCKS5 :10808, and TProxyService TUN routing for VLESS, VMess & Shadowsocks.',
     content: PAO_VPN_SERVICE_KT,
   },
   {
@@ -6514,26 +5230,8 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'VPN Engine Core',
     language: 'kotlin',
     summary:
-      'Dynamic Xray v26 JSON builder with native tun inbound, stats/policy, DNS routing, and local SOCKS5 outbound for SSH/SlowDNS.',
+      'Dynamic Xray JSON builder for VLESS, VMess & Shadowsocks with SOCKS5 :10808 inbound, sniffing, stats/policy, and DNS routing.',
     content: CONFIG_GENERATOR_KT,
-  },
-  {
-    path: 'app/src/main/java/com/pao/v2raynet/core/SshWebSocketTunnel.kt',
-    name: 'SshWebSocketTunnel.kt',
-    group: 'VPN Engine Core',
-    language: 'kotlin',
-    summary:
-      'JSch SSH client with HTTP/HTTPS GET Upgrade: websocket handshake, VpnService.protect(socket), and SOCKS5 bridge on :10808.',
-    content: SSH_WEBSOCKET_TUNNEL_KT,
-  },
-  {
-    path: 'app/src/main/java/com/pao/v2raynet/core/SlowDnsTunnel.kt',
-    name: 'SlowDnsTunnel.kt',
-    group: 'VPN Engine Core',
-    language: 'kotlin',
-    summary:
-      'SlowDNS engine running a VpnService.protect(DatagramSocket) UDP relay on :5353 + libdnstt.so forwarding to 127.0.0.1:7000.',
-    content: SLOW_DNS_TUNNEL_KT,
   },
   {
     path: 'app/src/main/java/com/pao/v2raynet/core/VpnRuntimeState.kt',
@@ -6550,7 +5248,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'Kotlin Source',
     language: 'kotlin',
     summary:
-      'Jetpack Compose UI observing VpnRuntimeState, VpnService permission launcher, Online Update dialog, and BottomSheet.',
+      'Jetpack Compose UI observing VpnRuntimeState, VpnService permission launcher, Online Update dialog, and 2-tab Xray Add/Import BottomSheet.',
     content: MAIN_ACTIVITY_KT,
   },
   {
@@ -6559,7 +5257,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'Kotlin Source',
     language: 'kotlin',
     summary:
-      'OkHttp + Gson remote servers.json parser (vless, vmess, shadowsocks, ws, ssh_ws, slowdns) with SharedPreferences cache.',
+      'OkHttp + Gson remote servers.json & URI/Base64 parser (VLESS, VMess, Shadowsocks, paolock://) with SharedPreferences cache.',
     content: SERVER_REPOSITORY_KT,
   },
   {
@@ -6568,7 +5266,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'Gradle & Build',
     language: 'kotlin',
     summary:
-      'Includes libs/libv2ray.aar, JSch, OkHttp, Gson, Coil, Material3, and jniLibs packaging.',
+      'Includes libs/libv2ray.aar, OkHttp, Gson, Coil, Material3, and jniLibs packaging.',
     content: BUILD_GRADLE_APP,
   },
   {
@@ -6689,7 +5387,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     name: 'proguard-rules.pro',
     group: 'Manifest & Resources',
     language: 'proguard',
-    summary: 'R8 keep rules for libv2ray, Gson, and JSch.',
+    summary: 'R8 keep rules for libv2ray, hev-socks5-tunnel, and Gson.',
     content: PROGUARD_RULES,
   },
   {
@@ -6698,7 +5396,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     group: 'GitHub Actions & Config',
     language: 'yaml',
     summary:
-      'Downloads libv2ray.aar, builds libhev-socks5-tunnel.so via NDK and libdnstt.so via Go, then builds Debug APK.',
+      'Downloads stable AndroidLibXrayLite (v24.11.30), builds libhev-socks5-tunnel.so via NDK, and compiles Debug APK.',
     content: GITHUB_WORKFLOW_YML,
   },
   {

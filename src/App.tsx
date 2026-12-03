@@ -76,13 +76,13 @@ export default function App() {
             <button
               type="button"
               onClick={() =>
-                handleSelectNavFile('app/src/main/java/com/pao/v2raynet/core/SshWebSocketTunnel.kt')
+                handleSelectNavFile('app/src/main/java/com/pao/v2raynet/data/ServerRepository.kt')
               }
               className={`hover:text-slate-100 transition-colors whitespace-nowrap shrink-0 ${
-                activeFilePath.endsWith('SshWebSocketTunnel.kt') ? 'text-[#00E676]' : ''
+                activeFilePath.endsWith('ServerRepository.kt') ? 'text-[#00E676]' : ''
               }`}
             >
-              SshWebSocketTunnel.kt
+              ServerRepository.kt
             </button>
             <button
               type="button"
@@ -117,11 +117,9 @@ export default function App() {
               Android VPN Tunneling Engine &amp; GitHub Actions APK Pipeline
             </h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono">
-              <span>AndroidLibXrayLite (libv2ray.aar)</span>
+              <span>AndroidLibXrayLite (v24.11.30)</span>
               <span aria-hidden="true">·</span>
-              <span>JSch SSH-WS</span>
-              <span aria-hidden="true">·</span>
-              <span>SlowDNS (libdnstt.so)</span>
+              <span>VLESS / VMess / Shadowsocks</span>
               <span aria-hidden="true">·</span>
               <span>hev-socks5-tunnel (:10808)</span>
             </div>

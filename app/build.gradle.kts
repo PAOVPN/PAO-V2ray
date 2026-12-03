@@ -56,7 +56,7 @@ android {
 
     packaging {
         jniLibs {
-            // Extracts libdnstt.so and libv2ray native libraries to nativeLibraryDir
+            // Extracts libhev-socks5-tunnel.so and libv2ray native libraries to nativeLibraryDir
             useLegacyPackaging = true
         }
         resources {
@@ -92,9 +92,6 @@ dependencies {
     // OkHttp & Gson for Online Server JSON Fetching + Xray Config Generation
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
-
-    // JSch for SSH WebSocket Tunneling & Local SOCKS5 Dynamic Port Forwarding
-    implementation("com.github.mwiede:jsch:0.2.20")
 
     // Kotlin Coroutines for async network fetch, engine supervision & stats
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

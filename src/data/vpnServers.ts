@@ -1,22 +1,6 @@
-export type VpnProtocol =
-  | 'VLESS'
-  | 'VMess'
-  | 'Shadowsocks'
-  | 'WebSocket (WS)'
-  | 'SSH WebSocket'
-  | 'SlowDNS'
-  | 'ZIVPN UDP'
-  | 'Trojan';
+export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks';
 
-export type JsonProtocolKey =
-  | 'vless'
-  | 'vmess'
-  | 'shadowsocks'
-  | 'ws'
-  | 'ssh_ws'
-  | 'slowdns'
-  | 'zivpn'
-  | 'trojan';
+export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
 
@@ -38,11 +22,6 @@ export interface ServerNode {
   wsHost?: string;
   path?: string;
   publicKey?: string;
-  dnsServer?: string;
-  nameserver?: string;
-  customPayload?: string;
-  httpProxy?: string;
-  obfs?: string;
   transport?: string;
   security?: string;
   flow?: string;
@@ -53,6 +32,7 @@ export interface ServerNode {
   vmessSecurity?: string;
   encryption?: string;
   cipher?: string;
+  allowInsecure?: boolean;
   info: string;
   isProtected: boolean;
   isCustom?: boolean;
@@ -67,7 +47,7 @@ export interface RemoteServerConfigPayload {
     name: string;
     countryCode: string;
     countryName?: string;
-    protocol: JsonProtocolKey;
+    protocol: string;
     host: string;
     port: number;
     uuid?: string;
@@ -76,11 +56,6 @@ export interface RemoteServerConfigPayload {
     wsHost?: string;
     path?: string;
     publicKey?: string;
-    dnsServer?: string;
-    nameserver?: string;
-    customPayload?: string;
-    httpProxy?: string;
-    obfs?: string;
     transport?: string;
     security?: string;
     flow?: string;
@@ -91,7 +66,8 @@ export interface RemoteServerConfigPayload {
     vmessSecurity?: string;
     encryption?: string;
     cipher?: string;
-    info: string;
+    allowInsecure?: boolean;
+    info?: string;
     pingMs?: number;
     isProtected?: boolean;
   }>;
@@ -111,30 +87,24 @@ export const DEFAULT_UPDATE_URL =
 export const DEFAULT_ANNOUNCEMENT =
   'No servers loaded • Tap + Add to import or Update to sync';
 
-export const PROTOCOL_FILTERS: Array<'All' | VpnProtocol> = [
-  'All',
-  'VLESS',
-  'VMess',
-  'Shadowsocks',
-  'WebSocket (WS)',
-  'SSH WebSocket',
-  'SlowDNS',
-  'ZIVPN UDP',
-  'Trojan',
+export const PROTOCOL_FILTERS: Array<{ value: 'All' | VpnProtocol; label: string }> = [
+  { value: 'All', label: 'All' },
+  { value: 'VLESS', label: 'VLESS' },
+  { value: 'VMess', label: 'VMess' },
+  { value: 'Shadowsocks', label: 'Shadowsocks (SS)' },
 ];
 
 export const PROTOCOL_META: Record<
   JsonProtocolKey,
-  { protocol: VpnProtocol; badgeLabel: string }
+  { protocol: VpnProtocol; badgeLabel: string; filterLabel: string }
 > = {
-  vless: { protocol: 'VLESS', badgeLabel: 'VLESS' },
-  vmess: { protocol: 'VMess', badgeLabel: 'VMess' },
-  shadowsocks: { protocol: 'Shadowsocks', badgeLabel: 'SS-AEAD' },
-  ws: { protocol: 'WebSocket (WS)', badgeLabel: 'WS-CDN' },
-  ssh_ws: { protocol: 'SSH WebSocket', badgeLabel: 'SSH-WS' },
-  slowdns: { protocol: 'SlowDNS', badgeLabel: 'SlowDNS' },
-  zivpn: { protocol: 'ZIVPN UDP', badgeLabel: 'ZIVPN' },
-  trojan: { protocol: 'Trojan', badgeLabel: 'Trojan' },
+  vless: { protocol: 'VLESS', badgeLabel: 'VLESS', filterLabel: 'VLESS' },
+  vmess: { protocol: 'VMess', badgeLabel: 'VMess', filterLabel: 'VMess' },
+  shadowsocks: {
+    protocol: 'Shadowsocks',
+    badgeLabel: 'SS',
+    filterLabel: 'Shadowsocks (SS)',
+  },
 };
 
 export const EMPTY_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
@@ -145,15 +115,16 @@ export const EMPTY_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
   servers: [],
 };
 
-function normalizeProtocolKey(rawProto?: string): JsonProtocolKey {
-  const lower = (rawProto || 'vless').trim().toLowerCase();
-  if (lower === 'ss') return 'shadowsocks';
-  if (lower === 'ssh' || lower === 'sshws') return 'ssh_ws';
-  if (lower === 'dnstt') return 'slowdns';
-  if (lower === 'zivpn_udp' || lower === 'hysteria' || lower === 'hysteria2' || lower === 'udp') {
-    return 'zivpn';
-  }
-  return lower in PROTOCOL_META ? (lower as JsonProtocolKey) : 'vless';
+function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
+  const lower = (rawProto || '').trim().toLowerCase();
+  if (lower === 'vless') return 'vless';
+  if (lower === 'vmess') return 'vmess';
+  if (lower === 'ss' || lower === 'shadowsocks') return 'shadowsocks';
+  return null;
+}
+
+export function isSupportedProtocol(value?: string): value is VpnProtocol {
+  return value === 'VLESS' || value === 'VMess' || value === 'Shadowsocks';
 }
 
 export function mapRemotePayloadToServers(
@@ -162,47 +133,47 @@ export function mapRemotePayloadToServers(
 ): ServerNode[] {
   return payload.servers
     .filter((item) => item.host && item.host.trim() && item.port >= 1 && item.port <= 65535)
-    .map((item, idx) => {
+    .flatMap((item, idx) => {
       const key = normalizeProtocolKey(item.protocol);
+      if (!key) return [];
       const meta = PROTOCOL_META[key];
       const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
-      return {
-        id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
-        name: item.name || `${meta.badgeLabel} ${item.host}`,
-        countryCode: (item.countryCode || 'sg').toLowerCase(),
-        countryName: item.countryName || (item.countryCode || 'SG').toUpperCase(),
-        protocol: meta.protocol,
-        protocolKey: key,
-        badgeLabel: meta.badgeLabel,
-        port: validPort,
-        subtitle: item.info || `${meta.protocol} • :${validPort}`,
-        pingMs: item.pingMs ?? 0,
-        host: item.host.trim(),
-        uuid: item.uuid?.trim(),
-        password: item.password,
-        sni: item.sni?.trim(),
-        wsHost: item.wsHost?.trim(),
-        path: item.path?.trim(),
-        publicKey: item.publicKey?.trim(),
-        dnsServer: item.dnsServer?.trim(),
-        nameserver: item.nameserver?.trim(),
-        customPayload: item.customPayload,
-        httpProxy: item.httpProxy?.trim(),
-        obfs: item.obfs?.trim(),
-        transport: item.transport?.trim().toLowerCase(),
-        security: item.security?.trim().toLowerCase(),
-        flow: item.flow?.trim(),
-        fingerprint: item.fingerprint?.trim(),
-        shortId: item.shortId?.trim(),
-        alpn: item.alpn?.trim(),
-        alterId: item.alterId ?? 0,
-        vmessSecurity: item.vmessSecurity?.trim(),
-        encryption: item.encryption?.trim(),
-        cipher: item.cipher?.trim(),
-        info: item.info || `${meta.protocol} • :${validPort}`,
-        isProtected: item.isProtected ?? false,
-        isCustom,
-      };
+      const subtitleText = item.info || `${meta.protocol} • :${validPort}`;
+      return [
+        {
+          id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
+          name: item.name || `${meta.badgeLabel} ${item.host}`,
+          countryCode: (item.countryCode || 'sg').toLowerCase(),
+          countryName: item.countryName || (item.countryCode || 'SG').toUpperCase(),
+          protocol: meta.protocol,
+          protocolKey: key,
+          badgeLabel: meta.badgeLabel,
+          port: validPort,
+          subtitle: subtitleText,
+          pingMs: item.pingMs ?? 0,
+          host: item.host.trim(),
+          uuid: item.uuid?.trim(),
+          password: item.password,
+          sni: item.sni?.trim(),
+          wsHost: item.wsHost?.trim(),
+          path: item.path?.trim(),
+          publicKey: item.publicKey?.trim(),
+          transport: item.transport?.trim().toLowerCase(),
+          security: item.security?.trim().toLowerCase(),
+          flow: item.flow?.trim(),
+          fingerprint: item.fingerprint?.trim(),
+          shortId: item.shortId?.trim(),
+          alpn: item.alpn?.trim(),
+          alterId: item.alterId ?? 0,
+          vmessSecurity: item.vmessSecurity?.trim(),
+          encryption: item.encryption?.trim(),
+          cipher: item.cipher?.trim(),
+          allowInsecure: item.allowInsecure ?? false,
+          info: subtitleText,
+          isProtected: item.isProtected ?? false,
+          isCustom,
+        },
+      ];
     });
 }
 
@@ -307,6 +278,12 @@ export function parseShareUri(
       const parsed = JSON.parse(decoded) as ServerNode;
       if (!parsed.host) return { ok: false, error: 'Corrupted paolock:// payload' };
       const key = normalizeProtocolKey(parsed.protocolKey || parsed.protocol);
+      if (!key) {
+        return {
+          ok: false,
+          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks supported)',
+        };
+      }
       const meta = PROTOCOL_META[key];
       return {
         ok: true,
@@ -343,6 +320,10 @@ export function parseShareUri(
       const shortId = params.get('sid') || undefined;
       const alpn = params.get('alpn') || undefined;
       const encryption = params.get('encryption') || 'none';
+      const allowInsecure =
+        params.get('allowInsecure') === '1' ||
+        params.get('allowInsecure') === 'true' ||
+        params.get('insecure') === '1';
       const country = inferCountryCode(remark, host);
       return {
         ok: true,
@@ -366,6 +347,7 @@ export function parseShareUri(
           shortId,
           alpn,
           encryption,
+          allowInsecure,
           transport: network,
           security,
           subtitle: `VLESS • ${network.toUpperCase()} / ${security.toUpperCase()} • :${port}`,
@@ -401,6 +383,7 @@ export function parseShareUri(
       const alpn = obj.alpn ? String(obj.alpn) : undefined;
       const alterId = Number(obj.aid ?? obj.alterId ?? 0) || 0;
       const vmessSecurity = String(obj.scy || obj.security || 'auto');
+      const allowInsecure = obj.allowInsecure === 1 || obj.allowInsecure === '1' || obj.allowInsecure === 'true';
       const country = inferCountryCode(remark, host);
       return {
         ok: true,
@@ -422,6 +405,7 @@ export function parseShareUri(
           alpn,
           alterId,
           vmessSecurity,
+          allowInsecure,
           transport: network,
           security,
           subtitle: `VMess • ${network.toUpperCase()} / ${security.toUpperCase()} • :${port}`,
@@ -476,7 +460,7 @@ export function parseShareUri(
           countryName: country.toUpperCase(),
           protocol: 'Shadowsocks',
           protocolKey: 'shadowsocks',
-          badgeLabel: 'SS-AEAD',
+          badgeLabel: 'SS',
           port,
           host,
           password: `${method}:${secret}`,
@@ -490,117 +474,9 @@ export function parseShareUri(
       };
     }
 
-    if (lower.startsWith('trojan://')) {
-      const { userInfo: password, host, port, params, fragment } = splitUriParts(raw, 443);
-      if (!host || !password) return { ok: false, error: 'Missing host or password in trojan:// URI' };
-      if (port < 1 || port > 65535) return { ok: false, error: 'Port must be between 1 and 65535' };
-      const remark = fragment || `Trojan ${host}:${port}`;
-      const network = (params.get('type') || 'tcp').toLowerCase();
-      const security = (params.get('security') || 'tls').toLowerCase();
-      const wsHost = params.get('host') || undefined;
-      const sni = params.get('sni') || wsHost || undefined;
-      const path = params.get('path') || undefined;
-      const country = inferCountryCode(remark, host);
-      return {
-        ok: true,
-        node: {
-          id: `custom-${Date.now()}`,
-          name: remark,
-          countryCode: country,
-          countryName: country.toUpperCase(),
-          protocol: 'Trojan',
-          protocolKey: 'trojan',
-          badgeLabel: 'Trojan',
-          port,
-          host,
-          password,
-          sni,
-          wsHost,
-          path,
-          transport: network,
-          security,
-          subtitle: `Trojan • ${network.toUpperCase()} / ${security.toUpperCase()} • :${port}`,
-          info: `Trojan • ${network.toUpperCase()} / ${security.toUpperCase()} • :${port}`,
-          pingMs: 0,
-          isProtected: false,
-          isCustom: true,
-        },
-      };
-    }
-
-    if (lower.startsWith('ssh://')) {
-      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 80);
-      if (!host) return { ok: false, error: 'Missing host in ssh:// URI' };
-      if (port < 1 || port > 65535) return { ok: false, error: 'Port must be between 1 and 65535' };
-      const remark = fragment || `SSH ${host}:${port}`;
-      const password = userInfo || `${params.get('user') || 'root'}:${params.get('pass') || ''}`;
-      const httpProxy = params.get('proxy') || undefined;
-      const sni = params.get('sni') || params.get('host') || undefined;
-      const path = params.get('path') || '/';
-      const payload = params.get('payload') || undefined;
-      const country = inferCountryCode(remark, host);
-      return {
-        ok: true,
-        node: {
-          id: `custom-${Date.now()}`,
-          name: remark,
-          countryCode: country,
-          countryName: country.toUpperCase(),
-          protocol: 'SSH WebSocket',
-          protocolKey: 'ssh_ws',
-          badgeLabel: 'SSH-WS',
-          port,
-          host,
-          password,
-          sni,
-          path,
-          httpProxy,
-          customPayload: payload,
-          subtitle: httpProxy ? `SSH Proxy (${httpProxy}) • :${port}` : `SSH Tunnel • :${port}`,
-          info: httpProxy ? `SSH Proxy (${httpProxy}) • :${port}` : `SSH Tunnel • :${port}`,
-          pingMs: 0,
-          isProtected: false,
-          isCustom: true,
-        },
-      };
-    }
-
-    if (lower.startsWith('zivpn://')) {
-      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 5667);
-      if (!host) return { ok: false, error: 'Missing host in zivpn:// URI' };
-      if (port < 1 || port > 65535) return { ok: false, error: 'Port must be between 1 and 65535' };
-      const remark = fragment || `ZIVPN ${host}`;
-      const password = userInfo || params.get('password') || params.get('auth') || '';
-      const obfs = params.get('obfs') || undefined;
-      const sni = params.get('sni') || host;
-      const country = inferCountryCode(remark, host);
-      return {
-        ok: true,
-        node: {
-          id: `custom-${Date.now()}`,
-          name: remark,
-          countryCode: country,
-          countryName: country.toUpperCase(),
-          protocol: 'ZIVPN UDP',
-          protocolKey: 'zivpn',
-          badgeLabel: 'ZIVPN',
-          port,
-          host,
-          password,
-          obfs,
-          sni,
-          subtitle: `ZIVPN UDP • :${port}`,
-          info: `ZIVPN UDP • :${port}`,
-          pingMs: 0,
-          isProtected: false,
-          isCustom: true,
-        },
-      };
-    }
-
     return {
       ok: false,
-      error: 'Unsupported scheme. Use vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock://',
+      error: 'Unsupported scheme. Use vless://, vmess://, ss://, or paolock://',
     };
   } catch {
     return { ok: false, error: 'Could not parse URI configuration' };
@@ -622,14 +498,22 @@ export function importConfigText(
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed)) {
         const mapped = mapRemotePayloadToServers(
-          { version: 'v1', announcement: DEFAULT_ANNOUNCEMENT, updatedAt: '', servers: parsed as RemoteServerConfigPayload['servers'] },
+          {
+            version: 'v1',
+            announcement: DEFAULT_ANNOUNCEMENT,
+            updatedAt: '',
+            servers: parsed as RemoteServerConfigPayload['servers'],
+          },
           markAsCustom
         );
         if (mapped.length > 0) return { ok: true, nodes: mapped };
       } else if (parsed && typeof parsed === 'object') {
         const obj = parsed as Record<string, unknown>;
         if (Array.isArray(obj.servers)) {
-          const mapped = mapRemotePayloadToServers(obj as unknown as RemoteServerConfigPayload, markAsCustom);
+          const mapped = mapRemotePayloadToServers(
+            obj as unknown as RemoteServerConfigPayload,
+            markAsCustom
+          );
           if (mapped.length > 0) return { ok: true, nodes: mapped };
         } else if (typeof obj.host === 'string' && obj.host.trim()) {
           const mapped = mapRemotePayloadToServers(
@@ -649,7 +533,6 @@ export function importConfigText(
     }
   }
 
-  // Decode Base64-encoded subscription list if rawContent contains no "://"
   let normalizedText = trimmed;
   if (!trimmed.includes('://')) {
     try {
@@ -689,9 +572,7 @@ export function importConfigText(
 
   return {
     ok: false,
-    error:
-      lastError ||
-      'No valid vless://, vmess://, ss://, trojan://, ssh://, zivpn://, or paolock:// config found',
+    error: lastError || 'No valid vless://, vmess://, ss://, or paolock:// config found',
   };
 }
 
@@ -710,16 +591,21 @@ export function parseSubscriptionPayload(
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed)) {
         const mapped = mapRemotePayloadToServers(
-          { version: 'SYNC', announcement: '', updatedAt: '', servers: parsed as RemoteServerConfigPayload['servers'] },
+          {
+            version: 'SYNC',
+            announcement: '',
+            updatedAt: '',
+            servers: parsed as RemoteServerConfigPayload['servers'],
+          },
           false
         );
         if (mapped.length === 0) {
-          return { ok: false, error: 'Subscription JSON contains 0 servers' };
+          return { ok: false, error: 'Subscription JSON contains 0 supported Xray servers' };
         }
         return {
           ok: true,
           version: 'SYNC',
-          announcement: `Synced ${mapped.length} servers from JSON subscription`,
+          announcement: `Synced ${mapped.length} Xray servers from JSON subscription`,
           servers: mapped,
         };
       }
@@ -728,13 +614,13 @@ export function parseSubscriptionPayload(
         if (Array.isArray(payload.servers)) {
           const mapped = mapRemotePayloadToServers(payload, false);
           if (mapped.length === 0) {
-            return { ok: false, error: 'Subscription returned 0 servers' };
+            return { ok: false, error: 'Subscription returned 0 supported Xray servers' };
           }
           return {
             ok: true,
             version: payload.version || 'SYNC',
             announcement:
-              payload.announcement || `Synced ${mapped.length} servers from subscription`,
+              payload.announcement || `Synced ${mapped.length} Xray servers from subscription`,
             servers: mapped,
           };
         }
@@ -751,7 +637,7 @@ export function parseSubscriptionPayload(
   return {
     ok: true,
     version: 'SUB',
-    announcement: `Synced ${imported.nodes.length} servers from subscription feed`,
+    announcement: `Synced ${imported.nodes.length} Xray servers from subscription feed`,
     servers: imported.nodes,
   };
 }

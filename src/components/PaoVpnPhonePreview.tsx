@@ -34,12 +34,12 @@ import {
   DEFAULT_UPDATE_URL,
   LogEntry,
   PROTOCOL_FILTERS,
-  PROTOCOL_META,
   ServerNode,
   VpnProtocol,
   exportLockedConfig,
   formatBytes,
   importConfigText,
+  isSupportedProtocol,
   parseSubscriptionPayload,
 } from '../data/vpnServers';
 import { CountryFlag } from './CountryFlag';
@@ -55,16 +55,22 @@ type ActiveModal =
   | 'telegram'
   | 'update';
 
-type CustomSheetTab = 'link_file' | 'ssh' | 'slowdns_udp';
-type Tab3Mode = 'slowdns' | 'zivpn';
+type CustomSheetTab = 'link_file' | 'manual';
 
-const STORAGE_KEY_BUNDLE = 'pao_v2ray_sub_bundle_v4';
-const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v2';
+const STORAGE_KEY_BUNDLE = 'pao_v2ray_sub_bundle_v5';
+const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v3';
 const STORAGE_KEY_URL = 'pao_v2ray_update_url_v3';
 const STORAGE_KEY_SELECTED = 'pao_v2ray_selected_id_v1';
 
-const DEFAULT_CUSTOM_PAYLOAD =
-  'GET [path] HTTP/1.1[crlf]Host: [sni][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]';
+const QUICK_PORTS = ['80', '443', '2052', '2086', '8080', '8443', '8880'];
+const SS_CIPHERS = [
+  'aes-256-gcm',
+  'chacha20-ietf-poly1305',
+  'aes-128-gcm',
+  '2022-blake3-aes-256-gcm',
+  '2022-blake3-aes-128-gcm',
+];
+const TRANSPORTS = ['ws', 'tcp', 'grpc', 'httpupgrade'];
 
 function nowTime(): string {
   const d = new Date();
@@ -83,7 +89,9 @@ function loadCustomServers(): ServerNode[] {
     if (raw) {
       const parsed = JSON.parse(raw) as ServerNode[];
       if (Array.isArray(parsed)) {
-        return parsed.map((s) => ({ ...s, isCustom: true, isProtected: false }));
+        return parsed
+          .filter((s) => s && isSupportedProtocol(s.protocol))
+          .map((s) => ({ ...s, isCustom: true, isProtected: Boolean(s.isProtected) }));
       }
     }
   } catch {
@@ -105,8 +113,11 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
     const raw = window.localStorage.getItem(STORAGE_KEY_BUNDLE);
     if (raw) {
       const parsed = JSON.parse(raw) as CachedRemoteBundle;
-      if (parsed && Array.isArray(parsed.servers) && parsed.servers.length > 0) {
-        return parsed;
+      if (parsed && Array.isArray(parsed.servers)) {
+        const filtered = parsed.servers.filter((s) => s && isSupportedProtocol(s.protocol));
+        if (filtered.length > 0) {
+          return { ...parsed, servers: filtered };
+        }
       }
     }
   } catch {
@@ -169,7 +180,7 @@ export function PaoVpnPhonePreview() {
       id: 'init-1',
       timestamp: nowTime(),
       level: 'INFO',
-      message: `Xray-core initialized • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
+      message: `Xray Core (VLESS/VMess/SS) ready • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
     },
   ]);
   const [logExpanded, setLogExpanded] = useState(false);
@@ -179,50 +190,30 @@ export function PaoVpnPhonePreview() {
   const [protocolFilter, setProtocolFilter] = useState<'All' | VpnProtocol>('All');
   const [activeTab, setActiveTab] = useState<BottomTab>('app');
 
-  // Add / Import / Edit Custom Server 3-tab Bottom Sheet state
+  // Add / Import / Edit Server 2-tab Bottom Sheet state
   const [customTab, setCustomTab] = useState<CustomSheetTab>('link_file');
   const [editingNode, setEditingNode] = useState<ServerNode | null>(null);
   const [uriInput, setUriInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  // V2Ray edit fields (when editing a VLESS/VMess/SS/Trojan node)
-  const [v2rayName, setV2rayName] = useState('');
-  const [v2rayHost, setV2rayHost] = useState('');
-  const [v2rayPort, setV2rayPort] = useState('443');
-  const [v2rayCred, setV2rayCred] = useState('');
-  const [v2raySni, setV2raySni] = useState('');
-  const [v2rayPath, setV2rayPath] = useState('/');
-
-  // Tab 2: SSH Tunnel fields
-  const [sshName, setSshName] = useState('');
-  const [sshHost, setSshHost] = useState('');
-  const [sshPort, setSshPort] = useState('80');
-  const [sshUser, setSshUser] = useState('');
-  const [sshPass, setSshPass] = useState('');
-  const [showSshPass, setShowSshPass] = useState(false);
-  const [sshHttpProxy, setSshHttpProxy] = useState('');
-  const [sshSni, setSshSni] = useState('');
-  const [sshPayload, setSshPayload] = useState(DEFAULT_CUSTOM_PAYLOAD);
-
-  // Tab 3: SlowDNS / ZIVPN UDP fields
-  const [tab3Mode, setTab3Mode] = useState<Tab3Mode>('slowdns');
-  const [slowDnsName, setSlowDnsName] = useState('');
-  const [slowDnsNs, setSlowDnsNs] = useState('');
-  const [slowDnsPubKey, setSlowDnsPubKey] = useState('');
-  const [slowDnsResolver, setSlowDnsResolver] = useState('1.1.1.1:53');
-  const [slowDnsHost, setSlowDnsHost] = useState('');
-  const [slowDnsPort, setSlowDnsPort] = useState('5300');
-  const [slowDnsUser, setSlowDnsUser] = useState('');
-  const [slowDnsPass, setSlowDnsPass] = useState('');
-  const [showSlowDnsPass, setShowSlowDnsPass] = useState(false);
-
-  const [zivpnName, setZivpnName] = useState('');
-  const [zivpnHost, setZivpnHost] = useState('');
-  const [zivpnPort, setZivpnPort] = useState('5667');
-  const [zivpnPass, setZivpnPass] = useState('');
-  const [showZivpnPass, setShowZivpnPass] = useState(false);
-  const [zivpnObfs, setZivpnObfs] = useState('');
+  // Tab 2: Manual Xray Config (VLESS / VMess / Shadowsocks)
+  const [manualProtocol, setManualProtocol] = useState<VpnProtocol>('VLESS');
+  const [manualName, setManualName] = useState('');
+  const [manualHost, setManualHost] = useState('');
+  const [manualPort, setManualPort] = useState('443');
+  const [manualUuid, setManualUuid] = useState('');
+  const [manualCipher, setManualCipher] = useState('aes-256-gcm');
+  const [manualSsPass, setManualSsPass] = useState('');
+  const [showSsPass, setShowSsPass] = useState(false);
+  const [manualTransport, setManualTransport] = useState('ws');
+  const [manualSecurity, setManualSecurity] = useState('none');
+  const [manualSni, setManualSni] = useState('');
+  const [manualPath, setManualPath] = useState('/');
+  const [manualPubKey, setManualPubKey] = useState('');
+  const [manualShortId, setManualShortId] = useState('');
+  const [manualAlterId, setManualAlterId] = useState('0');
+  const [manualVmessSec, setManualVmessSec] = useState('auto');
 
   // Split Tunneling & Settings toggles
   const [splitBanking, setSplitBanking] = useState(true);
@@ -367,81 +358,54 @@ export function PaoVpnPhonePreview() {
   const openCustomServerModal = (tab: CustomSheetTab, nodeToEdit?: ServerNode) => {
     setFormError(null);
     setStatusNotice(null);
-    setShowSshPass(false);
-    setShowSlowDnsPass(false);
-    setShowZivpnPass(false);
+    setShowSsPass(false);
 
     if (nodeToEdit) {
       setEditingNode(nodeToEdit);
-      if (nodeToEdit.protocolKey === 'ssh_ws') {
-        setCustomTab('ssh');
-        setSshName(nodeToEdit.name);
-        setSshHost(nodeToEdit.host);
-        setSshPort(String(nodeToEdit.port));
-        const rawCred = nodeToEdit.password || '';
-        const colon = rawCred.indexOf(':');
-        setSshUser(colon >= 0 ? rawCred.slice(0, colon) : rawCred);
-        setSshPass(colon >= 0 ? rawCred.slice(colon + 1) : '');
-        setSshHttpProxy(nodeToEdit.httpProxy || '');
-        setSshSni(nodeToEdit.sni || '');
-        setSshPayload(nodeToEdit.customPayload || DEFAULT_CUSTOM_PAYLOAD);
-      } else if (nodeToEdit.protocolKey === 'slowdns' || nodeToEdit.protocolKey === 'zivpn') {
-        setCustomTab('slowdns_udp');
-        if (nodeToEdit.protocolKey === 'zivpn') {
-          setTab3Mode('zivpn');
-          setZivpnName(nodeToEdit.name);
-          setZivpnHost(nodeToEdit.host);
-          setZivpnPort(String(nodeToEdit.port));
-          setZivpnPass(nodeToEdit.password || '');
-          setZivpnObfs(nodeToEdit.sni || nodeToEdit.obfs || '');
-        } else {
-          setTab3Mode('slowdns');
-          setSlowDnsName(nodeToEdit.name);
-          setSlowDnsNs(nodeToEdit.nameserver || '');
-          setSlowDnsPubKey(nodeToEdit.publicKey || '');
-          setSlowDnsResolver(nodeToEdit.dnsServer || '1.1.1.1:53');
-          setSlowDnsHost(nodeToEdit.host);
-          setSlowDnsPort(String(nodeToEdit.port));
-          const rawCred = nodeToEdit.password || '';
-          const colon = rawCred.indexOf(':');
-          setSlowDnsUser(colon >= 0 ? rawCred.slice(0, colon) : rawCred);
-          setSlowDnsPass(colon >= 0 ? rawCred.slice(colon + 1) : '');
-        }
-      } else {
-        setCustomTab('link_file');
-        setV2rayName(nodeToEdit.name);
-        setV2rayHost(nodeToEdit.host);
-        setV2rayPort(String(nodeToEdit.port));
-        setV2rayCred(nodeToEdit.uuid || nodeToEdit.password || '');
-        setV2raySni(nodeToEdit.sni || '');
-        setV2rayPath(nodeToEdit.path || '/');
-      }
+      setCustomTab('manual');
+      setManualProtocol(nodeToEdit.protocol);
+      setManualName(nodeToEdit.name);
+      setManualHost(nodeToEdit.host);
+      setManualPort(String(nodeToEdit.port));
+      setManualUuid(nodeToEdit.uuid || '');
+      const rawPass = nodeToEdit.password || '';
+      const inferredCipher =
+        nodeToEdit.cipher || (rawPass.includes(':') ? rawPass.split(':')[0].trim() : 'aes-256-gcm');
+      const inferredSecret =
+        nodeToEdit.cipher && rawPass.startsWith(`${nodeToEdit.cipher}:`)
+          ? rawPass.slice(nodeToEdit.cipher.length + 1)
+          : rawPass.includes(':')
+            ? rawPass.slice(rawPass.indexOf(':') + 1)
+            : rawPass;
+      setManualCipher(inferredCipher || 'aes-256-gcm');
+      setManualSsPass(inferredSecret);
+      setManualTransport(nodeToEdit.transport || 'ws');
+      setManualSecurity(nodeToEdit.security || 'none');
+      setManualSni(nodeToEdit.sni || nodeToEdit.wsHost || '');
+      setManualPath(nodeToEdit.path || '/');
+      setManualPubKey(nodeToEdit.publicKey || '');
+      setManualShortId(nodeToEdit.shortId || '');
+      setManualAlterId(String(nodeToEdit.alterId ?? 0));
+      setManualVmessSec(nodeToEdit.vmessSecurity || 'auto');
     } else {
       setEditingNode(null);
       setCustomTab(tab);
       setUriInput('');
-      setSshName('');
-      setSshHost('');
-      setSshPort('80');
-      setSshUser('');
-      setSshPass('');
-      setSshHttpProxy('');
-      setSshSni('');
-      setSshPayload(DEFAULT_CUSTOM_PAYLOAD);
-      setTab3Mode('slowdns');
-      setSlowDnsName('');
-      setSlowDnsNs('');
-      setSlowDnsPubKey('');
-      setSlowDnsResolver('1.1.1.1:53');
-      setSlowDnsHost('');
-      setSlowDnsPort('5300');
-      setSlowDnsUser('');
-      setSlowDnsPass('');
-      setZivpnName('');
-      setZivpnHost('');
-      setZivpnPort('5667');
-      setZivpnPass('');
-      setZivpnObfs('');
+      setManualProtocol('VLESS');
+      setManualName('');
+      setManualHost('');
+      setManualPort('443');
+      setManualUuid('');
+      setManualCipher('aes-256-gcm');
+      setManualSsPass('');
+      setManualTransport('ws');
+      setManualSecurity('none');
+      setManualSni('');
+      setManualPath('/');
+      setManualPubKey('');
+      setManualShortId('');
+      setManualAlterId('0');
+      setManualVmessSec('auto');
     }
     setActiveModal('custom');
   };
@@ -526,7 +490,11 @@ export function PaoVpnPhonePreview() {
     const blob = new Blob([locked], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const cleanName = node.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'pao_config';
+    const cleanName =
+      node.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '') || 'pao_config';
     a.href = url;
     a.download = `${cleanName}.pao`;
     a.click();
@@ -568,38 +536,16 @@ export function PaoVpnPhonePreview() {
       setTotalUp(0);
       appendLog(
         'CORE',
-        `Initializing ${selectedServer.protocol} engine -> ${selectedServer.host}:${selectedServer.port}`
+        `Initializing Xray ${selectedServer.protocol} -> ${selectedServer.host}:${selectedServer.port}`
       );
 
       const activeNode = selectedServer;
       const t1 = window.setTimeout(() => {
-        if (activeNode.protocolKey === 'ssh_ws') {
-          appendLog(
-            'CORE',
-            activeNode.httpProxy
-              ? `VpnService.protect(socket) -> HTTP Proxy ${activeNode.httpProxy} -> ${activeNode.host}:${activeNode.port}`
-              : activeNode.port === 22 && !activeNode.customPayload
-                ? `VpnService.protect(socket) -> Direct SSH ${activeNode.host}:22`
-                : `VpnService.protect(socket) -> WS/Payload Handshake (SNI: ${activeNode.sni || activeNode.host})`
-          );
-          appendLog('INFO', 'JSch authenticated -> SOCKS5 dynamic tunnel on 127.0.0.1:10808');
-        } else if (activeNode.protocolKey === 'slowdns') {
-          const dns = (activeNode.dnsServer || '1.1.1.1').split(':')[0];
-          appendLog(
-            'CORE',
-            `SlowDnsTunnel: VpnService.protect(udpSocket) :5353 -> ${dns}:53`
-          );
-          appendLog(
-            'CORE',
-            `libdnstt.so (${activeNode.nameserver || 'ns'}) -> 127.0.0.1:7000 -> JSch SOCKS5 :10808`
-          );
-        } else {
-          appendLog(
-            'INFO',
-            `ConfigGenerator built ${activeNode.protocol} Xray JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
-          );
-          appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
-        }
+        appendLog(
+          'INFO',
+          `Os.setenv(XRAY_VLESS_ALLOW_INSECURE=true) • ConfigGenerator built ${activeNode.protocol} JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
+        );
+        appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
       }, 550);
 
       const t2 = window.setTimeout(() => {
@@ -620,7 +566,7 @@ export function PaoVpnPhonePreview() {
       setConnectionState('DISCONNECTED');
       setSpeedDown(0);
       setSpeedUp(0);
-      appendLog('WARN', 'Stopped TProxyService, Xray/SSH/SlowDNS & closed TUN fd');
+      appendLog('WARN', 'Stopped TProxyService & Xray Core, closed TUN fd');
     }
   };
 
@@ -633,6 +579,94 @@ export function PaoVpnPhonePreview() {
       setConnectionState('DISCONNECTED');
       appendLog('WARN', 'Active session closed on node switch');
     }
+  };
+
+  const handleSaveManualNode = () => {
+    const cleanHost = manualHost.trim();
+    const port = Number(manualPort);
+    if (!cleanHost) {
+      setFormError('Please enter Host / IP.');
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setFormError('Port must be between 1 and 65535.');
+      return;
+    }
+
+    if (manualProtocol === 'Shadowsocks') {
+      if (!manualSsPass.trim()) {
+        setFormError('Please enter Shadowsocks password / key.');
+        return;
+      }
+      const cipherVal = manualCipher.trim() || 'aes-256-gcm';
+      const node: ServerNode = {
+        id: editingNode?.id || `custom-${Date.now()}`,
+        name: manualName.trim() || `SS ${cleanHost}:${port}`,
+        countryCode: editingNode?.countryCode || 'sg',
+        countryName: editingNode?.countryName || 'SG',
+        protocol: 'Shadowsocks',
+        protocolKey: 'shadowsocks',
+        badgeLabel: 'SS',
+        port,
+        host: cleanHost,
+        password: `${cipherVal}:${manualSsPass.trim()}`,
+        cipher: cipherVal,
+        subtitle: `Shadowsocks • ${cipherVal} • :${port}`,
+        info: `Shadowsocks • ${cipherVal} • :${port}`,
+        pingMs: editingNode?.pingMs ?? 0,
+        isProtected: editingNode?.isProtected ?? false,
+        isCustom: true,
+      };
+      saveCustomNodes([node]);
+      return;
+    }
+
+    const cleanUuid = manualUuid.trim();
+    if (!cleanUuid) {
+      setFormError('Please enter UUID.');
+      return;
+    }
+    const cleanSni = manualSni.trim() || undefined;
+    const cleanPath = manualPath.trim() || undefined;
+    const cleanPubKey = manualPubKey.trim() || undefined;
+    if (manualProtocol === 'VLESS' && manualSecurity === 'reality' && !cleanPubKey) {
+      setFormError('Reality requires Public Key (pbk).');
+      return;
+    }
+
+    const protoKey = manualProtocol === 'VMess' ? 'vmess' : 'vless';
+    const node: ServerNode = {
+      id: editingNode?.id || `custom-${Date.now()}`,
+      name: manualName.trim() || `${manualProtocol} ${cleanHost}:${port}`,
+      countryCode: editingNode?.countryCode || 'sg',
+      countryName: editingNode?.countryName || 'SG',
+      protocol: manualProtocol,
+      protocolKey: protoKey,
+      badgeLabel: manualProtocol,
+      port,
+      host: cleanHost,
+      uuid: cleanUuid,
+      sni: cleanSni,
+      wsHost: cleanSni,
+      path: cleanPath,
+      publicKey: cleanPubKey,
+      shortId: manualShortId.trim() || undefined,
+      fingerprint: editingNode?.fingerprint,
+      flow: editingNode?.flow,
+      alpn: editingNode?.alpn,
+      alterId: Number(manualAlterId) || 0,
+      vmessSecurity: manualVmessSec.trim() || 'auto',
+      encryption: editingNode?.encryption || 'none',
+      allowInsecure: editingNode?.allowInsecure ?? false,
+      transport: manualTransport,
+      security: manualSecurity,
+      subtitle: `${manualProtocol} • ${manualTransport.toUpperCase()} / ${manualSecurity.toUpperCase()} • :${port}`,
+      info: `${manualProtocol} • ${manualTransport.toUpperCase()} / ${manualSecurity.toUpperCase()} • :${port}`,
+      pingMs: editingNode?.pingMs ?? 0,
+      isProtected: editingNode?.isProtected ?? false,
+      isCustom: true,
+    };
+    saveCustomNodes([node]);
   };
 
   const accentHex =
@@ -695,7 +729,7 @@ export function PaoVpnPhonePreview() {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 truncate">
-              Xray Core • VLESS / VMess / SSH / SlowDNS
+              Xray Core • VLESS / VMess / Shadowsocks
             </p>
           </div>
         </div>
@@ -719,7 +753,7 @@ export function PaoVpnPhonePreview() {
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
-                    openCustomServerModal('ssh');
+                    openCustomServerModal('manual');
                   }}
                   className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs font-medium text-slate-100 hover:bg-[#1F2B38]"
                 >
@@ -1074,7 +1108,7 @@ export function PaoVpnPhonePreview() {
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-slate-50">Select Server Node</h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks · SSH-WS · SlowDNS
+                  VLESS · VMess · Shadowsocks
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1099,20 +1133,20 @@ export function PaoVpnPhonePreview() {
             </div>
 
             <div className="mt-3 flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1.5">
-              {PROTOCOL_FILTERS.map((proto) => {
-                const isSelected = protocolFilter === proto;
+              {PROTOCOL_FILTERS.map((item) => {
+                const isSelected = protocolFilter === item.value;
                 return (
                   <button
-                    key={proto}
+                    key={item.value}
                     type="button"
-                    onClick={() => setProtocolFilter(proto)}
+                    onClick={() => setProtocolFilter(item.value)}
                     className={`px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap transition-colors ${
                       isSelected
                         ? 'bg-[#00E676] text-[#0B1015]'
                         : 'bg-[#131B24] text-slate-400 border border-[#1F2B38] hover:text-slate-200'
                     }`}
                   >
-                    {proto}
+                    {item.label}
                   </button>
                 );
               })}
@@ -1137,8 +1171,6 @@ export function PaoVpnPhonePreview() {
                     node.host,
                     node.sni ? `SNI: ${node.sni}` : null,
                     node.path ? `Path: ${node.path}` : null,
-                    node.nameserver ? `NS: ${node.nameserver}` : null,
-                    node.dnsServer ? `DNS: ${node.dnsServer}` : null,
                   ]
                     .filter(Boolean)
                     .join(' · ');
@@ -1209,7 +1241,7 @@ export function PaoVpnPhonePreview() {
                                 aria-label="Edit Custom Server"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  openCustomServerModal('link_file', node);
+                                  openCustomServerModal('manual', node);
                                 }}
                                 className="p-1 rounded text-[#00B8D4] hover:bg-[#1F2B38]"
                               >
@@ -1246,7 +1278,7 @@ export function PaoVpnPhonePreview() {
         </div>
       )}
 
-      {/* 3-Tab Add / Import Server BottomSheet */}
+      {/* 2-Tab Add / Import Server BottomSheet */}
       {activeModal === 'custom' && (
         <div className="absolute inset-0 z-40 bg-black/75 backdrop-blur-[2px] flex flex-col justify-end">
           <div className="flex-1" onClick={() => setActiveModal(null)} />
@@ -1259,7 +1291,7 @@ export function PaoVpnPhonePreview() {
                   {editingNode ? 'Edit Server Configuration' : 'Add / Import Server'}
                 </h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  V2Ray Links · .pao/.vip/.txt · SSH Tunnel · SlowDNS / ZIVPN
+                  VLESS · VMess · Shadowsocks · .pao/.vip/.txt
                 </p>
               </div>
               <button
@@ -1272,13 +1304,12 @@ export function PaoVpnPhonePreview() {
               </button>
             </div>
 
-            {/* 3-Tab Switcher */}
-            <div className="mt-3 grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#131B24] border border-[#1F2B38] shrink-0">
+            {/* 2-Tab Switcher */}
+            <div className="mt-3 grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#131B24] border border-[#1F2B38] shrink-0">
               {(
                 [
                   ['link_file', 'Link / File'],
-                  ['ssh', 'SSH Tunnel'],
-                  ['slowdns_udp', 'SlowDNS / UDP'],
+                  ['manual', 'Manual Config'],
                 ] as Array<[CustomSheetTab, string]>
               ).map(([tabKey, label]) => (
                 <button
@@ -1289,7 +1320,7 @@ export function PaoVpnPhonePreview() {
                     setFormError(null);
                     setStatusNotice(null);
                   }}
-                  className={`py-2 px-1.5 rounded-lg text-[11px] font-bold transition-colors truncate ${
+                  className={`py-2 px-2 rounded-lg text-[11px] font-bold transition-colors truncate ${
                     customTab === tabKey
                       ? 'bg-[#00E676] text-[#0B1015]'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1311,220 +1342,158 @@ export function PaoVpnPhonePreview() {
             <div className="mt-3 flex-1 overflow-y-auto dark-scroll pr-0.5 space-y-2.5">
               {customTab === 'link_file' && (
                 <>
-                  {editingNode &&
-                  ['vless', 'vmess', 'shadowsocks', 'ws', 'trojan'].includes(editingNode.protocolKey) ? (
-                    <>
-                      <div className="text-xs font-bold text-[#00B8D4]">
-                        Editing {editingNode.protocol} Node
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Paste <span className="font-mono text-slate-200">vless://</span>,{' '}
+                    <span className="font-mono text-slate-200">vmess://</span>,{' '}
+                    <span className="font-mono text-slate-200">ss://</span>, or encrypted{' '}
+                    <span className="font-mono text-slate-200">paolock://</span> links.
+                  </p>
+                  <textarea
+                    rows={4}
+                    value={uriInput}
+                    onChange={(e) => {
+                      setUriInput(e.target.value);
+                      setFormError(null);
+                    }}
+                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;paolock://..."
+                    className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
+                  />
+                  <div className="grid grid-cols-5 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handlePasteClipboard('uri')}
+                      className="col-span-2 py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] hover:border-[#00B8D4] text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5 text-[#00B8D4]" />
+                      <span>Paste</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = importConfigText(uriInput);
+                        if (!res.ok) {
+                          setFormError(res.error);
+                          return;
+                        }
+                        saveCustomNodes(res.nodes);
+                      }}
+                      className="col-span-3 py-2 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
+                    >
+                      Import &amp; Save
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormError(null);
+                      fileInputRef.current?.click();
+                    }}
+                    className="w-full py-2.5 rounded-xl border border-[#00B8D4]/60 bg-[#131B24] hover:bg-[#18222D] text-xs font-bold text-[#00B8D4] flex items-center justify-center gap-2"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    <span>Import Config File (.pao / .vip / .txt)</span>
+                  </button>
+
+                  {(editingNode || selectedServer) && (
+                    <div className="pt-2 border-t border-[#1F2B38]">
+                      <div className="text-[10px] font-semibold text-slate-400 mb-1.5">
+                        Lock / Export Active Node ({(editingNode || selectedServer)!.name})
                       </div>
-                      <input
-                        type="text"
-                        value={v2rayName}
-                        onChange={(e) => setV2rayName(e.target.value)}
-                        placeholder="Server Name"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100"
-                      />
-                      <div className="grid grid-cols-3 gap-2">
-                        <input
-                          type="text"
-                          value={v2rayHost}
-                          onChange={(e) => setV2rayHost(e.target.value)}
-                          placeholder="Host / IP"
-                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100"
-                        />
-                        <input
-                          type="text"
-                          value={v2rayPort}
-                          onChange={(e) => setV2rayPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                          placeholder="Port"
-                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100"
-                        />
-                      </div>
-                      <input
-                        type="text"
-                        value={v2rayCred}
-                        onChange={(e) => setV2rayCred(e.target.value)}
-                        placeholder="UUID / Password"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100"
-                      />
                       <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={v2raySni}
-                          onChange={(e) => setV2raySni(e.target.value)}
-                          placeholder="SNI / Host"
-                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100"
-                        />
-                        <input
-                          type="text"
-                          value={v2rayPath}
-                          onChange={(e) => setV2rayPath(e.target.value)}
-                          placeholder="WS Path"
-                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const cleanHost = v2rayHost.trim();
-                          const port = Number(v2rayPort);
-                          if (!cleanHost) {
-                            setFormError('Host / IP is required');
-                            return;
-                          }
-                          if (!port || port < 1 || port > 65535) {
-                            setFormError('Port must be between 1 and 65535');
-                            return;
-                          }
-                          const isSecretPass =
-                            editingNode.protocolKey === 'shadowsocks' ||
-                            editingNode.protocolKey === 'trojan';
-                          saveCustomNodes([
-                            {
-                              ...editingNode,
-                              name: v2rayName.trim() || editingNode.name,
-                              host: cleanHost,
-                              port,
-                              uuid: isSecretPass ? editingNode.uuid : v2rayCred.trim(),
-                              password: isSecretPass ? v2rayCred.trim() : editingNode.password,
-                              sni: v2raySni.trim() || undefined,
-                              path: v2rayPath.trim() || undefined,
-                              subtitle: `Custom ${editingNode.protocol} • :${port}`,
-                              info: `Custom ${editingNode.protocol} • :${port}`,
-                            },
-                          ]);
-                        }}
-                        className="w-full py-2.5 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
-                      >
-                        Update Node
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Paste <span className="font-mono text-slate-200">vless://</span>,{' '}
-                        <span className="font-mono text-slate-200">vmess://</span>,{' '}
-                        <span className="font-mono text-slate-200">ss://</span>,{' '}
-                        <span className="font-mono text-slate-200">ssh://</span>,{' '}
-                        <span className="font-mono text-slate-200">zivpn://</span>, or encrypted{' '}
-                        <span className="font-mono text-slate-200">paolock://</span> links.
-                      </p>
-                      <textarea
-                        rows={4}
-                        value={uriInput}
-                        onChange={(e) => {
-                          setUriInput(e.target.value);
-                          setFormError(null);
-                        }}
-                        placeholder="vless://uuid@host:443?type=ws&security=tls&sni=cdn.host#Node&#10;paolock://..."
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <div className="grid grid-cols-5 gap-2">
                         <button
                           type="button"
-                          onClick={() => handlePasteClipboard('uri')}
-                          className="col-span-2 py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] hover:border-[#00B8D4] text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5"
+                          onClick={() => void handleCopyLockedNode((editingNode || selectedServer)!)}
+                          className="py-2 rounded-xl border border-[#2979FF]/55 bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
                         >
-                          <ClipboardPaste className="w-3.5 h-3.5 text-[#00B8D4]" />
-                          <span>Paste</span>
+                          <Lock className="w-3.5 h-3.5 text-[#2979FF]" />
+                          <span>Copy paolock://</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            const res = importConfigText(uriInput);
-                            if (!res.ok) {
-                              setFormError(res.error);
-                              return;
-                            }
-                            saveCustomNodes(res.nodes);
-                          }}
-                          className="col-span-3 py-2 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
+                          onClick={() => handleDownloadPaoFile((editingNode || selectedServer)!)}
+                          className="py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
                         >
-                          Import &amp; Save
+                          <Save className="w-3.5 h-3.5 text-[#00E676]" />
+                          <span>Export .pao</span>
                         </button>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFormError(null);
-                          fileInputRef.current?.click();
-                        }}
-                        className="w-full py-2.5 rounded-xl border border-[#00B8D4]/60 bg-[#131B24] hover:bg-[#18222D] text-xs font-bold text-[#00B8D4] flex items-center justify-center gap-2"
-                      >
-                        <FolderOpen className="w-4 h-4" />
-                        <span>Import Config File (.pao / .vip / .txt)</span>
-                      </button>
-
-                      {selectedServer && (
-                        <div className="pt-2 border-t border-[#1F2B38]">
-                          <div className="text-[10px] font-semibold text-slate-400 mb-1.5">
-                            Lock / Export Active Node ({selectedServer.name})
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyLockedNode(selectedServer)}
-                              className="py-2 rounded-xl border border-[#2979FF]/55 bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
-                            >
-                              <Lock className="w-3.5 h-3.5 text-[#2979FF]" />
-                              <span>Copy paolock://</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadPaoFile(selectedServer)}
-                              className="py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
-                            >
-                              <Save className="w-3.5 h-3.5 text-[#00E676]" />
-                              <span>Export .pao</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </>
+                    </div>
                   )}
                 </>
               )}
 
-              {customTab === 'ssh' && (
+              {customTab === 'manual' && (
                 <>
+                  <div>
+                    <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                      Protocol
+                    </div>
+                    <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                      {PROTOCOL_FILTERS.filter((p) => p.value !== 'All').map((p) => {
+                        const proto = p.value as VpnProtocol;
+                        const active = manualProtocol === proto;
+                        return (
+                          <button
+                            key={proto}
+                            type="button"
+                            onClick={() => {
+                              setManualProtocol(proto);
+                              setFormError(null);
+                              if (proto === 'VMess' && manualSecurity === 'reality') {
+                                setManualSecurity('none');
+                              }
+                            }}
+                            className={`px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap transition-colors ${
+                              active
+                                ? 'bg-[#00E676] text-[#0B1015]'
+                                : 'bg-[#131B24] text-slate-400 border border-[#1F2B38]'
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <input
                     type="text"
-                    value={sshName}
-                    onChange={(e) => setSshName(e.target.value)}
+                    value={manualName}
+                    onChange={(e) => setManualName(e.target.value)}
                     placeholder="Server Name (Optional)"
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600"
                   />
+
                   <div className="grid grid-cols-3 gap-2">
                     <input
                       type="text"
-                      value={sshHost}
-                      onChange={(e) => setSshHost(e.target.value)}
+                      value={manualHost}
+                      onChange={(e) => setManualHost(e.target.value)}
                       placeholder="Host / IP"
                       className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                     />
                     <input
                       type="text"
-                      value={sshPort}
-                      onChange={(e) => setSshPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                      value={manualPort}
+                      onChange={(e) => setManualPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
                       placeholder="Port"
                       className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                     />
                   </div>
 
-                  {/* Quick Port Chips */}
                   <div>
                     <div className="text-[10px] font-semibold text-slate-400 mb-1">
                       Quick Port
                     </div>
                     <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
-                      {['22', '80', '443', '2052', '2086', '8080', '8880'].map((qp) => (
+                      {QUICK_PORTS.map((qp) => (
                         <button
                           key={qp}
                           type="button"
-                          onClick={() => setSshPort(qp)}
+                          onClick={() => setManualPort(qp)}
                           className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
-                            sshPort === qp
+                            manualPort === qp
                               ? 'bg-[#00E676] text-[#0B1015]'
                               : 'bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00E676]/50'
                           }`}
@@ -1535,378 +1504,167 @@ export function PaoVpnPhonePreview() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={sshUser}
-                      onChange={(e) => setSshUser(e.target.value)}
-                      placeholder="Username"
-                      className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                    />
-                    <div className="relative">
-                      <input
-                        type={showSshPass ? 'text' : 'password'}
-                        value={sshPass}
-                        onChange={(e) => setSshPass(e.target.value)}
-                        placeholder="Password"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <button
-                        type="button"
-                        aria-label="Toggle SSH Password"
-                        onClick={() => setShowSshPass((v) => !v)}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-                      >
-                        {showSshPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={sshHttpProxy}
-                      onChange={(e) => setSshHttpProxy(e.target.value)}
-                      placeholder="HTTP Proxy (IP:Port)"
-                      className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
-                    />
-                    <input
-                      type="text"
-                      value={sshSni}
-                      onChange={(e) => setSshSni(e.target.value)}
-                      placeholder="SNI / Host (Optional)"
-                      className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
-                    />
-                  </div>
-
-                  <label className="block text-[10px] font-semibold text-slate-400">
-                    Payload (Custom HTTP Header)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={sshPayload}
-                    onChange={(e) => setSshPayload(e.target.value)}
-                    className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[10px] font-mono text-slate-100"
-                  />
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cleanHost = sshHost.trim();
-                      const port = Number(sshPort);
-                      if (!cleanHost) {
-                        setFormError('Please enter SSH Host / IP.');
-                        return;
-                      }
-                      if (!port || port < 1 || port > 65535) {
-                        setFormError('Port must be between 1 and 65535.');
-                        return;
-                      }
-                      const cleanProxy = sshHttpProxy.trim() || undefined;
-                      const node: ServerNode = {
-                        id: editingNode?.id || `custom-${Date.now()}`,
-                        name: sshName.trim() || `SSH ${cleanHost}`,
-                        countryCode: editingNode?.countryCode || 'sg',
-                        countryName: editingNode?.countryName || 'SG',
-                        protocol: 'SSH WebSocket',
-                        protocolKey: 'ssh_ws',
-                        badgeLabel: 'SSH-WS',
-                        port,
-                        host: cleanHost,
-                        password: `${sshUser.trim() || 'root'}:${sshPass.trim()}`,
-                        sni: sshSni.trim() || undefined,
-                        path: '/',
-                        httpProxy: cleanProxy,
-                        customPayload: sshPayload.trim() || undefined,
-                        subtitle: cleanProxy ? `SSH Proxy (${cleanProxy}) • :${port}` : `SSH Tunnel • :${port}`,
-                        info: cleanProxy ? `SSH Proxy (${cleanProxy}) • :${port}` : `SSH Tunnel • :${port}`,
-                        pingMs: 40,
-                        isProtected: false,
-                        isCustom: true,
-                      };
-                      saveCustomNodes([node]);
-                    }}
-                    className="w-full py-2.5 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
-                  >
-                    {editingNode?.protocolKey === 'ssh_ws' ? 'Update SSH' : 'Save SSH'}
-                  </button>
-                </>
-              )}
-
-              {customTab === 'slowdns_udp' && (
-                <>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab3Mode('slowdns');
-                        setFormError(null);
-                      }}
-                      className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                        tab3Mode === 'slowdns'
-                          ? 'bg-[#00E676] text-[#0B1015]'
-                          : 'bg-[#131B24] text-slate-400 border border-[#1F2B38]'
-                      }`}
-                    >
-                      SlowDNS (dnstt)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab3Mode('zivpn');
-                        setFormError(null);
-                      }}
-                      className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                        tab3Mode === 'zivpn'
-                          ? 'bg-[#00E676] text-[#0B1015]'
-                          : 'bg-[#131B24] text-slate-400 border border-[#1F2B38]'
-                      }`}
-                    >
-                      ZIVPN UDP
-                    </button>
-                  </div>
-
-                  {tab3Mode === 'slowdns' ? (
+                  {manualProtocol === 'Shadowsocks' ? (
                     <>
-                      <input
-                        type="text"
-                        value={slowDnsName}
-                        onChange={(e) => setSlowDnsName(e.target.value)}
-                        placeholder="Server Name (Optional)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600"
-                      />
-                      <input
-                        type="text"
-                        value={slowDnsNs}
-                        onChange={(e) => setSlowDnsNs(e.target.value)}
-                        placeholder="Nameserver (e.g. ns1.example.com)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <input
-                        type="text"
-                        value={slowDnsPubKey}
-                        onChange={(e) => setSlowDnsPubKey(e.target.value)}
-                        placeholder="Public Key (Hex)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <input
-                        type="text"
-                        value={slowDnsResolver}
-                        onChange={(e) => setSlowDnsResolver(e.target.value)}
-                        placeholder="DNS Resolver (1.1.1.1:53)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <div className="flex items-center gap-1.5">
-                        {['8.8.8.8:53', '1.1.1.1:53', '9.9.9.9:53'].map((dns) => (
-                          <button
-                            key={dns}
-                            type="button"
-                            onClick={() => setSlowDnsResolver(dns)}
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono ${
-                              slowDnsResolver === dns
-                                ? 'bg-[#00B8D4] text-[#0B1015]'
-                                : 'bg-[#131B24] text-slate-400 border border-[#1F2B38]'
-                            }`}
-                          >
-                            {dns}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="grid grid-cols-3 gap-2">
-                        <input
-                          type="text"
-                          value={slowDnsHost}
-                          onChange={(e) => setSlowDnsHost(e.target.value)}
-                          placeholder="SSH Host (Opt)"
-                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                        />
-                        <input
-                          type="text"
-                          value={slowDnsPort}
-                          onChange={(e) => setSlowDnsPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                          placeholder="Port"
-                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={slowDnsUser}
-                          onChange={(e) => setSlowDnsUser(e.target.value)}
-                          placeholder="SSH Username"
-                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                        />
-                        <div className="relative">
-                          <input
-                            type={showSlowDnsPass ? 'text' : 'password'}
-                            value={slowDnsPass}
-                            onChange={(e) => setSlowDnsPass(e.target.value)}
-                            placeholder="SSH Password"
-                            className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                          />
-                          <button
-                            type="button"
-                            aria-label="Toggle SlowDNS Password"
-                            onClick={() => setShowSlowDnsPass((v) => !v)}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-                          >
-                            {showSlowDnsPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Cipher (AEAD &amp; 2022)
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                          {SS_CIPHERS.map((cipherOpt) => (
+                            <button
+                              key={cipherOpt}
+                              type="button"
+                              onClick={() => setManualCipher(cipherOpt)}
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualCipher === cipherOpt
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                              }`}
+                            >
+                              {cipherOpt}
+                            </button>
+                          ))}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const ns = slowDnsNs.trim();
-                          const pub = slowDnsPubKey.trim();
-                          const port = Number(slowDnsPort);
-                          if (!ns || !pub) {
-                            setFormError('SlowDNS requires Nameserver and Public Key.');
-                            return;
-                          }
-                          if (!port || port < 1 || port > 65535) {
-                            setFormError('Port must be between 1 and 65535.');
-                            return;
-                          }
-                          const resolver = slowDnsResolver.trim() || '1.1.1.1:53';
-                          saveCustomNodes([
-                            {
-                              id: editingNode?.id || `custom-${Date.now()}`,
-                              name: slowDnsName.trim() || `SlowDNS ${ns}`,
-                              countryCode: editingNode?.countryCode || 'sg',
-                              countryName: editingNode?.countryName || 'SG',
-                              protocol: 'SlowDNS',
-                              protocolKey: 'slowdns',
-                              badgeLabel: 'SlowDNS',
-                              port,
-                              host: slowDnsHost.trim() || ns,
-                              password: `${slowDnsUser.trim() || 'root'}:${slowDnsPass.trim()}`,
-                              publicKey: pub,
-                              dnsServer: resolver,
-                              nameserver: ns,
-                              subtitle: `SlowDNS (${resolver}) • :${port}`,
-                              info: `SlowDNS (${resolver}) • :${port}`,
-                              pingMs: 95,
-                              isProtected: false,
-                              isCustom: true,
-                            },
-                          ]);
-                        }}
-                        className="w-full py-2.5 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
-                      >
-                        {editingNode?.protocolKey === 'slowdns' ? 'Update SlowDNS' : 'Save SlowDNS'}
-                      </button>
+                      <div className="relative">
+                        <input
+                          type={showSsPass ? 'text' : 'password'}
+                          value={manualSsPass}
+                          onChange={(e) => setManualSsPass(e.target.value)}
+                          placeholder="Shadowsocks Password / Key"
+                          className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Toggle Shadowsocks Password"
+                          onClick={() => setShowSsPass((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                        >
+                          {showSsPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                     </>
                   ) : (
                     <>
                       <input
                         type="text"
-                        value={zivpnName}
-                        onChange={(e) => setZivpnName(e.target.value)}
-                        placeholder="Server Name (Optional)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600"
+                        value={manualUuid}
+                        onChange={(e) => setManualUuid(e.target.value)}
+                        placeholder="UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"
+                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                       />
-                      <div className="grid grid-cols-3 gap-2">
+
+                      {manualProtocol === 'VMess' && (
+                        <div className="grid grid-cols-5 gap-2">
+                          <input
+                            type="text"
+                            value={manualAlterId}
+                            onChange={(e) => setManualAlterId(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                            placeholder="AlterId (0)"
+                            className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                          <input
+                            type="text"
+                            value={manualVmessSec}
+                            onChange={(e) => setManualVmessSec(e.target.value)}
+                            placeholder="Cipher (auto/none)"
+                            className="col-span-3 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Transport
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                          {TRANSPORTS.map((net) => (
+                            <button
+                              key={net}
+                              type="button"
+                              onClick={() => setManualTransport(net)}
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualTransport === net
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                              }`}
+                            >
+                              {net.toUpperCase()}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Security
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(manualProtocol === 'VLESS' ? ['none', 'tls', 'reality'] : ['none', 'tls']).map(
+                            (sec) => (
+                              <button
+                                key={sec}
+                                type="button"
+                                onClick={() => setManualSecurity(sec)}
+                                className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                  manualSecurity === sec
+                                    ? 'bg-[#00E676] text-[#0B1015]'
+                                    : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                                }`}
+                              >
+                                {sec.toUpperCase()}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
                         <input
                           type="text"
-                          value={zivpnHost}
-                          onChange={(e) => setZivpnHost(e.target.value)}
-                          placeholder="Host / IP"
-                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          value={manualSni}
+                          onChange={(e) => setManualSni(e.target.value)}
+                          placeholder="SNI / WS Host"
+                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                         />
                         <input
                           type="text"
-                          value={zivpnPort}
-                          onChange={(e) => setZivpnPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                          placeholder="Port"
+                          value={manualPath}
+                          onChange={(e) => setManualPath(e.target.value)}
+                          placeholder="WS Path / Service"
                           className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                         />
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {['5667', '443', '36712', '5300'].map((qp) => (
-                          <button
-                            key={qp}
-                            type="button"
-                            onClick={() => setZivpnPort(qp)}
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono ${
-                              zivpnPort === qp
-                                ? 'bg-[#00E676] text-[#0B1015]'
-                                : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
-                            }`}
-                          >
-                            {qp}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="relative">
-                        <input
-                          type={showZivpnPass ? 'text' : 'password'}
-                          value={zivpnPass}
-                          onChange={(e) => setZivpnPass(e.target.value)}
-                          placeholder="Password / UDP Auth Key"
-                          className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                        />
-                        <button
-                          type="button"
-                          aria-label="Toggle ZIVPN Password"
-                          onClick={() => setShowZivpnPass((v) => !v)}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-                        >
-                          {showZivpnPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                        </button>
-                      </div>
-                      <input
-                        type="text"
-                        value={zivpnObfs}
-                        onChange={(e) => setZivpnObfs(e.target.value)}
-                        placeholder="Obfs / SNI (Optional)"
-                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const cleanHost = zivpnHost.trim();
-                          const port = Number(zivpnPort);
-                          if (!cleanHost) {
-                            setFormError('Please enter Host / IP.');
-                            return;
-                          }
-                          if (!port || port < 1 || port > 65535) {
-                            setFormError('Port must be between 1 and 65535.');
-                            return;
-                          }
-                          if (!zivpnPass.trim()) {
-                            setFormError('Please enter ZIVPN UDP Password / Auth Key.');
-                            return;
-                          }
-                          saveCustomNodes([
-                            {
-                              id: editingNode?.id || `custom-${Date.now()}`,
-                              name: zivpnName.trim() || `ZIVPN ${cleanHost}`,
-                              countryCode: editingNode?.countryCode || 'sg',
-                              countryName: editingNode?.countryName || 'SG',
-                              protocol: 'ZIVPN UDP',
-                              protocolKey: 'zivpn',
-                              badgeLabel: 'ZIVPN',
-                              port,
-                              host: cleanHost,
-                              password: zivpnPass.trim(),
-                              sni: zivpnObfs.trim() || undefined,
-                              obfs: zivpnObfs.trim() || undefined,
-                              subtitle: `ZIVPN UDP • :${port}`,
-                              info: `ZIVPN UDP • :${port}`,
-                              pingMs: 48,
-                              isProtected: false,
-                              isCustom: true,
-                            },
-                          ]);
-                        }}
-                        className="w-full py-2.5 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
-                      >
-                        {editingNode?.protocolKey === 'zivpn' ? 'Update ZIVPN UDP' : 'Save ZIVPN UDP'}
-                      </button>
+
+                      {manualProtocol === 'VLESS' && manualSecurity === 'reality' && (
+                        <div className="grid grid-cols-5 gap-2">
+                          <input
+                            type="text"
+                            value={manualPubKey}
+                            onChange={(e) => setManualPubKey(e.target.value)}
+                            placeholder="Reality Public Key (pbk)"
+                            className="col-span-3 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                          <input
+                            type="text"
+                            value={manualShortId}
+                            onChange={(e) => setManualShortId(e.target.value)}
+                            placeholder="ShortId (sid)"
+                            className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                        </div>
+                      )}
                     </>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={handleSaveManualNode}
+                    className="w-full py-2.5 rounded-xl bg-[#00E676] text-[#0B1015] text-xs font-extrabold"
+                  >
+                    {editingNode ? 'Update Server' : 'Save Server'}
+                  </button>
                 </>
               )}
 
@@ -2126,8 +1884,8 @@ export function PaoVpnPhonePreview() {
                   PAO V2Ray NET Telegram
                 </h3>
                 <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                  Official channel @paov2raynet shares daily VLESS, VMess, Shadowsocks,
-                  SSH WebSocket &amp; SlowDNS configs with zero ads.
+                  Official channel @paov2raynet shares daily VLESS, VMess &amp; Shadowsocks Xray
+                  configs with zero ads.
                 </p>
                 <div className="mt-4 flex justify-end">
                   <button

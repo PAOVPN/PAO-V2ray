@@ -7,16 +7,14 @@ import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 
 /**
- * Dynamically builds canonical Xray-core v26 JSON configs consumed by AndroidLibXrayLite (libv2ray.aar).
+ * Dynamically builds canonical Xray-core JSON configs consumed by AndroidLibXrayLite (libv2ray.aar).
  * Listens on local SOCKS5 127.0.0.1:10808 (TCP + UDP) so hev-socks5-tunnel (TProxyService) bridges
- * Android VpnService's TUN interface cleanly to Xray-core without packet loops or DNS leaks.
+ * Android VpnService's TUN interface cleanly to Xray-core for VLESS, VMess, and Shadowsocks.
  */
 object ConfigGenerator {
 
     const val LOCAL_SOCKS_HOST = "127.0.0.1"
     const val LOCAL_SOCKS_PORT = 10808
-    const val LOCAL_SLOWDNS_PORT = 7000
-    const val LOCAL_UDP_RELAY_PORT = 5353
 
     private val gson = GsonBuilder().setPrettyPrinting().create()
 
@@ -156,7 +154,7 @@ object ConfigGenerator {
             ?: "00000000-0000-0000-0000-000000000000"
 
         when (node.protocol) {
-            VpnProtocol.VLESS, VpnProtocol.WEBSOCKET -> {
+            VpnProtocol.VLESS -> {
                 val streamSettings = buildStreamSettings(node)
                 val security = streamSettings.get("security")?.asString.orEmpty()
                 val network = streamSettings.get("network")?.asString.orEmpty()
@@ -253,69 +251,9 @@ object ConfigGenerator {
                     addProperty("security", "none")
                 })
             }
-
-            VpnProtocol.TROJAN -> {
-                outbound.addProperty("protocol", "trojan")
-                outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", cleanHost)
-                            addProperty("port", validPort)
-                            addProperty("password", node.password?.takeIf { it.isNotBlank() } ?: safeUuid)
-                            addProperty("level", 8)
-                        })
-                    })
-                })
-                outbound.add("streamSettings", buildStreamSettings(node))
-            }
-
-            VpnProtocol.ZIVPN_UDP -> {
-                outbound.addProperty("protocol", "hysteria")
-                outbound.add("settings", JsonObject().apply {
-                    addProperty("version", 2)
-                    addProperty("address", cleanHost)
-                    addProperty("port", validPort)
-                })
-                outbound.add("streamSettings", JsonObject().apply {
-                    addProperty("network", "hysteria")
-                    add("hysteriaSettings", JsonObject().apply {
-                        addProperty("version", 2)
-                        val auth = node.password?.trim()?.takeIf { it.isNotBlank() }
-                            ?: node.obfs?.trim().orEmpty()
-                        if (auth.isNotBlank()) {
-                            addProperty("auth", auth)
-                        }
-                    })
-                    addProperty("security", "tls")
-                    add("tlsSettings", JsonObject().apply {
-                        addProperty(
-                            "serverName",
-                            node.sni?.trim()?.takeIf { it.isNotBlank() } ?: cleanHost
-                        )
-                        addProperty("allowInsecure", true)
-                    })
-                })
-            }
-
-            VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
-                outbound.addProperty("protocol", "socks")
-                outbound.add("settings", JsonObject().apply {
-                    add("servers", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("address", LOCAL_SOCKS_HOST)
-                            addProperty("port", LOCAL_SOCKS_PORT)
-                        })
-                    })
-                })
-            }
         }
 
-        if (muxEnabled &&
-            node.protocol != VpnProtocol.VLESS &&
-            node.protocol != VpnProtocol.ZIVPN_UDP &&
-            node.protocol != VpnProtocol.SSH_WS &&
-            node.protocol != VpnProtocol.SLOWDNS
-        ) {
+        if (muxEnabled && node.protocol == VpnProtocol.VMESS) {
             outbound.add("mux", JsonObject().apply {
                 addProperty("enabled", true)
                 addProperty("concurrency", 8)
@@ -335,7 +273,7 @@ object ConfigGenerator {
             "grpc" -> "grpc"
             "httpupgrade" -> "httpupgrade"
             "xhttp", "splithttp" -> "xhttp"
-            else -> if (hasPath || node.protocol == VpnProtocol.WEBSOCKET) "ws" else "tcp"
+            else -> if (hasPath) "ws" else "tcp"
         }
 
         val normalizedSecurity = when (node.security?.trim()?.lowercase()) {
@@ -344,7 +282,6 @@ object ConfigGenerator {
             "none" -> "none"
             else -> when {
                 !node.publicKey.isNullOrBlank() -> "reality"
-                node.protocol == VpnProtocol.TROJAN -> "tls"
                 node.port in listOf(443, 2053, 2083, 2087, 2096, 8443) -> "tls"
                 else -> "none"
             }

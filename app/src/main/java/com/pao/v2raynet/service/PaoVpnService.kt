@@ -51,6 +51,7 @@ class PaoVpnService : VpnService() {
     private val gson = Gson()
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var detachedTunFd: Int = -1
     private var coreController: CoreController? = null
 
     @Volatile
@@ -183,14 +184,31 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Invalid TUN fd: $tunFd")
                 }
 
+                // Duplicate the TUN FD and detach ownership from ParcelFileDescriptor so
+                // native hev-socks5-tunnel and Java vpnInterface.close() never double-close
+                // the same FD and trigger an Android fdsan SIGABRT crash.
+                val nativeTunFd = try {
+                    ParcelFileDescriptor.dup(tunPfd.fileDescriptor).detachFd()
+                } catch (t: Throwable) {
+                    throw IllegalStateException(
+                        "Failed to duplicate TUN fd: ${buildThrowableSummary(t)}",
+                        t
+                    )
+                }
+                if (nativeTunFd < 0) {
+                    throw IllegalStateException("Invalid duplicated TUN fd: $nativeTunFd")
+                }
+                detachedTunFd = nativeTunFd
+
                 // Step 3: Bridge TUN packets -> 127.0.0.1:10808 via hev-socks5-tunnel (TProxyService)
                 val yamlFile = writeHevSocks5Yaml()
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, cfg=${yamlFile.name})"
+                    "[3/3] Starting hev-socks5-tunnel (tunFd=$nativeTunFd -> 127.0.0.1:10808, cfg=${yamlFile.name})"
                 )
-                val startRes = TProxyService.safeStartService(yamlFile.absolutePath, tunFd)
+                val startRes = TProxyService.safeStartService(yamlFile.absolutePath, nativeTunFd)
                 startRes.onFailure { t ->
+                    closeDetachedTunFd()
                     throw IllegalStateException(
                         "hev-socks5-tunnel native error: ${buildThrowableSummary(t)}",
                         t
@@ -322,12 +340,15 @@ class PaoVpnService : VpnService() {
         val yaml = """
             tunnel:
               mtu: 1500
+              ipv4: 10.0.0.2
             socks5:
               port: ${ConfigGenerator.LOCAL_SOCKS_PORT}
               address: ${ConfigGenerator.LOCAL_SOCKS_HOST}
               udp: 'udp'
             misc:
-              task-stack-size: 81920
+              task-stack-size: 86016
+              log-file: 'null'
+              log-level: warn
         """.trimIndent() + "\n"
 
         val configFile = File(cacheDir, "hev-socks5-tunnel.yaml")
@@ -457,6 +478,18 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun closeDetachedTunFd() {
+        val fd = detachedTunFd
+        detachedTunFd = -1
+        if (fd >= 0) {
+            try {
+                Os.close(fd)
+            } catch (_: Throwable) {
+                // Ignore if already closed natively
+            }
+        }
+    }
+
     private fun stopAllTunnels(userInitiated: Boolean) {
         statsJob?.cancel()
         statsJob = null
@@ -467,6 +500,7 @@ class PaoVpnService : VpnService() {
             }
             tproxyStarted = false
         }
+        closeDetachedTunFd()
 
         try {
             coreController?.stopLoop()

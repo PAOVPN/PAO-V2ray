@@ -69,7 +69,7 @@ jobs:
             cp -f "libs/$ABI/libhev-socks5-tunnel.so" "$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI/libhev-socks5-tunnel.so"
             ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI/libhev-socks5-tunnel.so"
           done
-          strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService" || true
+          strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService|TProxyIsRunning" || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

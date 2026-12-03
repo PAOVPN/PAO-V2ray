@@ -720,12 +720,20 @@ object ConfigGenerator {
 
 export const TPROXY_SERVICE_KT = `package hev.htproxy
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
 /**
  * Safe JNI bridge for heiher/hev-socks5-tunnel (libhev-socks5-tunnel.so).
  * Compiled in CI with -DPKGNAME=hev/htproxy -DCLSNAME=TProxyService.
  *
- * Loading happens lazily inside [ensureLoaded] so missing/mismatched ABIs
- * never trigger an uncaught ExceptionInInitializerError at class-load time.
+ * Method names and return types MUST match hev-jni.c's RegisterNatives table:
+ * - TProxyStartService(Ljava/lang/String;I)Z
+ * - TProxyStopService()Z
+ * - TProxyIsRunning()Z
+ * - TProxyGetStats()[J
  */
 object TProxyService {
 
@@ -735,11 +743,19 @@ object TProxyService {
     @Volatile
     private var loadError: Throwable? = null
 
-    @JvmStatic
-    external fun TProxyStartService(configPath: String, fd: Int)
+    @Volatile
+    private var workerThread: Thread? = null
+
+    private val startingOrRunning = AtomicBoolean(false)
 
     @JvmStatic
-    external fun TProxyStopService()
+    external fun TProxyStartService(configPath: String, fd: Int): Boolean
+
+    @JvmStatic
+    external fun TProxyStopService(): Boolean
+
+    @JvmStatic
+    external fun TProxyIsRunning(): Boolean
 
     @JvmStatic
     external fun TProxyGetStats(): LongArray?
@@ -758,6 +774,12 @@ object TProxyService {
         }
     }
 
+    /**
+     * Launches TProxyStartService on a dedicated daemon background Thread so:
+     * 1. Blocking native tunnel loops never stall the caller's coroutine dispatcher.
+     * 2. Native JNI thread attachment/stack limits never crash Dispatchers.IO.
+     * 3. Immediate startup failures (false return / UnsatisfiedLinkError) surface cleanly.
+     */
     fun safeStartService(configPath: String, fd: Int): Result<Unit> {
         val loadRes = ensureLoaded()
         if (loadRes.isFailure) {
@@ -766,21 +788,86 @@ object TProxyService {
                     ?: UnsatisfiedLinkError("Failed to load libhev-socks5-tunnel.so")
             )
         }
-        return try {
-            TProxyStartService(configPath, fd)
-            Result.success(Unit)
-        } catch (t: Throwable) {
-            Result.failure(t)
+
+        if (startingOrRunning.get()) {
+            safeStopService()
         }
+
+        val startupLatch = CountDownLatch(1)
+        val startupError = AtomicReference<Throwable?>(null)
+        val started = AtomicBoolean(false)
+
+        val thread = Thread({
+            try {
+                startingOrRunning.set(true)
+                val ok = TProxyStartService(configPath, fd)
+                if (!ok) {
+                    startupError.compareAndSet(
+                        null,
+                        IllegalStateException("TProxyStartService returned false")
+                    )
+                } else {
+                    started.set(true)
+                }
+            } catch (t: Throwable) {
+                startupError.compareAndSet(null, t)
+            } finally {
+                if (!started.get() || startupError.get() != null) {
+                    startingOrRunning.set(false)
+                }
+                startupLatch.countDown()
+            }
+        }, "hev-socks5-tunnel").apply {
+            isDaemon = true
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, throwable ->
+                startupError.compareAndSet(null, throwable)
+                startingOrRunning.set(false)
+                startupLatch.countDown()
+            }
+        }
+
+        workerThread = thread
+        try {
+            thread.start()
+            // Wait briefly so immediate errors or non-blocking pthread start results are observed.
+            startupLatch.await(250L, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            startupError.compareAndSet(null, t)
+        }
+
+        val err = startupError.get()
+        if (err != null) {
+            startingOrRunning.set(false)
+            return Result.failure(err)
+        }
+        return Result.success(Unit)
     }
 
     fun safeStopService(): Result<Unit> {
         if (!libraryLoaded) return Result.success(Unit)
         return try {
             TProxyStopService()
+            try {
+                workerThread?.join(600L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            workerThread = null
+            startingOrRunning.set(false)
             Result.success(Unit)
         } catch (t: Throwable) {
+            workerThread = null
+            startingOrRunning.set(false)
             Result.failure(t)
+        }
+    }
+
+    fun safeIsRunning(): Boolean {
+        if (!libraryLoaded) return false
+        return try {
+            TProxyIsRunning()
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -848,6 +935,7 @@ class PaoVpnService : VpnService() {
     private val gson = Gson()
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var detachedTunFd: Int = -1
     private var coreController: CoreController? = null
 
     @Volatile
@@ -980,14 +1068,31 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Invalid TUN fd: $tunFd")
                 }
 
+                // Duplicate the TUN FD and detach ownership from ParcelFileDescriptor so
+                // native hev-socks5-tunnel and Java vpnInterface.close() never double-close
+                // the same FD and trigger an Android fdsan SIGABRT crash.
+                val nativeTunFd = try {
+                    ParcelFileDescriptor.dup(tunPfd.fileDescriptor).detachFd()
+                } catch (t: Throwable) {
+                    throw IllegalStateException(
+                        "Failed to duplicate TUN fd: \${buildThrowableSummary(t)}",
+                        t
+                    )
+                }
+                if (nativeTunFd < 0) {
+                    throw IllegalStateException("Invalid duplicated TUN fd: $nativeTunFd")
+                }
+                detachedTunFd = nativeTunFd
+
                 // Step 3: Bridge TUN packets -> 127.0.0.1:10808 via hev-socks5-tunnel (TProxyService)
                 val yamlFile = writeHevSocks5Yaml()
                 VpnRuntimeState.appendLog(
                     "CORE",
-                    "[3/3] Starting hev-socks5-tunnel (tunFd=$tunFd -> 127.0.0.1:10808, cfg=\${yamlFile.name})"
+                    "[3/3] Starting hev-socks5-tunnel (tunFd=$nativeTunFd -> 127.0.0.1:10808, cfg=\${yamlFile.name})"
                 )
-                val startRes = TProxyService.safeStartService(yamlFile.absolutePath, tunFd)
+                val startRes = TProxyService.safeStartService(yamlFile.absolutePath, nativeTunFd)
                 startRes.onFailure { t ->
+                    closeDetachedTunFd()
                     throw IllegalStateException(
                         "hev-socks5-tunnel native error: \${buildThrowableSummary(t)}",
                         t
@@ -1119,12 +1224,15 @@ class PaoVpnService : VpnService() {
         val yaml = """
             tunnel:
               mtu: 1500
+              ipv4: 10.0.0.2
             socks5:
               port: \${ConfigGenerator.LOCAL_SOCKS_PORT}
               address: \${ConfigGenerator.LOCAL_SOCKS_HOST}
               udp: 'udp'
             misc:
-              task-stack-size: 81920
+              task-stack-size: 86016
+              log-file: 'null'
+              log-level: warn
         """.trimIndent() + "\\n"
 
         val configFile = File(cacheDir, "hev-socks5-tunnel.yaml")
@@ -1254,6 +1362,18 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun closeDetachedTunFd() {
+        val fd = detachedTunFd
+        detachedTunFd = -1
+        if (fd >= 0) {
+            try {
+                Os.close(fd)
+            } catch (_: Throwable) {
+                // Ignore if already closed natively
+            }
+        }
+    }
+
     private fun stopAllTunnels(userInitiated: Boolean) {
         statsJob?.cancel()
         statsJob = null
@@ -1264,6 +1384,7 @@ class PaoVpnService : VpnService() {
             }
             tproxyStarted = false
         }
+        closeDetachedTunFd()
 
         try {
             coreController?.stopLoop()
@@ -5173,7 +5294,12 @@ export const PROGUARD_RULES = `# Keep Gson, Libv2ray & hev-socks5-tunnel JNI sym
 -keep class com.pao.v2raynet.data.** { *; }
 -keep class com.pao.v2raynet.core.** { *; }
 -keep class libv2ray.** { *; }
+-keepclassmembers class libv2ray.** { *; }
 -keep class hev.htproxy.** { *; }
+-keepclassmembers class hev.htproxy.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
 -dontwarn okhttp3.**
 -dontwarn okio.**
 `;
@@ -5299,7 +5425,7 @@ jobs:
             cp -f "libs/$ABI/libhev-socks5-tunnel.so" "$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI/libhev-socks5-tunnel.so"
             ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI/libhev-socks5-tunnel.so"
           done
-          strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService" || true
+          strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService|TProxyIsRunning" || true
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

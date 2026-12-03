@@ -63,6 +63,7 @@ class PaoVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        configureXrayAllowInsecureEnv()
         Libv2ray.initCoreEnv(filesDir.absolutePath, "")
     }
 
@@ -113,13 +114,8 @@ class PaoVpnService : VpnService() {
 
         connectJob = serviceScope.launch {
             try {
+                configureXrayAllowInsecureEnv()
                 Libv2ray.initCoreEnv(filesDir.absolutePath, "")
-                runCatching {
-                    Os.setenv("xray.vless.allow_insecure", "1", true)
-                    Os.setenv("XRAY_VLESS_ALLOWINSECURE", "true", true)
-                }.onFailure { err ->
-                    VpnRuntimeState.appendLog("WARN", "Os.setenv warning: ${err.message}")
-                }
 
                 val isTcpOnlyLocalBridge =
                     node.protocol == VpnProtocol.SSH_WS || node.protocol == VpnProtocol.SLOWDNS
@@ -217,6 +213,7 @@ class PaoVpnService : VpnService() {
         bypassLan: Boolean,
         muxEnabled: Boolean
     ) {
+        configureXrayAllowInsecureEnv()
         val configJson = ConfigGenerator.generateXrayConfig(node, bypassLan, muxEnabled)
         VpnRuntimeState.appendLog(
             "INFO",
@@ -262,6 +259,37 @@ class PaoVpnService : VpnService() {
             val detail = e.message ?: e.localizedMessage ?: e.toString()
             VpnRuntimeState.appendLog("WARN", "Xray startLoop error: $detail")
             throw e
+        }
+    }
+
+    private fun configureXrayAllowInsecureEnv() {
+        runCatching {
+            Os.setenv("XRAY_VLESS_ALLOW_INSECURE", "true", true)
+            Os.setenv("XRAY_VLESS_ALLOWINSECURE", "true", true)
+            Os.setenv("xray.vless.allowInsecure", "true", true)
+            Os.setenv("xray.vless.allow_insecure", "1", true)
+        }.onFailure { err ->
+            VpnRuntimeState.appendLog("WARN", "Os.setenv warning: ${err.message}")
+        }
+
+        runCatching {
+            System.setProperty("xray.vless.allowInsecure", "true")
+            System.setProperty("XRAY_VLESS_ALLOW_INSECURE", "true")
+        }.onFailure { err ->
+            VpnRuntimeState.appendLog("WARN", "System.setProperty warning: ${err.message}")
+        }
+
+        // Standard 2dust/AndroidLibXrayLite exports initCoreEnv(envPath, key) only;
+        // invoke setEnv/setEnvVariable reflectively if a custom AAR exposes it.
+        runCatching {
+            val envSetter = Libv2ray::class.java.methods.firstOrNull { method ->
+                (method.name == "setEnv" || method.name == "setEnvVariable") &&
+                    method.parameterTypes.size == 2 &&
+                    method.parameterTypes[0] == String::class.java &&
+                    method.parameterTypes[1] == String::class.java
+            }
+            envSetter?.invoke(null, "XRAY_VLESS_ALLOW_INSECURE", "true")
+            envSetter?.invoke(null, "xray.vless.allowInsecure", "true")
         }
     }
 

@@ -219,9 +219,9 @@ fun PaoV2RayApp() {
     var servers by remember { mutableStateOf(initialBundle.servers) }
     var selectedServer by remember {
         val savedId = repository.getSelectedServerId()
-        mutableStateOf(
+        mutableStateOf<ServerNode?>(
             initialBundle.servers.firstOrNull { it.id == savedId }
-                ?: initialBundle.servers.first()
+                ?: initialBundle.servers.firstOrNull()
         )
     }
     var announcementVersion by remember { mutableStateOf(initialBundle.version) }
@@ -235,7 +235,7 @@ fun PaoV2RayApp() {
     var isLogExpanded by remember { mutableStateOf(false) }
     var showServerSheet by remember { mutableStateOf(false) }
     var showCustomServerDialog by remember { mutableStateOf(false) }
-    var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = URI, 1 = Manual
+    var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = Link/File, 1 = SSH, 2 = SlowDNS/UDP
     var editingCustomServer by remember { mutableStateOf<ServerNode?>(null) }
     var showServerUpdateUrlDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
@@ -248,9 +248,15 @@ fun PaoV2RayApp() {
     var wakeLockEnabled by remember { mutableStateOf(true) }
 
     fun startVpnService() {
+        val target = selectedServer
+        if (target == null) {
+            VpnRuntimeState.appendLog("WARN", "No server selected. Tap + Add or Update first.")
+            showServerSheet = true
+            return
+        }
         val intent = Intent(context, PaoVpnService::class.java).apply {
             action = PaoVpnService.ACTION_START
-            putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(selectedServer))
+            putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(target))
             putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
             putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
         }
@@ -282,8 +288,8 @@ fun PaoV2RayApp() {
         if (isUpdatingServers) return
         scope.launch {
             isUpdatingServers = true
-            updateStatusMessage = "Fetching servers.json from GitHub..."
-            VpnRuntimeState.appendLog("INFO", "Fetching online server update: $urlToFetch")
+            updateStatusMessage = "Fetching subscription feed..."
+            VpnRuntimeState.appendLog("INFO", "Fetching subscription: $urlToFetch")
 
             val result = repository.fetchOnlineServers(urlToFetch)
             result.onSuccess { bundle ->
@@ -292,29 +298,32 @@ fun PaoV2RayApp() {
                 servers = bundle.servers
                 announcementVersion = bundle.version
                 announcementText = bundle.announcement
-                val matching = bundle.servers.firstOrNull { it.id == selectedServer.id }
-                selectedServer = matching ?: bundle.servers.first()
-                repository.setSelectedServerId(selectedServer.id)
-                updateStatusMessage = "Updated ${bundle.servers.size} servers (${bundle.version})"
-                VpnRuntimeState.appendLog("OK", "Online update applied: ${bundle.servers.size} nodes (${bundle.version})")
+                val currentId = selectedServer?.id
+                val nextSelected = bundle.servers.firstOrNull { it.id == currentId }
+                    ?: bundle.servers.firstOrNull()
+                selectedServer = nextSelected
+                repository.setSelectedServerId(nextSelected?.id)
+                updateStatusMessage = "Synced ${bundle.servers.size} servers (${bundle.version})"
+                VpnRuntimeState.appendLog("OK", "Subscription synced: ${bundle.servers.size} nodes (${bundle.version})")
             }.onFailure { err ->
                 val reason = err.localizedMessage ?: "Network unavailable"
-                updateStatusMessage = "Offline mode active • $reason"
+                updateStatusMessage = "Update failed • $reason"
                 if (!silentOnFailure) {
-                    VpnRuntimeState.appendLog("WARN", "Server update failed ($reason) — using local cache")
+                    VpnRuntimeState.appendLog("WARN", "Subscription update failed: $reason")
                 }
             }
             isUpdatingServers = false
         }
     }
 
-    LaunchedEffect(Unit) {
-        performOnlineServerUpdate(silentOnFailure = true)
-    }
-
     fun toggleVpnConnection() {
         when (tunnelState) {
             TunnelState.DISCONNECTED -> {
+                if (selectedServer == null) {
+                    VpnRuntimeState.appendLog("WARN", "Server list is empty. Tap + Add or Update to add a server.")
+                    showServerSheet = true
+                    return
+                }
                 val prepareIntent = VpnService.prepare(context)
                 if (prepareIntent != null) {
                     vpnPermissionLauncher.launch(prepareIntent)
@@ -401,7 +410,7 @@ fun PaoV2RayApp() {
                 speedDownBps = traffic.speedDownBps,
                 totalUpBytes = traffic.totalUpBytes,
                 speedUpBps = traffic.speedUpBps,
-                protocolLabel = "${selectedServer.protocol.shortBadge} :${selectedServer.port}"
+                protocolLabel = selectedServer?.let { "${it.protocol.shortBadge} :${it.port}" } ?: "NO NODE"
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -450,12 +459,13 @@ fun PaoV2RayApp() {
                 repository.deleteCustomServer(node.id)
                 val merged = repository.getMergedServers()
                 servers = merged
-                if (selectedServer.id == node.id) {
+                if (selectedServer?.id == node.id) {
                     if (tunnelState != TunnelState.DISCONNECTED) {
                         stopVpnService()
                     }
-                    selectedServer = merged.first()
-                    repository.setSelectedServerId(selectedServer.id)
+                    val nextNode = merged.firstOrNull()
+                    selectedServer = nextNode
+                    repository.setSelectedServerId(nextNode?.id)
                 }
                 VpnRuntimeState.appendLog("WARN", "Deleted custom server: ${node.name}")
             },
@@ -492,16 +502,17 @@ fun PaoV2RayApp() {
                 val merged = repository.getMergedServers()
                 servers = merged
                 val newest = nodesToSave.first()
-                selectedServer = merged.firstOrNull { it.id == newest.id } ?: newest
-                repository.setSelectedServerId(selectedServer.id)
+                val activeNode = merged.firstOrNull { it.id == newest.id } ?: newest
+                selectedServer = activeNode
+                repository.setSelectedServerId(activeNode.id)
                 showCustomServerDialog = false
                 editingCustomServer = null
                 VpnRuntimeState.appendLog(
                     "OK",
                     if (nodesToSave.size == 1) {
-                        "Saved custom ${selectedServer.protocol.displayName} server: ${selectedServer.name}"
+                        "Saved custom ${activeNode.protocol.displayName} server: ${activeNode.name}"
                     } else {
-                        "Imported ${nodesToSave.size} custom servers • Active: ${selectedServer.name}"
+                        "Imported ${nodesToSave.size} custom servers • Active: ${activeNode.name}"
                     }
                 )
             }
@@ -919,7 +930,7 @@ fun LiveTrafficAndProtocolCard(
 
 @Composable
 fun ServerNodeSelectorCard(
-    server: ServerNode,
+    server: ServerNode?,
     onClick: () -> Unit
 ) {
     Surface(
@@ -937,19 +948,37 @@ fun ServerNodeSelectorCard(
                 .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data("https://flagcdn.com/w160/${server.countryCode}.png")
-                    .crossfade(true)
-                    .build(),
-                contentDescription = "${server.countryName} Flag",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .border(1.5.dp, BorderSubtle, CircleShape)
-                    .background(CardElevated)
-            )
+            if (server != null) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data("https://flagcdn.com/w160/${server.countryCode}.png")
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = "${server.countryName} Flag",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .border(1.5.dp, BorderSubtle, CircleShape)
+                        .background(CardElevated)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .border(1.5.dp, BorderSubtle, CircleShape)
+                        .background(CardElevated),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Add Server",
+                        tint = CyanBadge,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.width(12.dp))
 
@@ -964,14 +993,14 @@ fun ServerNodeSelectorCard(
                 Spacer(modifier = Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = server.name,
+                        text = server?.name ?: "No Server Selected",
                         color = TextPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (server.isProtected) {
+                    if (server?.isProtected == true) {
                         Spacer(modifier = Modifier.width(6.dp))
                         Icon(
                             imageVector = Icons.Rounded.Lock,
@@ -983,7 +1012,7 @@ fun ServerNodeSelectorCard(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = server.subtitle,
+                    text = server?.subtitle ?: "Tap + Add to import or Update to sync",
                     color = TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -1378,7 +1407,7 @@ private fun BottomTabItem(
 @Composable
 fun ServerSelectionBottomSheet(
     servers: List<ServerNode>,
-    selectedServer: ServerNode,
+    selectedServer: ServerNode?,
     onDismiss: () -> Unit,
     onAddServer: () -> Unit,
     onEditCustomServer: (ServerNode) -> Unit,
@@ -1478,172 +1507,206 @@ fun ServerSelectionBottomSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 420.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 8.dp)
-            ) {
-                items(filteredServers, key = { it.id }) { node ->
-                    val isSelected = node.id == selectedServer.id
-                    Surface(
+            if (filteredServers.isEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = CardSurface,
+                    border = BorderStroke(1.dp, BorderSubtle)
+                ) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onSelectServer(node) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (isSelected) CardElevated else CardSurface,
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) NeonGreen else BorderSubtle
-                        )
+                            .padding(horizontal = 18.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Row(
+                        Text(
+                            text = if (servers.isEmpty()) "No Servers Loaded" else "No Matching Servers",
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = if (servers.isEmpty()) {
+                                "Tap + Add above to paste vless://, vmess://, ss:// links or tap Update in the bottom bar to sync your subscription URL."
+                            } else {
+                                "No servers found for ${activeFilter?.displayName}. Switch filter to All."
+                            },
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 8.dp)
+                ) {
+                    items(filteredServers, key = { it.id }) { node ->
+                        val isSelected = selectedServer != null && node.id == selectedServer.id
+                        Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(LocalContext.current)
-                                    .data("https://flagcdn.com/w160/${node.countryCode}.png")
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = node.countryName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .border(1.dp, BorderSubtle, CircleShape)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onSelectServer(node) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) CardElevated else CardSurface,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) NeonGreen else BorderSubtle
                             )
-
-                            Spacer(modifier = Modifier.width(12.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = node.name,
-                                        color = TextPrimary,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (node.isProtected) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.Lock,
-                                            contentDescription = null,
-                                            tint = LockBlue,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    } else if (node.isCustom) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = "CUSTOM",
-                                            color = NeonGreen,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = node.subtitle,
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val detailLine = buildString {
-                                    append(node.host.ifBlank { node.nameserver ?: "slowdns" })
-                                    node.sni?.let { append(" • SNI: $it") }
-                                    node.nameserver?.let { append(" • NS: $it") }
-                                }
-                                Text(
-                                    text = detailLine,
-                                    color = TextMuted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            Column(horizontalAlignment = Alignment.End) {
-                                Box(
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(LocalContext.current)
+                                        .data("https://flagcdn.com/w160/${node.countryCode}.png")
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = node.countryName,
+                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .border(1.dp, CyanBadge.copy(alpha = 0.7f), RoundedCornerShape(50))
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "${node.protocol.shortBadge} :${node.port}",
-                                        color = CyanBadge,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (node.isCustom) {
-                                        val clipboard = LocalClipboardManager.current
-                                        IconButton(
-                                            onClick = {
-                                                val lockedUri = ServerRepository.exportLockedConfig(node)
-                                                clipboard.setText(AnnotatedString(lockedUri))
-                                                VpnRuntimeState.appendLog(
-                                                    "OK",
-                                                    "Copied locked paolock:// config for ${node.name}"
-                                                )
-                                            },
-                                            modifier = Modifier.size(26.dp)
-                                        ) {
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .border(1.dp, BorderSubtle, CircleShape)
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = node.name,
+                                            color = TextPrimary,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (node.isProtected) {
+                                            Spacer(modifier = Modifier.width(6.dp))
                                             Icon(
                                                 imageVector = Icons.Rounded.Lock,
-                                                contentDescription = "Lock & Copy paolock://",
+                                                contentDescription = null,
                                                 tint = LockBlue,
-                                                modifier = Modifier.size(14.dp)
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        } else if (node.isCustom) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "CUSTOM",
+                                                color = NeonGreen,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.ExtraBold
                                             )
                                         }
-                                        IconButton(
-                                            onClick = { onEditCustomServer(node) },
-                                            modifier = Modifier.size(26.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Edit,
-                                                contentDescription = "Edit Custom Server",
-                                                tint = CyanBadge,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onDeleteCustomServer(node) },
-                                            modifier = Modifier.size(26.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = "Delete Custom Server",
-                                                tint = DisconnectedRed,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                        }
-                                    } else {
+                                    }
+                                    Text(
+                                        text = node.subtitle,
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val detailLine = buildString {
+                                        append(node.host.ifBlank { node.nameserver ?: "slowdns" })
+                                        node.sni?.let { append(" • SNI: $it") }
+                                        node.nameserver?.let { append(" • NS: $it") }
+                                    }
+                                    Text(
+                                        text = detailLine,
+                                        color = TextMuted,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .border(1.dp, CyanBadge.copy(alpha = 0.7f), RoundedCornerShape(50))
+                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
                                         Text(
-                                            text = "${node.pingMs} ms",
-                                            color = if (node.pingMs < 80) NeonGreen else ConnectingYellow,
-                                            fontSize = 11.sp,
+                                            text = "${node.protocol.shortBadge} :${node.port}",
+                                            color = CyanBadge,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
                                             fontFamily = FontFamily.Monospace
                                         )
                                     }
-                                    if (isSelected) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = "Selected",
-                                            tint = NeonGreen,
-                                            modifier = Modifier.size(15.dp)
-                                        )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (node.isCustom) {
+                                            val clipboard = LocalClipboardManager.current
+                                            IconButton(
+                                                onClick = {
+                                                    val lockedUri = ServerRepository.exportLockedConfig(node)
+                                                    clipboard.setText(AnnotatedString(lockedUri))
+                                                    VpnRuntimeState.appendLog(
+                                                        "OK",
+                                                        "Copied locked paolock:// config for ${node.name}"
+                                                    )
+                                                },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Lock,
+                                                    contentDescription = "Lock & Copy paolock://",
+                                                    tint = LockBlue,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onEditCustomServer(node) },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Edit,
+                                                    contentDescription = "Edit Custom Server",
+                                                    tint = CyanBadge,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onDeleteCustomServer(node) },
+                                                modifier = Modifier.size(26.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Delete Custom Server",
+                                                    tint = DisconnectedRed,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                text = if (node.pingMs > 0) "${node.pingMs} ms" else "SUB",
+                                                color = if (node.pingMs > 0 && node.pingMs < 80) NeonGreen else CyanBadge,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        }
+                                        if (isSelected) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = "Selected",
+                                                tint = NeonGreen,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1702,13 +1765,13 @@ fun OnlineUpdateDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Paste or edit your GitHub Raw servers.json URL. Custom added servers stay preserved on update.",
+                    text = "Paste or edit your JSON, Base64, or URI subscription URL. Custom imported servers stay preserved on update.",
                     fontSize = 12.sp
                 )
                 OutlinedTextField(
                     value = urlInput,
                     onValueChange = { urlInput = it },
-                    label = { Text("GitHub Raw JSON URL", color = TextSecondary, fontSize = 11.sp) },
+                    label = { Text("Subscription / Raw JSON URL", color = TextSecondary, fontSize = 11.sp) },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonGreen,
                         unfocusedBorderColor = BorderSubtle,
@@ -1759,7 +1822,7 @@ fun OnlineUpdateDialog(
                             color = NeonGreen,
                             strokeWidth = 2.dp
                         )
-                        Text("Downloading & parsing servers.json...", color = NeonGreen, fontSize = 12.sp)
+                        Text("Downloading & parsing subscription...", color = NeonGreen, fontSize = 12.sp)
                     }
                 } else {
                     Text(
@@ -1807,7 +1870,7 @@ fun OnlineUpdateDialog(
 fun AddImportServerBottomSheet(
     initialTab: Int = 0,
     editingNode: ServerNode? = null,
-    activeNodeForExport: ServerNode,
+    activeNodeForExport: ServerNode? = null,
     onDismiss: () -> Unit,
     onSaveServers: (List<ServerNode>) -> Unit
 ) {
@@ -1959,8 +2022,12 @@ fun AddImportServerBottomSheet(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) {
+            val targetNode = editingNode ?: activeNodeForExport
+            if (targetNode == null) {
+                formError = "No active server selected to export"
+                return@rememberLauncherForActivityResult
+            }
             try {
-                val targetNode = editingNode ?: activeNodeForExport
                 val locked = ServerRepository.exportLockedConfig(targetNode)
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(locked.toByteArray(Charsets.UTF_8))
@@ -2287,60 +2354,63 @@ fun AddImportServerBottomSheet(
                                 )
                             }
 
-                            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+                            val exportNode = editingNode ?: activeNodeForExport
+                            if (exportNode != null) {
+                                HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
 
-                            Text(
-                                text = "Lock / Export Active Node (${activeNodeForExport.name})",
-                                color = TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val locked = ServerRepository.exportLockedConfig(activeNodeForExport)
-                                        clipboard.setText(AnnotatedString(locked))
-                                        statusNotice = "Copied encrypted paolock:// link to clipboard"
-                                        formError = null
-                                    },
-                                    border = BorderStroke(1.dp, LockBlue.copy(alpha = 0.6f)),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f)
+                                Text(
+                                    text = "Lock / Export Active Node (${exportNode.name})",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = LockBlue,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Copy paolock://", color = TextPrimary, fontSize = 11.sp)
-                                }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val locked = ServerRepository.exportLockedConfig(exportNode)
+                                            clipboard.setText(AnnotatedString(locked))
+                                            statusNotice = "Copied encrypted paolock:// link to clipboard"
+                                            formError = null
+                                        },
+                                        border = BorderStroke(1.dp, LockBlue.copy(alpha = 0.6f)),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = LockBlue,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Copy paolock://", color = TextPrimary, fontSize = 11.sp)
+                                    }
 
-                                OutlinedButton(
-                                    onClick = {
-                                        val cleanFileName = activeNodeForExport.name
-                                            .lowercase(Locale.US)
-                                            .replace(Regex("[^a-z0-9]+"), "_")
-                                            .trim('_')
-                                            .ifBlank { "pao_config" }
-                                        exportPaoFileLauncher.launch("$cleanFileName.pao")
-                                    },
-                                    border = BorderStroke(1.dp, BorderSubtle),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Save,
-                                        contentDescription = null,
-                                        tint = NeonGreen,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Export .pao", color = TextPrimary, fontSize = 11.sp)
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cleanFileName = exportNode.name
+                                                .lowercase(Locale.US)
+                                                .replace(Regex("[^a-z0-9]+"), "_")
+                                                .trim('_')
+                                                .ifBlank { "pao_config" }
+                                            exportPaoFileLauncher.launch("$cleanFileName.pao")
+                                        },
+                                        border = BorderStroke(1.dp, BorderSubtle),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Save,
+                                            contentDescription = null,
+                                            tint = NeonGreen,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Export .pao", color = TextPrimary, fontSize = 11.sp)
+                                    }
                                 }
                             }
                         }

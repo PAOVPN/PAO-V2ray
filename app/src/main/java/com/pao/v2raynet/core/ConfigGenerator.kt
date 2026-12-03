@@ -7,10 +7,9 @@ import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.VpnProtocol
 
 /**
- * Dynamically builds valid Xray-core v26 JSON configs consumed by libv2ray.aar (AndroidLibXrayLite).
- * Includes the required "tun-in" inbound ("name": "xray0", "mtu": 1500, "userLevel": 8) for
- * CoreController.startLoop(configJson, vpnInterface.fd), plus local SOCKS5 on 127.0.0.1:10808,
- * stats + policy, and protocol-specific DNS & routing rules.
+ * Dynamically builds canonical Xray-core v26 JSON configs consumed by AndroidLibXrayLite (libv2ray.aar).
+ * Listens on local SOCKS5 127.0.0.1:10808 (TCP + UDP) so hev-socks5-tunnel (TProxyService) bridges
+ * Android VpnService's TUN interface cleanly to Xray-core without packet loops or DNS leaks.
  */
 object ConfigGenerator {
 
@@ -27,13 +26,13 @@ object ConfigGenerator {
         muxEnabled: Boolean = false
     ): String {
         val root = JsonObject()
-        val isLocalSocksBridge = node.protocol == VpnProtocol.SSH_WS || node.protocol == VpnProtocol.SLOWDNS
 
+        // Info-level logging enables real-time connection & routing telemetry via onEmitStatus
         root.add("log", JsonObject().apply {
-            addProperty("loglevel", "warning")
+            addProperty("loglevel", "info")
         })
 
-        // Enable Xray core stats so controller.queryAllOutboundTrafficStats() reports live bytes
+        // Enable Xray stats so queryAllOutboundTrafficStats() reports real uplink/downlink bytes
         root.add("stats", JsonObject())
         root.add("policy", JsonObject().apply {
             add("levels", JsonObject().apply {
@@ -50,34 +49,24 @@ object ConfigGenerator {
             })
         })
 
-        // DNS configuration: TCP-only DNS for SSH/SlowDNS (tunneled via dns-out),
-        // standard 1.1.1.1 / 8.8.8.8 / localhost for VLESS / VMess / Shadowsocks / Trojan / ZIVPN.
+        // DNS configuration with bootstrap bypass rule for the proxy server hostname
         root.add("dns", JsonObject().apply {
             addProperty("tag", "dns-module")
             addProperty("queryStrategy", "UseIPv4")
             add("servers", JsonArray().apply {
-                if (isLocalSocksBridge) {
-                    add("tcp://1.1.1.1")
-                    add("tcp://8.8.8.8")
-                } else {
-                    add("1.1.1.1")
-                    add("8.8.8.8")
-                    add("localhost")
-                }
+                add("1.1.1.1")
+                add("8.8.8.8")
+                add("localhost")
             })
         })
 
-        // Inbounds: ALWAYS include "tun-in" named "xray0" required by Libv2ray.startLoop(configJson, tunFd).
-        // Keep local "socks-in" on 127.0.0.1:10808 when not running SshWebSocketTunnel on :10808.
+        // Standard SOCKS5 inbound on 127.0.0.1:10808 (UDP enabled for hev-socks5-tunnel)
         root.add("inbounds", JsonArray().apply {
             add(JsonObject().apply {
-                addProperty("tag", "tun-in")
-                addProperty("protocol", "tun")
-                add("settings", JsonObject().apply {
-                    addProperty("name", "xray0")
-                    addProperty("mtu", 1500)
-                    addProperty("userLevel", 8)
-                })
+                addProperty("tag", "socks-in")
+                addProperty("port", LOCAL_SOCKS_PORT)
+                addProperty("listen", LOCAL_SOCKS_HOST)
+                addProperty("protocol", "socks")
                 add("sniffing", JsonObject().apply {
                     addProperty("enabled", true)
                     add("destOverride", JsonArray().apply {
@@ -87,31 +76,13 @@ object ConfigGenerator {
                     })
                     addProperty("routeOnly", true)
                 })
-            })
-
-            if (!isLocalSocksBridge) {
-                add(JsonObject().apply {
-                    addProperty("tag", "socks-in")
-                    addProperty("port", LOCAL_SOCKS_PORT)
-                    addProperty("listen", LOCAL_SOCKS_HOST)
-                    addProperty("protocol", "socks")
-                    add("sniffing", JsonObject().apply {
-                        addProperty("enabled", true)
-                        add("destOverride", JsonArray().apply {
-                            add("http")
-                            add("tls")
-                            add("quic")
-                        })
-                        addProperty("routeOnly", true)
-                    })
-                    add("settings", JsonObject().apply {
-                        addProperty("auth", "noauth")
-                        addProperty("udp", true)
-                        addProperty("ip", LOCAL_SOCKS_HOST)
-                        addProperty("userLevel", 8)
-                    })
+                add("settings", JsonObject().apply {
+                    addProperty("auth", "noauth")
+                    addProperty("udp", true)
+                    addProperty("ip", LOCAL_SOCKS_HOST)
+                    addProperty("userLevel", 8)
                 })
-            }
+            })
         })
 
         root.add("outbounds", JsonArray().apply {
@@ -123,12 +94,6 @@ object ConfigGenerator {
                     addProperty("domainStrategy", "UseIPv4")
                 })
             })
-            if (isLocalSocksBridge) {
-                add(JsonObject().apply {
-                    addProperty("tag", "dns-out")
-                    addProperty("protocol", "dns")
-                })
-            }
             add(JsonObject().apply {
                 addProperty("tag", "block")
                 addProperty("protocol", "blackhole")
@@ -138,17 +103,7 @@ object ConfigGenerator {
         root.add("routing", JsonObject().apply {
             addProperty("domainStrategy", "AsIs")
             add("rules", JsonArray().apply {
-                // For SSH / SlowDNS (TCP-only SOCKS5 bridge), route port 53 from tun-in -> dns-out (tcp://1.1.1.1)
-                if (isLocalSocksBridge) {
-                    add(JsonObject().apply {
-                        addProperty("type", "field")
-                        add("inboundTag", JsonArray().apply { add("tun-in") })
-                        addProperty("port", "53")
-                        addProperty("outboundTag", "dns-out")
-                    })
-                }
-
-                // Prevent DNS bootstrap deadlock if dns-module resolves the proxy host domain
+                // Prevent DNS bootstrap deadlock when resolving the proxy server domain
                 val cleanHost = node.host.trim()
                 if (cleanHost.isNotBlank() && !isIpAddressLiteral(cleanHost)) {
                     add(JsonObject().apply {
@@ -159,7 +114,7 @@ object ConfigGenerator {
                     })
                 }
 
-                // Route private/LAN IP ranges to "direct"
+                // Bypass LAN / private subnets directly
                 if (bypassLan) {
                     add(JsonObject().apply {
                         addProperty("type", "field")
@@ -173,15 +128,10 @@ object ConfigGenerator {
                     })
                 }
 
-                // Route all remaining tun-in & socks-in traffic explicitly through "proxy"
+                // Route all incoming SOCKS5 TCP & UDP traffic through the selected proxy outbound
                 add(JsonObject().apply {
                     addProperty("type", "field")
-                    add("inboundTag", JsonArray().apply {
-                        add("tun-in")
-                        if (!isLocalSocksBridge) {
-                            add("socks-in")
-                        }
-                    })
+                    add("inboundTag", JsonArray().apply { add("socks-in") })
                     addProperty("network", "tcp,udp")
                     addProperty("outboundTag", "proxy")
                 })
@@ -200,6 +150,8 @@ object ConfigGenerator {
         val outbound = JsonObject()
         outbound.addProperty("tag", "proxy")
 
+        val cleanHost = node.host.trim()
+        val validPort = node.port.coerceIn(1, 65535)
         val safeUuid = node.uuid?.trim()?.takeIf { it.isNotBlank() }
             ?: "00000000-0000-0000-0000-000000000000"
 
@@ -211,23 +163,35 @@ object ConfigGenerator {
 
                 outbound.addProperty("protocol", "vless")
                 outbound.add("settings", JsonObject().apply {
-                    addProperty("address", node.host.trim())
-                    addProperty("port", node.port)
-                    addProperty("id", safeUuid)
-                    addProperty("encryption", "none")
+                    add("vnext", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", cleanHost)
+                            addProperty("port", validPort)
+                            add("users", JsonArray().apply {
+                                add(JsonObject().apply {
+                                    addProperty("id", safeUuid)
+                                    addProperty(
+                                        "encryption",
+                                        node.encryption?.trim()?.ifBlank { "none" } ?: "none"
+                                    )
+                                    addProperty("level", 8)
 
-                    val explicitFlow = node.flow?.trim()?.takeIf { it.isNotBlank() }
-                    val resolvedFlow = explicitFlow ?: if (
-                        security.equals("reality", ignoreCase = true) &&
-                        network.equals("tcp", ignoreCase = true)
-                    ) {
-                        "xtls-rprx-vision"
-                    } else {
-                        null
-                    }
-                    if (!resolvedFlow.isNullOrBlank()) {
-                        addProperty("flow", resolvedFlow)
-                    }
+                                    val explicitFlow = node.flow?.trim()?.takeIf { it.isNotBlank() }
+                                    val resolvedFlow = explicitFlow ?: if (
+                                        security.equals("reality", ignoreCase = true) &&
+                                        network.equals("tcp", ignoreCase = true)
+                                    ) {
+                                        "xtls-rprx-vision"
+                                    } else {
+                                        null
+                                    }
+                                    if (!resolvedFlow.isNullOrBlank()) {
+                                        addProperty("flow", resolvedFlow)
+                                    }
+                                })
+                            })
+                        })
+                    })
                 })
                 outbound.add("streamSettings", streamSettings)
             }
@@ -235,10 +199,23 @@ object ConfigGenerator {
             VpnProtocol.VMESS -> {
                 outbound.addProperty("protocol", "vmess")
                 outbound.add("settings", JsonObject().apply {
-                    addProperty("address", node.host.trim())
-                    addProperty("port", node.port)
-                    addProperty("id", safeUuid)
-                    addProperty("security", "auto")
+                    add("vnext", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", cleanHost)
+                            addProperty("port", validPort)
+                            add("users", JsonArray().apply {
+                                add(JsonObject().apply {
+                                    addProperty("id", safeUuid)
+                                    addProperty("alterId", node.alterId.coerceAtLeast(0))
+                                    addProperty(
+                                        "security",
+                                        node.vmessSecurity?.trim()?.ifBlank { "auto" } ?: "auto"
+                                    )
+                                    addProperty("level", 8)
+                                })
+                            })
+                        })
+                    })
                 })
                 outbound.add("streamSettings", buildStreamSettings(node))
             }
@@ -246,17 +223,30 @@ object ConfigGenerator {
             VpnProtocol.SHADOWSOCKS -> {
                 outbound.addProperty("protocol", "shadowsocks")
                 val rawPass = node.password.orEmpty()
-                val (method, secret) = if (rawPass.contains(":")) {
-                    val parts = rawPass.split(":", limit = 2)
-                    parts[0].trim().ifBlank { "aes-256-gcm" } to parts[1]
-                } else {
-                    "aes-256-gcm" to rawPass
+                val explicitCipher = node.cipher?.trim()?.takeIf { it.isNotBlank() }
+                val (method, secret) = when {
+                    explicitCipher != null && rawPass.startsWith("$explicitCipher:") -> {
+                        explicitCipher to rawPass.removePrefix("$explicitCipher:")
+                    }
+                    rawPass.contains(":") -> {
+                        val parts = rawPass.split(":", limit = 2)
+                        parts[0].trim().ifBlank { "aes-256-gcm" } to parts[1]
+                    }
+                    else -> {
+                        (explicitCipher ?: "aes-256-gcm") to rawPass
+                    }
                 }
                 outbound.add("settings", JsonObject().apply {
-                    addProperty("address", node.host.trim())
-                    addProperty("port", node.port)
-                    addProperty("method", method)
-                    addProperty("password", secret)
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", cleanHost)
+                            addProperty("port", validPort)
+                            addProperty("method", method)
+                            addProperty("password", secret)
+                            addProperty("uot", true)
+                            addProperty("level", 8)
+                        })
+                    })
                 })
                 outbound.add("streamSettings", JsonObject().apply {
                     addProperty("network", "tcp")
@@ -267,9 +257,14 @@ object ConfigGenerator {
             VpnProtocol.TROJAN -> {
                 outbound.addProperty("protocol", "trojan")
                 outbound.add("settings", JsonObject().apply {
-                    addProperty("address", node.host.trim())
-                    addProperty("port", node.port)
-                    addProperty("password", node.password?.takeIf { it.isNotBlank() } ?: safeUuid)
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", cleanHost)
+                            addProperty("port", validPort)
+                            addProperty("password", node.password?.takeIf { it.isNotBlank() } ?: safeUuid)
+                            addProperty("level", 8)
+                        })
+                    })
                 })
                 outbound.add("streamSettings", buildStreamSettings(node))
             }
@@ -278,8 +273,8 @@ object ConfigGenerator {
                 outbound.addProperty("protocol", "hysteria")
                 outbound.add("settings", JsonObject().apply {
                     addProperty("version", 2)
-                    addProperty("address", node.host.trim())
-                    addProperty("port", node.port)
+                    addProperty("address", cleanHost)
+                    addProperty("port", validPort)
                 })
                 outbound.add("streamSettings", JsonObject().apply {
                     addProperty("network", "hysteria")
@@ -295,7 +290,7 @@ object ConfigGenerator {
                     add("tlsSettings", JsonObject().apply {
                         addProperty(
                             "serverName",
-                            node.sni?.trim()?.takeIf { it.isNotBlank() } ?: node.host.trim()
+                            node.sni?.trim()?.takeIf { it.isNotBlank() } ?: cleanHost
                         )
                         addProperty("allowInsecure", true)
                     })
@@ -303,11 +298,14 @@ object ConfigGenerator {
             }
 
             VpnProtocol.SSH_WS, VpnProtocol.SLOWDNS -> {
-                // Route TUN packets via Xray's local SOCKS5 outbound into SshWebSocketTunnel on 127.0.0.1:10808
                 outbound.addProperty("protocol", "socks")
                 outbound.add("settings", JsonObject().apply {
-                    addProperty("address", LOCAL_SOCKS_HOST)
-                    addProperty("port", LOCAL_SOCKS_PORT)
+                    add("servers", JsonArray().apply {
+                        add(JsonObject().apply {
+                            addProperty("address", LOCAL_SOCKS_HOST)
+                            addProperty("port", LOCAL_SOCKS_PORT)
+                        })
+                    })
                 })
             }
         }
@@ -345,9 +343,9 @@ object ConfigGenerator {
             "tls" -> "tls"
             "none" -> "none"
             else -> when {
-                !node.publicKey.isNullOrBlank() && node.port == 443 && !hasPath -> "reality"
+                !node.publicKey.isNullOrBlank() -> "reality"
                 node.protocol == VpnProtocol.TROJAN -> "tls"
-                node.port == 443 || node.port == 8443 -> "tls"
+                node.port in listOf(443, 2053, 2083, 2087, 2096, 8443) -> "tls"
                 else -> "none"
             }
         }
@@ -361,7 +359,9 @@ object ConfigGenerator {
                 addProperty("fingerprint", node.fingerprint?.trim()?.ifBlank { "chrome" } ?: "chrome")
                 addProperty(
                     "serverName",
-                    node.sni?.trim()?.takeIf { it.isNotBlank() } ?: node.host.trim()
+                    node.sni?.trim()?.takeIf { it.isNotBlank() }
+                        ?: node.wsHost?.trim()?.takeIf { it.isNotBlank() }
+                        ?: node.host.trim()
                 )
                 addProperty("publicKey", node.publicKey.orEmpty().trim())
                 addProperty("shortId", node.shortId.orEmpty().trim())
@@ -369,6 +369,15 @@ object ConfigGenerator {
             if (realityNetwork == "grpc") {
                 stream.add("grpcSettings", JsonObject().apply {
                     addProperty("serviceName", node.path?.trim()?.trimStart('/')?.ifBlank { "grpc" } ?: "grpc")
+                })
+            } else if (realityNetwork == "xhttp") {
+                val headerHost = node.wsHost?.trim()?.takeIf { it.isNotBlank() }
+                    ?: node.sni?.trim()?.takeIf { it.isNotBlank() }
+                stream.add("xhttpSettings", JsonObject().apply {
+                    addProperty("path", node.path?.trim()?.ifBlank { "/" } ?: "/")
+                    if (!headerHost.isNullOrBlank()) {
+                        addProperty("host", headerHost)
+                    }
                 })
             }
             return stream
@@ -388,13 +397,20 @@ object ConfigGenerator {
                 if (fp != null) {
                     addProperty("fingerprint", fp)
                 }
+                val alpnList = node.alpn?.split(",")
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() }
                 add("alpn", JsonArray().apply {
-                    when (rawNetwork) {
-                        "ws", "httpupgrade" -> add("http/1.1")
-                        "grpc" -> add("h2")
-                        else -> {
-                            add("h2")
-                            add("http/1.1")
+                    if (!alpnList.isNullOrEmpty()) {
+                        alpnList.forEach { add(it) }
+                    } else {
+                        when (rawNetwork) {
+                            "ws", "httpupgrade" -> add("http/1.1")
+                            "grpc" -> add("h2")
+                            else -> {
+                                add("h2")
+                                add("http/1.1")
+                            }
                         }
                     }
                 })

@@ -32,19 +32,15 @@ import {
   ConnectionState,
   DEFAULT_ANNOUNCEMENT,
   DEFAULT_UPDATE_URL,
-  JsonProtocolKey,
   LogEntry,
-  MOCK_SERVERS,
   PROTOCOL_FILTERS,
   PROTOCOL_META,
-  RemoteServerConfigPayload,
-  SAMPLE_SERVERS_PAYLOAD,
   ServerNode,
   VpnProtocol,
   exportLockedConfig,
   formatBytes,
   importConfigText,
-  mapRemotePayloadToServers,
+  parseSubscriptionPayload,
 } from '../data/vpnServers';
 import { CountryFlag } from './CountryFlag';
 
@@ -62,8 +58,8 @@ type ActiveModal =
 type CustomSheetTab = 'link_file' | 'ssh' | 'slowdns_udp';
 type Tab3Mode = 'slowdns' | 'zivpn';
 
-const STORAGE_KEY_BUNDLE = 'pao_v2ray_cached_servers_v3';
-const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v1';
+const STORAGE_KEY_BUNDLE = 'pao_v2ray_sub_bundle_v4';
+const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v2';
 const STORAGE_KEY_URL = 'pao_v2ray_update_url_v3';
 const STORAGE_KEY_SELECTED = 'pao_v2ray_selected_id_v1';
 
@@ -104,7 +100,7 @@ function persistCustomServers(list: ServerNode[]) {
   }
 }
 
-function loadInitialRemoteBundle(): CachedRemoteBundle {
+function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY_BUNDLE);
     if (raw) {
@@ -117,22 +113,25 @@ function loadInitialRemoteBundle(): CachedRemoteBundle {
     // Ignore storage read errors
   }
   return {
-    version: 'v1',
-    announcement: DEFAULT_ANNOUNCEMENT,
-    servers: MOCK_SERVERS,
+    version: 'READY',
+    announcement:
+      customCount > 0
+        ? `${customCount} custom server(s) ready • Tap Update to sync subscription`
+        : DEFAULT_ANNOUNCEMENT,
+    servers: [],
   };
 }
 
 export function PaoVpnPhonePreview() {
-  const initialRemote = loadInitialRemoteBundle();
   const initialCustom = loadCustomServers();
+  const initialRemote = loadInitialRemoteBundle(initialCustom.length);
   const initialMerged = [...initialCustom, ...initialRemote.servers];
 
   const [remoteServers, setRemoteServers] = useState<ServerNode[]>(initialRemote.servers);
   const [customServers, setCustomServers] = useState<ServerNode[]>(initialCustom);
   const servers = [...customServers, ...remoteServers];
 
-  const [selectedServer, setSelectedServer] = useState<ServerNode>(() => {
+  const [selectedServer, setSelectedServer] = useState<ServerNode | null>(() => {
     try {
       const savedId = window.localStorage.getItem(STORAGE_KEY_SELECTED);
       if (savedId) {
@@ -142,7 +141,7 @@ export function PaoVpnPhonePreview() {
     } catch {
       // Ignore
     }
-    return initialMerged[0];
+    return initialMerged[0] ?? null;
   });
 
   const [announcementVersion, setAnnouncementVersion] = useState<string>(initialRemote.version);
@@ -285,10 +284,14 @@ export function PaoVpnPhonePreview() {
     timersRef.current = [];
   };
 
-  const selectAndPersistNode = (node: ServerNode) => {
+  const selectAndPersistNode = (node: ServerNode | null) => {
     setSelectedServer(node);
     try {
-      window.localStorage.setItem(STORAGE_KEY_SELECTED, node.id);
+      if (node) {
+        window.localStorage.setItem(STORAGE_KEY_SELECTED, node.id);
+      } else {
+        window.localStorage.removeItem(STORAGE_KEY_SELECTED);
+      }
     } catch {
       // Ignore
     }
@@ -306,58 +309,56 @@ export function PaoVpnPhonePreview() {
     return clean;
   };
 
-  const applyServerBundle = (payload: RemoteServerConfigPayload, sourceLabel: string) => {
-    const mapped = mapRemotePayloadToServers(payload);
-    if (mapped.length === 0) return;
-
-    const bundle: CachedRemoteBundle = {
-      version: payload.version || 'v2',
-      announcement: payload.announcement || DEFAULT_ANNOUNCEMENT,
-      servers: mapped,
-    };
-
-    try {
-      window.localStorage.setItem(STORAGE_KEY_BUNDLE, JSON.stringify(bundle));
-    } catch {
-      // Ignore storage quota errors
-    }
-
-    setRemoteServers(bundle.servers);
-    setAnnouncementVersion(bundle.version);
-    setAnnouncementText(bundle.announcement);
-    const merged = [...customServers, ...bundle.servers];
-    const match = merged.find((s) => s.id === selectedServer.id) ?? merged[0];
-    selectAndPersistNode(match);
-    setUpdateFeedback(`Synced ${bundle.servers.length} remote + ${customServers.length} custom (${bundle.version}) • ${sourceLabel}`);
-    appendLog('OK', `Server update applied (${bundle.servers.length} remote nodes • custom preserved)`);
-  };
-
   const handleOnlineUpdate = async (targetUrl: string) => {
     if (isUpdating) return;
     const cleanUrl = saveUpdateUrl(targetUrl);
 
     setIsUpdating(true);
-    setUpdateFeedback('Fetching servers.json...');
-    appendLog('INFO', `Fetching online config: ${cleanUrl}`);
+    setUpdateFeedback('Fetching subscription feed...');
+    appendLog('INFO', `Fetching subscription: ${cleanUrl}`);
 
     try {
       const response = await fetch(cleanUrl, { cache: 'no-store' });
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      const json = (await response.json()) as RemoteServerConfigPayload;
-      if (!json || !Array.isArray(json.servers) || json.servers.length === 0) {
-        throw new Error('Invalid servers.json schema');
+      const rawText = await response.text();
+      const parsed = parseSubscriptionPayload(rawText);
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
       }
-      applyServerBundle(json, 'Live GitHub Raw');
+
+      const bundle: CachedRemoteBundle = {
+        version: parsed.version,
+        announcement: parsed.announcement,
+        servers: parsed.servers,
+      };
+      try {
+        window.localStorage.setItem(STORAGE_KEY_BUNDLE, JSON.stringify(bundle));
+      } catch {
+        // Ignore storage quota errors
+      }
+
+      setRemoteServers(bundle.servers);
+      setAnnouncementVersion(bundle.version);
+      setAnnouncementText(bundle.announcement);
+      const merged = [...customServers, ...bundle.servers];
+      const match =
+        (selectedServer && merged.find((s) => s.id === selectedServer.id)) ??
+        merged[0] ??
+        null;
+      selectAndPersistNode(match);
+      setUpdateFeedback(
+        `Synced ${bundle.servers.length} remote + ${customServers.length} custom (${bundle.version})`
+      );
+      appendLog(
+        'OK',
+        `Subscription synced: ${bundle.servers.length} remote nodes (${customServers.length} custom preserved)`
+      );
     } catch (err) {
-      if (cleanUrl === DEFAULT_UPDATE_URL) {
-        applyServerBundle(SAMPLE_SERVERS_PAYLOAD, 'Saved to offline cache');
-      } else {
-        const msg = err instanceof Error ? err.message : 'Network error';
-        setUpdateFeedback(`Fetch failed (${msg}) • Using offline cache`);
-        appendLog('WARN', `Online update failed (${msg}) — offline cache preserved`);
-      }
+      const msg = err instanceof Error ? err.message : 'Network error';
+      setUpdateFeedback(`Update failed (${msg})`);
+      appendLog('WARN', `Subscription update failed: ${msg}`);
     } finally {
       setIsUpdating(false);
     }
@@ -479,7 +480,7 @@ export function PaoVpnPhonePreview() {
     persistCustomServers(nextCustom);
     appendLog('WARN', `Deleted custom server: ${node.name}`);
 
-    if (selectedServer.id === node.id) {
+    if (selectedServer?.id === node.id) {
       if (connectionState !== 'DISCONNECTED') {
         clearPendingTimers();
         setConnectionState('DISCONNECTED');
@@ -487,9 +488,7 @@ export function PaoVpnPhonePreview() {
         setSpeedUp(0);
       }
       const nextMerged = [...nextCustom, ...remoteServers];
-      if (nextMerged.length > 0) {
-        selectAndPersistNode(nextMerged[0]);
-      }
+      selectAndPersistNode(nextMerged[0] ?? null);
     }
   };
 
@@ -558,6 +557,11 @@ export function PaoVpnPhonePreview() {
 
   const handleTogglePower = () => {
     if (connectionState === 'DISCONNECTED') {
+      if (!selectedServer) {
+        appendLog('WARN', 'No server selected. Tap + Add or Update to load servers first.');
+        setActiveModal('servers');
+        return;
+      }
       clearPendingTimers();
       setConnectionState('CONNECTING');
       setTotalDown(0);
@@ -567,39 +571,34 @@ export function PaoVpnPhonePreview() {
         `Initializing ${selectedServer.protocol} engine -> ${selectedServer.host}:${selectedServer.port}`
       );
 
+      const activeNode = selectedServer;
       const t1 = window.setTimeout(() => {
-        if (selectedServer.protocolKey === 'ssh_ws') {
+        if (activeNode.protocolKey === 'ssh_ws') {
           appendLog(
             'CORE',
-            selectedServer.httpProxy
-              ? `VpnService.protect(socket) -> HTTP Proxy ${selectedServer.httpProxy} -> ${selectedServer.host}:${selectedServer.port}`
-              : selectedServer.port === 22 && !selectedServer.customPayload
-                ? `VpnService.protect(socket) -> Direct SSH ${selectedServer.host}:22`
-                : `VpnService.protect(socket) -> WS/Payload Handshake (SNI: ${selectedServer.sni || selectedServer.host})`
+            activeNode.httpProxy
+              ? `VpnService.protect(socket) -> HTTP Proxy ${activeNode.httpProxy} -> ${activeNode.host}:${activeNode.port}`
+              : activeNode.port === 22 && !activeNode.customPayload
+                ? `VpnService.protect(socket) -> Direct SSH ${activeNode.host}:22`
+                : `VpnService.protect(socket) -> WS/Payload Handshake (SNI: ${activeNode.sni || activeNode.host})`
           );
           appendLog('INFO', 'JSch authenticated -> SOCKS5 dynamic tunnel on 127.0.0.1:10808');
-        } else if (selectedServer.protocolKey === 'slowdns') {
-          const dns = (selectedServer.dnsServer || '1.1.1.1').split(':')[0];
+        } else if (activeNode.protocolKey === 'slowdns') {
+          const dns = (activeNode.dnsServer || '1.1.1.1').split(':')[0];
           appendLog(
             'CORE',
             `SlowDnsTunnel: VpnService.protect(udpSocket) :5353 -> ${dns}:53`
           );
           appendLog(
             'CORE',
-            `libdnstt.so (${selectedServer.nameserver || 'ns1.paov2ray.net'}) -> 127.0.0.1:7000 -> JSch SOCKS5 :10808`
+            `libdnstt.so (${activeNode.nameserver || 'ns'}) -> 127.0.0.1:7000 -> JSch SOCKS5 :10808`
           );
-        } else if (selectedServer.protocolKey === 'zivpn') {
-          appendLog(
-            'INFO',
-            `ConfigGenerator built ZIVPN UDP (Hysteria2) JSON -> ${selectedServer.host}:${selectedServer.port} (SOCKS5 127.0.0.1:10808)`
-          );
-          appendLog('CORE', 'AndroidLibXrayLite v26.12.2 startLoop(config, 0) running');
         } else {
           appendLog(
             'INFO',
-            `ConfigGenerator built ${selectedServer.protocol} v26 flat JSON (SOCKS5 127.0.0.1:10808, Security: ${selectedServer.security || 'auto'})`
+            `ConfigGenerator built ${activeNode.protocol} Xray JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
           );
-          appendLog('CORE', 'AndroidLibXrayLite v26.12.2 startLoop(config, 0) running');
+          appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
         }
       }, 550);
 
@@ -611,7 +610,7 @@ export function PaoVpnPhonePreview() {
         setConnectionState('CONNECTED');
         appendLog(
           'OK',
-          `Connected to ${selectedServer.name} (${selectedServer.pingMs} ms) • TrafficStats active`
+          `Connected to ${activeNode.name} (${activeNode.protocol} :${activeNode.port}) • hev-socks5-tunnel active`
         );
       }, 1350);
 
@@ -835,7 +834,7 @@ export function PaoVpnPhonePreview() {
           </div>
 
           <div className="px-2.5 py-1.5 rounded-full border border-[#00B8D4] bg-[#00B8D4]/10 text-[#00B8D4] text-[11px] font-bold font-mono whitespace-nowrap shrink-0">
-            {selectedServer.badgeLabel} :{selectedServer.port}
+            {selectedServer ? `${selectedServer.badgeLabel} :${selectedServer.port}` : 'NO NODE'}
           </div>
         </div>
 
@@ -845,11 +844,17 @@ export function PaoVpnPhonePreview() {
           onClick={() => setActiveModal('servers')}
           className="mt-3 w-full rounded-2xl bg-[#131B24] border border-[#1F2B38] hover:border-[#00E676]/40 px-3.5 py-3 flex items-center gap-3 text-left transition-colors shrink-0"
         >
-          <CountryFlag
-            countryCode={selectedServer.countryCode}
-            countryName={selectedServer.countryName}
-            sizeClass="w-11 h-11"
-          />
+          {selectedServer ? (
+            <CountryFlag
+              countryCode={selectedServer.countryCode}
+              countryName={selectedServer.countryName}
+              sizeClass="w-11 h-11"
+            />
+          ) : (
+            <div className="w-11 h-11 rounded-full bg-[#18222D] border border-[#1F2B38] flex items-center justify-center shrink-0">
+              <Plus className="w-5 h-5 text-[#00B8D4]" />
+            </div>
+          )}
 
           <div className="flex-1 min-w-0">
             <div className="text-[10px] font-bold tracking-wider text-[#00B8D4]">
@@ -857,19 +862,19 @@ export function PaoVpnPhonePreview() {
             </div>
             <div className="flex items-center gap-1.5 mt-0.5">
               <span className="text-[15px] font-bold text-slate-50 truncate">
-                {selectedServer.name}
+                {selectedServer?.name || 'No Server Selected'}
               </span>
-              {selectedServer.isProtected && (
+              {selectedServer?.isProtected && (
                 <Lock className="w-3.5 h-3.5 text-[#2979FF] shrink-0" />
               )}
-              {selectedServer.isCustom && (
+              {selectedServer?.isCustom && (
                 <span className="text-[10px] font-bold text-[#00E676] shrink-0">
                   · Custom
                 </span>
               )}
             </div>
             <div className="text-xs text-slate-400 truncate mt-0.5">
-              {selectedServer.subtitle}
+              {selectedServer?.subtitle || 'Tap + Add to import or Update to sync'}
             </div>
           </div>
 
@@ -1114,119 +1119,128 @@ export function PaoVpnPhonePreview() {
             </div>
 
             <div className="mt-2.5 flex-1 overflow-y-auto dark-scroll space-y-2.5 pr-0.5">
-              {filteredServers.map((node) => {
-                const isCurrent = node.id === selectedServer.id;
-                const endpointMeta = [
-                  node.host,
-                  node.sni ? `SNI: ${node.sni}` : null,
-                  node.path ? `Path: ${node.path}` : null,
-                  node.nameserver ? `NS: ${node.nameserver}` : null,
-                  node.dnsServer ? `DNS: ${node.dnsServer}` : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
-
-                return (
-                  <div
-                    key={node.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => handleSelectServer(node)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') handleSelectServer(node);
-                    }}
-                    className={`w-full rounded-[14px] p-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
-                      isCurrent
-                        ? 'bg-[#18222D] border-[1.5px] border-[#00E676]'
-                        : 'bg-[#131B24] border border-[#1F2B38] hover:border-slate-600'
-                    }`}
-                  >
-                    <CountryFlag
-                      countryCode={node.countryCode}
-                      countryName={node.countryName}
-                      sizeClass="w-10 h-10"
-                    />
-
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[13px] font-bold text-slate-50 truncate">
-                          {node.name}
-                        </span>
-                        {node.isProtected && (
-                          <Lock className="w-3 h-3 text-[#2979FF] shrink-0" />
-                        )}
-                        {node.isCustom && (
-                          <span className="text-[10px] font-bold text-[#00E676] shrink-0">
-                            · Custom
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                        {node.subtitle}
-                      </div>
-                      <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
-                        {endpointMeta}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col items-end shrink-0">
-                      <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/70 text-[#00B8D4] text-[10px] font-bold font-mono">
-                        {node.badgeLabel} :{node.port}
-                      </span>
-                      <div className="mt-1 flex items-center gap-1.5">
-                        {node.isCustom ? (
-                          <>
-                            <button
-                              type="button"
-                              aria-label="Lock & Copy paolock://"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleCopyLockedNode(node);
-                              }}
-                              className="p-1 rounded text-[#2979FF] hover:bg-[#1F2B38]"
-                            >
-                              <Lock className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="Edit Custom Server"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openCustomServerModal('link_file', node);
-                              }}
-                              className="p-1 rounded text-[#00B8D4] hover:bg-[#1F2B38]"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="Delete Custom Server"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDeleteCustomNode(node);
-                              }}
-                              className="p-1 rounded text-[#FF3B30] hover:bg-[#1F2B38]"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        ) : (
-                          <span
-                            className={`text-[11px] font-mono tabular-nums ${
-                              node.pingMs < 80 ? 'text-[#00E676]' : 'text-[#FFD60A]'
-                            }`}
-                          >
-                            {node.pingMs} ms
-                          </span>
-                        )}
-                        {isCurrent && (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[#00E676]" />
-                        )}
-                      </div>
-                    </div>
+              {filteredServers.length === 0 ? (
+                <div className="rounded-[14px] bg-[#131B24] border border-[#1F2B38] px-4 py-8 text-center">
+                  <div className="text-sm font-bold text-slate-100">
+                    {servers.length === 0 ? 'No Servers Loaded' : 'No Matching Servers'}
                   </div>
-                );
-              })}
+                  <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
+                    {servers.length === 0
+                      ? 'Tap + Add above to paste vless://, vmess://, ss:// links or tap Update in the bottom bar to sync your subscription URL.'
+                      : `No servers found for ${protocolFilter}. Switch filter to All.`}
+                  </p>
+                </div>
+              ) : (
+                filteredServers.map((node) => {
+                  const isCurrent = selectedServer !== null && node.id === selectedServer.id;
+                  const endpointMeta = [
+                    node.host,
+                    node.sni ? `SNI: ${node.sni}` : null,
+                    node.path ? `Path: ${node.path}` : null,
+                    node.nameserver ? `NS: ${node.nameserver}` : null,
+                    node.dnsServer ? `DNS: ${node.dnsServer}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  return (
+                    <div
+                      key={node.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => handleSelectServer(node)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') handleSelectServer(node);
+                      }}
+                      className={`w-full rounded-[14px] p-3 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                        isCurrent
+                          ? 'bg-[#18222D] border-[1.5px] border-[#00E676]'
+                          : 'bg-[#131B24] border border-[#1F2B38] hover:border-slate-600'
+                      }`}
+                    >
+                      <CountryFlag
+                        countryCode={node.countryCode}
+                        countryName={node.countryName}
+                        sizeClass="w-10 h-10"
+                      />
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[13px] font-bold text-slate-50 truncate">
+                            {node.name}
+                          </span>
+                          {node.isProtected && (
+                            <Lock className="w-3 h-3 text-[#2979FF] shrink-0" />
+                          )}
+                          {node.isCustom && (
+                            <span className="text-[10px] font-bold text-[#00E676] shrink-0">
+                              · Custom
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                          {node.subtitle}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+                          {endpointMeta}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col items-end shrink-0">
+                        <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/70 text-[#00B8D4] text-[10px] font-bold font-mono">
+                          {node.badgeLabel} :{node.port}
+                        </span>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          {node.isCustom ? (
+                            <>
+                              <button
+                                type="button"
+                                aria-label="Lock & Copy paolock://"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleCopyLockedNode(node);
+                                }}
+                                className="p-1 rounded text-[#2979FF] hover:bg-[#1F2B38]"
+                              >
+                                <Lock className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Edit Custom Server"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openCustomServerModal('link_file', node);
+                                }}
+                                className="p-1 rounded text-[#00B8D4] hover:bg-[#1F2B38]"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label="Delete Custom Server"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteCustomNode(node);
+                                }}
+                                className="p-1 rounded text-[#FF3B30] hover:bg-[#1F2B38]"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-[11px] font-mono tabular-nums text-[#00B8D4]">
+                              {node.pingMs > 0 ? `${node.pingMs} ms` : 'SUB'}
+                            </span>
+                          )}
+                          {isCurrent && (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#00E676]" />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>
@@ -1442,29 +1456,31 @@ export function PaoVpnPhonePreview() {
                         <span>Import Config File (.pao / .vip / .txt)</span>
                       </button>
 
-                      <div className="pt-2 border-t border-[#1F2B38]">
-                        <div className="text-[10px] font-semibold text-slate-400 mb-1.5">
-                          Lock / Export Active Node ({selectedServer.name})
+                      {selectedServer && (
+                        <div className="pt-2 border-t border-[#1F2B38]">
+                          <div className="text-[10px] font-semibold text-slate-400 mb-1.5">
+                            Lock / Export Active Node ({selectedServer.name})
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyLockedNode(selectedServer)}
+                              className="py-2 rounded-xl border border-[#2979FF]/55 bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
+                            >
+                              <Lock className="w-3.5 h-3.5 text-[#2979FF]" />
+                              <span>Copy paolock://</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadPaoFile(selectedServer)}
+                              className="py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
+                            >
+                              <Save className="w-3.5 h-3.5 text-[#00E676]" />
+                              <span>Export .pao</span>
+                            </button>
+                          </div>
                         </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyLockedNode(selectedServer)}
-                            className="py-2 rounded-xl border border-[#2979FF]/55 bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
-                          >
-                            <Lock className="w-3.5 h-3.5 text-[#2979FF]" />
-                            <span>Copy paolock://</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadPaoFile(selectedServer)}
-                            className="py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
-                          >
-                            <Save className="w-3.5 h-3.5 text-[#00E676]" />
-                            <span>Export .pao</span>
-                          </button>
-                        </div>
-                      </div>
+                      )}
                     </>
                   )}
                 </>
@@ -1915,11 +1931,11 @@ export function PaoVpnPhonePreview() {
                   {activeModal === 'update_url' ? 'Server Update URL' : 'Online Server Update'}
                 </h3>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Paste or edit your GitHub Raw <span className="font-mono text-slate-200">servers.json</span> URL. Custom added servers stay preserved on update.
+                  Paste or edit your JSON, Base64, or URI subscription URL. Custom imported servers stay preserved on update.
                 </p>
 
                 <label className="block mt-3 text-[10px] font-semibold text-slate-400">
-                  GitHub Raw JSON URL
+                  Subscription / Raw JSON URL
                 </label>
                 <input
                   type="text"
@@ -1951,7 +1967,7 @@ export function PaoVpnPhonePreview() {
                     <>
                       <Loader2 className="w-4 h-4 animate-spin text-[#00E676] shrink-0" />
                       <span className="text-[#00E676]">
-                        Downloading &amp; parsing servers.json...
+                        Downloading &amp; parsing subscription...
                       </span>
                     </>
                   ) : (

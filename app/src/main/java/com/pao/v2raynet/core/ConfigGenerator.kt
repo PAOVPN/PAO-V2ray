@@ -251,6 +251,15 @@ object ConfigGenerator {
                     addProperty("security", "none")
                 })
             }
+
+            VpnProtocol.SSH -> {
+                // SSH WS tunnels are handled directly by SshWsTunnelManager on 127.0.0.1:10808.
+                // Provide a valid fallback outbound to satisfy exhaustive enum handling in Xray JSON generation.
+                outbound.addProperty("protocol", "freedom")
+                outbound.add("settings", JsonObject().apply {
+                    addProperty("domainStrategy", "UseIPv4")
+                })
+            }
         }
 
         if (muxEnabled && node.protocol == VpnProtocol.VMESS) {

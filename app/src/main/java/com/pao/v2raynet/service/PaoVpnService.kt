@@ -483,7 +483,7 @@ class PaoVpnService : VpnService() {
         detachedTunFd = -1
         if (fd >= 0) {
             try {
-                Os.close(fd)
+                ParcelFileDescriptor.adoptFd(fd).close()
             } catch (_: Throwable) {
                 // Ignore if already closed natively
             }

@@ -126,10 +126,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -587,7 +589,7 @@ fun PaoV2RayApp() {
             textContentColor = TextSecondary,
             title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Join @paov2raynet on Telegram for daily VLESS, VMess & Shadowsocks updates.")
+                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks & SSH WS updates.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -690,7 +692,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Xray Core • VLESS / VMess / Shadowsocks",
+                    text = "Xray & SSH WS • VLESS / VMess / SS / SSH",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -1461,7 +1463,7 @@ fun ServerSelectionBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -1544,7 +1546,7 @@ fun ServerSelectionBottomSheet(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = if (servers.isEmpty()) {
-                                "Tap + Add above to paste vless://, vmess://, ss:// links or tap Update in the bottom bar to sync your subscription URL."
+                                "Tap + Add above to paste vless://, vmess://, ss://, ssh:// links or tap Update in the bottom bar to sync your subscription URL."
                             } else {
                                 "No servers found for ${activeFilter?.displayName}. Switch filter to All."
                             },
@@ -1633,6 +1635,9 @@ fun ServerSelectionBottomSheet(
                                     )
                                     val detailLine = buildString {
                                         append(node.host)
+                                        node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                                            append(" • Proxy: $it:${node.proxyPort ?: node.port}")
+                                        }
                                         node.sni?.let { append(" • SNI: $it") }
                                         node.path?.let { append(" • Path: $it") }
                                     }
@@ -1951,6 +1956,33 @@ fun AddImportServerBottomSheet(
         mutableStateOf(editingNode?.vmessSecurity ?: "auto")
     }
 
+    // SSH WS + HTTP Proxy + Custom Payload state
+    var sshUsername by remember(editingNode) {
+        mutableStateOf(editingNode?.username ?: "")
+    }
+    var sshPassword by remember(editingNode) {
+        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH) editingNode.password.orEmpty() else ""
+        mutableStateOf(initialPass)
+    }
+    var showSshPassword by remember { mutableStateOf(false) }
+    var sshProxyHost by remember(editingNode) {
+        mutableStateOf(editingNode?.proxyHost ?: "")
+    }
+    var sshProxyPortText by remember(editingNode) {
+        mutableStateOf(editingNode?.proxyPort?.toString() ?: "")
+    }
+    var sshUseTls by remember(editingNode) {
+        mutableStateOf(editingNode?.protocol == VpnProtocol.SSH && editingNode.security == "tls")
+    }
+    var sshPayloadField by remember(editingNode) {
+        val initialPayload = if (editingNode != null) {
+            editingNode.payload.orEmpty()
+        } else {
+            "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+        }
+        mutableStateOf(TextFieldValue(initialPayload, TextRange(initialPayload.length)))
+    }
+
     val openConfigFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -2029,7 +2061,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • .pao/.vip/.txt",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • .pao/.vip/.txt",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -2104,7 +2136,7 @@ fun AddImportServerBottomSheet(
                     // ============================================================
                     0 -> {
                         Text(
-                            text = "Paste vless://, vmess://, ss://, or encrypted paolock:// links (multiple lines supported).",
+                            text = "Paste vless://, vmess://, ss://, ssh://, or encrypted paolock:// links (multiple lines supported).",
                             color = TextSecondary,
                             fontSize = 12.sp
                         )
@@ -2116,7 +2148,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\npaolock://...",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\npaolock://...",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -2302,7 +2334,13 @@ fun AddImportServerBottomSheet(
                             OutlinedTextField(
                                 value = serverHost,
                                 onValueChange = { serverHost = it },
-                                label = { Text("Host / IP", color = TextSecondary, fontSize = 11.sp) },
+                                label = {
+                                    Text(
+                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Host / IP" else "Host / IP",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
                                 placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
                                 colors = fieldColors,
                                 singleLine = true,
@@ -2311,7 +2349,13 @@ fun AddImportServerBottomSheet(
                             OutlinedTextField(
                                 value = serverPortText,
                                 onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                label = { Text("Port (1-65535)", color = TextSecondary, fontSize = 11.sp) },
+                                label = {
+                                    Text(
+                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Port" else "Port (1-65535)",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 colors = fieldColors,
                                 singleLine = true,
@@ -2321,7 +2365,7 @@ fun AddImportServerBottomSheet(
 
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                text = "Quick Port",
+                                text = if (selectedProtocol == VpnProtocol.SSH) "Quick SSH Port" else "Quick Port",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -2332,7 +2376,12 @@ fun AddImportServerBottomSheet(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                listOf("80", "443", "2052", "2086", "8080", "8443", "8880").forEach { qp ->
+                                val quickPorts = if (selectedProtocol == VpnProtocol.SSH) {
+                                    listOf("22", "80", "443", "8080", "8880", "2052", "2086")
+                                } else {
+                                    listOf("80", "443", "2052", "2086", "8080", "8443", "8880")
+                                }
+                                quickPorts.forEach { qp ->
                                     FilterChipButton(
                                         label = qp,
                                         selected = serverPortText == qp,
@@ -2342,7 +2391,176 @@ fun AddImportServerBottomSheet(
                             }
                         }
 
-                        if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
+                        if (selectedProtocol == VpnProtocol.SSH) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshUsername,
+                                    onValueChange = { sshUsername = it },
+                                    label = { Text("Username", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("root", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("Password", color = TextSecondary, fontSize = 11.sp) },
+                                    visualTransformation = if (showSshPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                            Icon(
+                                                imageVector = if (showSshPassword) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle SSH Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshProxyHost,
+                                    onValueChange = { sshProxyHost = it },
+                                    label = { Text("HTTP Proxy Host (Opt)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("Defaults to SSH Host", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.6f)
+                                )
+                                OutlinedTextField(
+                                    value = sshProxyPortText,
+                                    onValueChange = { sshProxyPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = { Text("Proxy Port", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("80", color = TextMuted, fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Quick Proxy Port",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("22", "80", "443", "8080", "8880", "2052", "2086").forEach { qp ->
+                                        FilterChipButton(
+                                            label = qp,
+                                            selected = sshProxyPortText == qp,
+                                            onClick = { sshProxyPortText = qp }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = sniHost,
+                                    onValueChange = { sniHost = it },
+                                    label = { Text("SNI / Bug Host", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("bug.example.com", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.3f)
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Tunnel Mode",
+                                        color = TextSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        FilterChipButton(
+                                            label = "HTTP/WS",
+                                            selected = !sshUseTls,
+                                            onClick = { sshUseTls = false }
+                                        )
+                                        FilterChipButton(
+                                            label = "TLS/SNI",
+                                            selected = sshUseTls,
+                                            onClick = { sshUseTls = true }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Custom Payload (HTTP Injector / SocksHttp)",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("[crlf]", "[split]", "[host]", "[port]", "[ua]").forEach { tag ->
+                                        FilterChipButton(
+                                            label = tag,
+                                            selected = false,
+                                            onClick = {
+                                                val text = sshPayloadField.text
+                                                val selStart = sshPayloadField.selection.start.coerceIn(0, text.length)
+                                                val selEnd = sshPayloadField.selection.end.coerceIn(0, text.length)
+                                                val start = minOf(selStart, selEnd)
+                                                val end = maxOf(selStart, selEnd)
+                                                val updated = buildString {
+                                                    append(text.substring(0, start))
+                                                    append(tag)
+                                                    append(text.substring(end))
+                                                }
+                                                sshPayloadField = TextFieldValue(
+                                                    text = updated,
+                                                    selection = TextRange(start + tag.length)
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = sshPayloadField,
+                                    onValueChange = { sshPayloadField = it },
+                                    placeholder = {
+                                        Text(
+                                            "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
+                                            color = TextMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    colors = fieldColors,
+                                    minLines = 4,
+                                    maxLines = 6,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        } else if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
                             Text(
                                 text = "Cipher (AEAD & 2022)",
                                 color = TextSecondary,
@@ -2528,7 +2746,54 @@ fun AddImportServerBottomSheet(
                                     formError = "Port must be between 1 and 65535"
                                     return@Button
                                 }
-                                if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
+                                if (selectedProtocol == VpnProtocol.SSH) {
+                                    val cleanUser = sshUsername.trim()
+                                    if (cleanUser.isBlank()) {
+                                        formError = "Please enter SSH Username"
+                                        return@Button
+                                    }
+                                    val cleanProxyHost = sshProxyHost.trim().ifBlank { null }
+                                    val rawProxyPort = sshProxyPortText.trim()
+                                    val parsedProxyPort = if (rawProxyPort.isNotBlank()) {
+                                        rawProxyPort.toIntOrNull()?.takeIf { it in 1..65535 }
+                                            ?: run {
+                                                formError = "HTTP Proxy Port must be between 1 and 65535"
+                                                return@Button
+                                            }
+                                    } else {
+                                        null
+                                    }
+                                    val cleanSni = sniHost.trim().ifBlank { null }
+                                    val cleanPayload = sshPayloadField.text.ifBlank { null }
+                                    val sub = buildString {
+                                        append("SSH WS • :$port")
+                                        if (cleanProxyHost != null) {
+                                            append(" via $cleanProxyHost:${parsedProxyPort ?: port}")
+                                        }
+                                    }
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                        name = serverName.trim().ifBlank { "SSH WS $cleanHost:$port" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.SSH,
+                                        host = cleanHost,
+                                        port = port,
+                                        username = cleanUser,
+                                        password = sshPassword,
+                                        proxyHost = cleanProxyHost,
+                                        proxyPort = parsedProxyPort,
+                                        payload = cleanPayload,
+                                        sni = cleanSni,
+                                        transport = if (sshUseTls) "ssl" else "ws",
+                                        security = if (sshUseTls) "tls" else "none",
+                                        subtitle = sub,
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                } else if (selectedProtocol == VpnProtocol.SHADOWSOCKS) {
                                     if (ssPassword.isBlank()) {
                                         formError = "Please enter Shadowsocks password"
                                         return@Button

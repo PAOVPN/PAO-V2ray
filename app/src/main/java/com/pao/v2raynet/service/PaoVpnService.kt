@@ -17,9 +17,11 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
+import com.pao.v2raynet.data.VpnProtocol
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +55,7 @@ class PaoVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     private var detachedTunFd: Int = -1
     private var coreController: CoreController? = null
+    private var sshTunnelManager: SshWsTunnelManager? = null
 
     @Volatile
     private var tproxyStarted = false
@@ -158,17 +161,35 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Libv2ray.initCoreEnv failed: ${buildThrowableSummary(t)}", t)
                 }
 
-                // Step 1: Start Xray-core listening on local SOCKS5 127.0.0.1:10808 (UDP + TCP)
-                VpnRuntimeState.appendLog(
-                    "CORE",
-                    "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
-                )
-                startXrayCoreSocks(node, bypassLan, muxEnabled)
-                waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                VpnRuntimeState.appendLog(
-                    "OK",
-                    "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                )
+                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core OR SSH WS + Payload)
+                if (node.protocol == VpnProtocol.SSH) {
+                    val proxyDisplay = node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                        "$it:${node.proxyPort ?: node.port}"
+                    } ?: "${node.host}:${node.port}"
+                    VpnRuntimeState.appendLog(
+                        "CORE",
+                        "[1/3] Starting SSH WS SOCKS5 (127.0.0.1:10808) -> ${node.host}:${node.port} via $proxyDisplay"
+                    )
+                    val sshMgr = SshWsTunnelManager(this@PaoVpnService)
+                    sshTunnelManager = sshMgr
+                    sshMgr.start(node)
+                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                    VpnRuntimeState.appendLog(
+                        "OK",
+                        "SSH WS SOCKS5 listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                    )
+                } else {
+                    VpnRuntimeState.appendLog(
+                        "CORE",
+                        "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
+                    )
+                    startXrayCoreSocks(node, bypassLan, muxEnabled)
+                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                    VpnRuntimeState.appendLog(
+                        "OK",
+                        "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                    )
+                }
 
                 // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
                 VpnRuntimeState.appendLog(
@@ -224,7 +245,7 @@ class PaoVpnService : VpnService() {
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
                 // Poll real outbound + TUN traffic counters
-                startTrafficStatsMonitor(node.protocol.displayName)
+                startTrafficStatsMonitor(node.protocol.displayName, isSsh = (node.protocol == VpnProtocol.SSH))
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -404,13 +425,15 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTrafficStatsMonitor(protocolName: String) {
+    private fun startTrafficStatsMonitor(protocolName: String, isSsh: Boolean) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var sessionDown = 0L
             var sessionUp = 0L
             var prevTproxyRx = 0L
             var prevTproxyTx = 0L
+            var prevSshDown = 0L
+            var prevSshUp = 0L
             var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
             var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var loggedActiveFlow = false
@@ -418,51 +441,79 @@ class PaoVpnService : VpnService() {
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
 
-                val statsRaw = try {
-                    coreController?.queryAllOutboundTrafficStats().orEmpty()
-                } catch (_: Throwable) {
-                    ""
-                }
-
-                if (statsRaw.isNotBlank()) {
-                    var deltaDown = 0L
-                    var deltaUp = 0L
-                    statsRaw.split(";").forEach { entry ->
-                        val parts = entry.split(",")
-                        if (parts.size == 3 && parts[0] != "block") {
-                            val bytes = parts[2].toLongOrNull() ?: 0L
-                            when (parts[1]) {
-                                "downlink" -> deltaDown += bytes
-                                "uplink" -> deltaUp += bytes
-                            }
-                        }
-                    }
-                    sessionDown += deltaDown
-                    sessionUp += deltaUp
-                    VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
-                } else {
-                    val tproxyStats = TProxyService.safeGetStats()
-                    if (tproxyStats != null && tproxyStats.size >= 4) {
-                        val totalTx = tproxyStats[1].coerceAtLeast(0L)
-                        val totalRx = tproxyStats[3].coerceAtLeast(0L)
-                        val deltaDown = (totalRx - prevTproxyRx).coerceAtLeast(0L)
-                        val deltaUp = (totalTx - prevTproxyTx).coerceAtLeast(0L)
-                        prevTproxyRx = totalRx
-                        prevTproxyTx = totalTx
-                        sessionDown = totalRx
-                        sessionUp = totalTx
+                if (isSsh) {
+                    val mgr = sshTunnelManager
+                    val currDown = mgr?.getTotalDownBytes() ?: 0L
+                    val currUp = mgr?.getTotalUpBytes() ?: 0L
+                    if (currDown > 0L || currUp > 0L) {
+                        val deltaDown = (currDown - prevSshDown).coerceAtLeast(0L)
+                        val deltaUp = (currUp - prevSshUp).coerceAtLeast(0L)
+                        prevSshDown = currDown
+                        prevSshUp = currUp
+                        sessionDown = currDown
+                        sessionUp = currUp
                         VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
                     } else {
-                        val currRx = TrafficStats.getTotalRxBytes()
-                        val currTx = TrafficStats.getTotalTxBytes()
-                        if (currRx != TrafficStats.UNSUPPORTED.toLong() && currTx != TrafficStats.UNSUPPORTED.toLong()) {
-                            val downBps = (currRx - prevRx).coerceAtLeast(0L)
-                            val upBps = (currTx - prevTx).coerceAtLeast(0L)
-                            prevRx = currRx
-                            prevTx = currTx
-                            sessionDown += downBps
-                            sessionUp += upBps
-                            VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+                        val tproxyStats = TProxyService.safeGetStats()
+                        if (tproxyStats != null && tproxyStats.size >= 4) {
+                            val totalTx = tproxyStats[1].coerceAtLeast(0L)
+                            val totalRx = tproxyStats[3].coerceAtLeast(0L)
+                            val deltaDown = (totalRx - prevTproxyRx).coerceAtLeast(0L)
+                            val deltaUp = (totalTx - prevTproxyTx).coerceAtLeast(0L)
+                            prevTproxyRx = totalRx
+                            prevTproxyTx = totalTx
+                            sessionDown = totalRx
+                            sessionUp = totalTx
+                            VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
+                        }
+                    }
+                } else {
+                    val statsRaw = try {
+                        coreController?.queryAllOutboundTrafficStats().orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+
+                    if (statsRaw.isNotBlank()) {
+                        var deltaDown = 0L
+                        var deltaUp = 0L
+                        statsRaw.split(";").forEach { entry ->
+                            val parts = entry.split(",")
+                            if (parts.size == 3 && parts[0] != "block") {
+                                val bytes = parts[2].toLongOrNull() ?: 0L
+                                when (parts[1]) {
+                                    "downlink" -> deltaDown += bytes
+                                    "uplink" -> deltaUp += bytes
+                                }
+                            }
+                        }
+                        sessionDown += deltaDown
+                        sessionUp += deltaUp
+                        VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
+                    } else {
+                        val tproxyStats = TProxyService.safeGetStats()
+                        if (tproxyStats != null && tproxyStats.size >= 4) {
+                            val totalTx = tproxyStats[1].coerceAtLeast(0L)
+                            val totalRx = tproxyStats[3].coerceAtLeast(0L)
+                            val deltaDown = (totalRx - prevTproxyRx).coerceAtLeast(0L)
+                            val deltaUp = (totalTx - prevTproxyTx).coerceAtLeast(0L)
+                            prevTproxyRx = totalRx
+                            prevTproxyTx = totalTx
+                            sessionDown = totalRx
+                            sessionUp = totalTx
+                            VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
+                        } else {
+                            val currRx = TrafficStats.getTotalRxBytes()
+                            val currTx = TrafficStats.getTotalTxBytes()
+                            if (currRx != TrafficStats.UNSUPPORTED.toLong() && currTx != TrafficStats.UNSUPPORTED.toLong()) {
+                                val downBps = (currRx - prevRx).coerceAtLeast(0L)
+                                val upBps = (currTx - prevTx).coerceAtLeast(0L)
+                                prevRx = currRx
+                                prevTx = currTx
+                                sessionDown += downBps
+                                sessionUp += upBps
+                                VpnRuntimeState.updateTraffic(sessionDown, sessionUp, downBps, upBps)
+                            }
                         }
                     }
                 }
@@ -501,6 +552,13 @@ class PaoVpnService : VpnService() {
             tproxyStarted = false
         }
         closeDetachedTunFd()
+
+        try {
+            sshTunnelManager?.stop()
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "SSH tunnel stop warning: ${buildThrowableSummary(t)}")
+        }
+        sshTunnelManager = null
 
         try {
             coreController?.stopLoop()

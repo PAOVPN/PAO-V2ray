@@ -1,6 +1,6 @@
 {
   "version": "v1",
-  "announcement": "Paste your VLESS / VMess / Shadowsocks subscription URL in Settings or Update to sync servers",
+  "announcement": "Paste your VLESS / VMess / Shadowsocks / SSH WS subscription URL in Settings or Update to sync servers",
   "updatedAt": "",
   "servers": []
 }

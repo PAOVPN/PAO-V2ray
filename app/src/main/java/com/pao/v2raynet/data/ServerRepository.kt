@@ -27,7 +27,8 @@ enum class VpnProtocol(
 ) {
     VLESS("vless", "VLESS", "VLESS", "VLESS"),
     VMESS("vmess", "VMess", "VMess", "VMess"),
-    SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)");
+    SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)"),
+    SSH("ssh", "SSH WS", "SSH", "SSH WS");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol? {
@@ -36,6 +37,7 @@ enum class VpnProtocol(
                 "vless" -> VLESS
                 "vmess" -> VMESS
                 "ss", "shadowsocks" -> SHADOWSOCKS
+                "ssh", "ssh-ws", "sshws", "ssh_ws", "ssh-ssl", "ssh-payload" -> SSH
                 else -> null
             }
         }
@@ -51,7 +53,11 @@ data class RemoteServerItem(
     val host: String = "",
     val port: Int = 443,
     val uuid: String? = null,
+    val username: String? = null,
     val password: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
+    val payload: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -89,7 +95,11 @@ data class ServerNode(
     val host: String,
     val port: Int,
     val uuid: String? = null,
+    val username: String? = null,
     val password: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
+    val payload: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -281,7 +291,7 @@ class ServerRepository(context: Context) {
 
                     if (remoteBundle.servers.isEmpty()) {
                         return@withContext Result.failure(
-                            IllegalStateException("Subscription contains 0 valid VLESS/VMess/SS servers")
+                            IllegalStateException("Subscription contains 0 valid VLESS/VMess/SS/SSH servers")
                         )
                     }
 
@@ -384,6 +394,18 @@ class ServerRepository(context: Context) {
             val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
             val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
             val validPort = port.coerceIn(1, 65535)
+            val validProxyPort = proxyPort?.takeIf { it in 1..65535 }
+            val cleanProxyHost = proxyHost?.trim()?.takeIf { it.isNotBlank() }
+            val defaultSub = if (proto == VpnProtocol.SSH) {
+                buildString {
+                    append("SSH WS • :$validPort")
+                    if (cleanProxyHost != null) {
+                        append(" via $cleanProxyHost:${validProxyPort ?: validPort}")
+                    }
+                }
+            } else {
+                "${proto.displayName} • :$validPort"
+            }
             return ServerNode(
                 id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
                 name = name.ifBlank { "${proto.shortBadge} $host" },
@@ -393,7 +415,11 @@ class ServerRepository(context: Context) {
                 host = host.trim(),
                 port = validPort,
                 uuid = uuid?.trim(),
+                username = username?.trim(),
                 password = password,
+                proxyHost = cleanProxyHost,
+                proxyPort = validProxyPort,
+                payload = payload,
                 sni = sni?.trim(),
                 wsHost = wsHost?.trim(),
                 path = path?.trim(),
@@ -409,7 +435,7 @@ class ServerRepository(context: Context) {
                 encryption = encryption?.trim(),
                 cipher = cipher?.trim(),
                 allowInsecure = allowInsecure,
-                subtitle = info.ifBlank { "${proto.displayName} • :$validPort" },
+                subtitle = info.ifBlank { defaultSub },
                 pingMs = pingMs,
                 isProtected = isProtected,
                 isCustom = isCustom
@@ -458,7 +484,7 @@ class ServerRepository(context: Context) {
                     ?: return Result.failure(IllegalArgumentException("Invalid decrypted server JSON"))
                 @Suppress("SENSELESS_COMPARISON")
                 if (parsed.protocol == null) {
-                    return Result.failure(IllegalArgumentException("Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks supported)"))
+                    return Result.failure(IllegalArgumentException("Unsupported protocol in paolock://"))
                 }
                 Result.success(
                     parsed.copy(
@@ -565,7 +591,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, or paolock:// config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, or paolock:// config found")
             )
         }
 
@@ -581,9 +607,10 @@ class ServerRepository(context: Context) {
                     raw.startsWith("vless://", ignoreCase = true) -> parseVlessUri(raw)
                     raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
                     raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
+                    raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
                     else -> Result.failure(
                         IllegalArgumentException(
-                            "Unsupported scheme. Use vless://, vmess://, ss://, or paolock://"
+                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, or paolock://"
                         )
                     )
                 }
@@ -848,6 +875,77 @@ class ServerRepository(context: Context) {
                     password = "$method:$secret",
                     cipher = method,
                     subtitle = "Shadowsocks • $method • :$validPort",
+                    pingMs = 0,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseSshUri(raw: String): Result<ServerNode> {
+            val parts = splitUriParts(raw, 22)
+            val host = parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing host in ssh:// URI")
+            val port = parts.port?.takeIf { it in 1..65535 }
+                ?: throw IllegalArgumentException("Invalid port in ssh:// URI (must be 1-65535)")
+
+            val credParts = parts.userInfo.split(":", limit = 2)
+            val username = credParts.getOrNull(0)?.trim()?.takeIf { it.isNotBlank() } ?: "root"
+            val password = credParts.getOrElse(1) { "" }
+
+            val params = parts.params
+            val proxyParam = params["proxy"]?.trim()?.takeIf { it.isNotBlank() }
+            var proxyHost = params["proxyHost"]?.trim()?.takeIf { it.isNotBlank() }
+            var proxyPort = params["proxyPort"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+            if (proxyParam != null) {
+                val colon = proxyParam.lastIndexOf(':')
+                if (colon > 0) {
+                    proxyHost = proxyParam.substring(0, colon).trim()
+                    proxyPort = proxyParam.substring(colon + 1).toIntOrNull()?.takeIf { it in 1..65535 }
+                } else {
+                    proxyHost = proxyParam
+                }
+            }
+
+            val sni = params["sni"]?.trim()?.takeIf { it.isNotBlank() }
+            val payload = params["payload"]?.takeIf { it.isNotBlank() }
+            val security = params["security"]?.trim()?.lowercase()?.ifBlank { null }
+                ?: if (params["tls"] == "1" || params["tls"].equals("true", ignoreCase = true) || port == 443) {
+                    if (!sni.isNullOrBlank() && payload.isNullOrBlank()) "tls" else "none"
+                } else {
+                    "none"
+                }
+            val transport = params["type"]?.trim()?.lowercase()
+                ?: params["transport"]?.trim()?.lowercase()
+                ?: if (security == "tls") "ssl" else "ws"
+
+            val remark = parts.fragment ?: "SSH WS $host:$port"
+            val country = inferCountryCode(remark, host)
+            val sub = buildString {
+                append("SSH WS • :$port")
+                if (!proxyHost.isNullOrBlank()) {
+                    append(" via $proxyHost:${proxyPort ?: port}")
+                }
+            }
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.SSH,
+                    host = host,
+                    port = port,
+                    username = username,
+                    password = password,
+                    proxyHost = proxyHost,
+                    proxyPort = proxyPort,
+                    payload = payload,
+                    sni = sni,
+                    transport = transport,
+                    security = security,
+                    subtitle = sub,
                     pingMs = 0,
                     isProtected = false,
                     isCustom = true

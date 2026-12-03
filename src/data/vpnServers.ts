@@ -1,6 +1,6 @@
-export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks';
+export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS';
 
-export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks';
+export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
 
@@ -17,7 +17,11 @@ export interface ServerNode {
   pingMs: number;
   host: string;
   uuid?: string;
+  username?: string;
   password?: string;
+  proxyHost?: string;
+  proxyPort?: number;
+  payload?: string;
   sni?: string;
   wsHost?: string;
   path?: string;
@@ -51,7 +55,11 @@ export interface RemoteServerConfigPayload {
     host: string;
     port: number;
     uuid?: string;
+    username?: string;
     password?: string;
+    proxyHost?: string;
+    proxyPort?: number;
+    payload?: string;
     sni?: string;
     wsHost?: string;
     path?: string;
@@ -92,6 +100,7 @@ export const PROTOCOL_FILTERS: Array<{ value: 'All' | VpnProtocol; label: string
   { value: 'VLESS', label: 'VLESS' },
   { value: 'VMess', label: 'VMess' },
   { value: 'Shadowsocks', label: 'Shadowsocks (SS)' },
+  { value: 'SSH WS', label: 'SSH WS' },
 ];
 
 export const PROTOCOL_META: Record<
@@ -105,12 +114,17 @@ export const PROTOCOL_META: Record<
     badgeLabel: 'SS',
     filterLabel: 'Shadowsocks (SS)',
   },
+  ssh: {
+    protocol: 'SSH WS',
+    badgeLabel: 'SSH',
+    filterLabel: 'SSH WS',
+  },
 };
 
 export const EMPTY_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
   version: 'v1',
   announcement:
-    'Paste your VLESS / VMess / Shadowsocks subscription URL in Settings or Update to sync servers',
+    'Paste your VLESS / VMess / Shadowsocks / SSH WS subscription URL in Settings or Update to sync servers',
   updatedAt: '',
   servers: [],
 };
@@ -120,11 +134,22 @@ function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
   if (lower === 'vless') return 'vless';
   if (lower === 'vmess') return 'vmess';
   if (lower === 'ss' || lower === 'shadowsocks') return 'shadowsocks';
+  if (
+    lower === 'ssh' ||
+    lower === 'ssh-ws' ||
+    lower === 'sshws' ||
+    lower === 'ssh_ws' ||
+    lower === 'ssh ws' ||
+    lower === 'ssh-ssl' ||
+    lower === 'ssh-payload'
+  ) {
+    return 'ssh';
+  }
   return null;
 }
 
 export function isSupportedProtocol(value?: string): value is VpnProtocol {
-  return value === 'VLESS' || value === 'VMess' || value === 'Shadowsocks';
+  return value === 'VLESS' || value === 'VMess' || value === 'Shadowsocks' || value === 'SSH WS';
 }
 
 export function mapRemotePayloadToServers(
@@ -138,7 +163,11 @@ export function mapRemotePayloadToServers(
       if (!key) return [];
       const meta = PROTOCOL_META[key];
       const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
-      const subtitleText = item.info || `${meta.protocol} • :${validPort}`;
+      const subtitleText =
+        item.info ||
+        (key === 'ssh' && item.proxyHost
+          ? `SSH WS • :${validPort} via ${item.proxyHost.trim()}:${item.proxyPort ?? validPort}`
+          : `${meta.protocol} • :${validPort}`);
       return [
         {
           id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
@@ -153,7 +182,11 @@ export function mapRemotePayloadToServers(
           pingMs: item.pingMs ?? 0,
           host: item.host.trim(),
           uuid: item.uuid?.trim(),
+          username: item.username?.trim(),
           password: item.password,
+          proxyHost: item.proxyHost?.trim(),
+          proxyPort: item.proxyPort,
+          payload: item.payload,
           sni: item.sni?.trim(),
           wsHost: item.wsHost?.trim(),
           path: item.path?.trim(),
@@ -281,7 +314,7 @@ export function parseShareUri(
       if (!key) {
         return {
           ok: false,
-          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks supported)',
+          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks, SSH WS supported)',
         };
       }
       const meta = PROTOCOL_META[key];
@@ -474,9 +507,91 @@ export function parseShareUri(
       };
     }
 
+    if (lower.startsWith('ssh://')) {
+      const { userInfo, host, port, params, fragment } = splitUriParts(raw, 22);
+      if (!host) return { ok: false, error: 'Missing host in ssh:// URI' };
+      if (port < 1 || port > 65535) {
+        return { ok: false, error: 'Invalid port in ssh:// URI (must be 1-65535)' };
+      }
+
+      const colonIdx = userInfo.indexOf(':');
+      const username = (colonIdx >= 0 ? userInfo.slice(0, colonIdx) : userInfo).trim() || 'root';
+      const password = colonIdx >= 0 ? userInfo.slice(colonIdx + 1) : '';
+
+      const proxyParam = params.get('proxy')?.trim();
+      let proxyHost = params.get('proxyHost')?.trim() || undefined;
+      const rawProxyPort = Number(params.get('proxyPort'));
+      let proxyPort =
+        Number.isInteger(rawProxyPort) && rawProxyPort >= 1 && rawProxyPort <= 65535
+          ? rawProxyPort
+          : undefined;
+      if (proxyParam) {
+        const colon = proxyParam.lastIndexOf(':');
+        if (colon > 0) {
+          proxyHost = proxyParam.slice(0, colon).trim();
+          const pp = Number(proxyParam.slice(colon + 1));
+          if (Number.isInteger(pp) && pp >= 1 && pp <= 65535) {
+            proxyPort = pp;
+          }
+        } else {
+          proxyHost = proxyParam;
+        }
+      }
+
+      const sni = params.get('sni')?.trim() || undefined;
+      const payload = params.get('payload') || undefined;
+      const rawSec = params.get('security')?.trim().toLowerCase();
+      const tlsParam = params.get('tls');
+      const security =
+        rawSec ||
+        ((tlsParam === '1' || tlsParam?.toLowerCase() === 'true' || port === 443) &&
+        sni &&
+        !payload
+          ? 'tls'
+          : 'none');
+      const transport =
+        params.get('type')?.trim().toLowerCase() ||
+        params.get('transport')?.trim().toLowerCase() ||
+        (security === 'tls' ? 'ssl' : 'ws');
+
+      const remark = fragment || `SSH WS ${host}:${port}`;
+      const country = inferCountryCode(remark, host);
+      const sub = proxyHost
+        ? `SSH WS • :${port} via ${proxyHost}:${proxyPort ?? port}`
+        : `SSH WS • :${port}`;
+
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'SSH WS',
+          protocolKey: 'ssh',
+          badgeLabel: 'SSH',
+          port,
+          host,
+          username,
+          password,
+          proxyHost,
+          proxyPort,
+          payload,
+          sni,
+          transport,
+          security,
+          subtitle: sub,
+          info: sub,
+          pingMs: 0,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
     return {
       ok: false,
-      error: 'Unsupported scheme. Use vless://, vmess://, ss://, or paolock://',
+      error: 'Unsupported scheme. Use vless://, vmess://, ss://, ssh://, or paolock://',
     };
   } catch {
     return { ok: false, error: 'Could not parse URI configuration' };
@@ -572,7 +687,7 @@ export function importConfigText(
 
   return {
     ok: false,
-    error: lastError || 'No valid vless://, vmess://, ss://, or paolock:// config found',
+    error: lastError || 'No valid vless://, vmess://, ss://, ssh://, or paolock:// config found',
   };
 }
 
@@ -600,12 +715,12 @@ export function parseSubscriptionPayload(
           false
         );
         if (mapped.length === 0) {
-          return { ok: false, error: 'Subscription JSON contains 0 supported Xray servers' };
+          return { ok: false, error: 'Subscription JSON contains 0 supported servers' };
         }
         return {
           ok: true,
           version: 'SYNC',
-          announcement: `Synced ${mapped.length} Xray servers from JSON subscription`,
+          announcement: `Synced ${mapped.length} servers from JSON subscription`,
           servers: mapped,
         };
       }
@@ -614,13 +729,13 @@ export function parseSubscriptionPayload(
         if (Array.isArray(payload.servers)) {
           const mapped = mapRemotePayloadToServers(payload, false);
           if (mapped.length === 0) {
-            return { ok: false, error: 'Subscription returned 0 supported Xray servers' };
+            return { ok: false, error: 'Subscription returned 0 supported servers' };
           }
           return {
             ok: true,
             version: payload.version || 'SYNC',
             announcement:
-              payload.announcement || `Synced ${mapped.length} Xray servers from subscription`,
+              payload.announcement || `Synced ${mapped.length} servers from subscription`,
             servers: mapped,
           };
         }
@@ -637,7 +752,7 @@ export function parseSubscriptionPayload(
   return {
     ok: true,
     version: 'SUB',
-    announcement: `Synced ${imported.nodes.length} Xray servers from subscription feed`,
+    announcement: `Synced ${imported.nodes.length} servers from subscription feed`,
     servers: imported.nodes,
   };
 }

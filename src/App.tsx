@@ -117,9 +117,9 @@ export default function App() {
               Android VPN Tunneling Engine &amp; GitHub Actions APK Pipeline
             </h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono">
-              <span>AndroidLibXrayLite (v24.11.30)</span>
+              <span>AndroidLibXrayLite (v24.11.30) + JSch SSH WS</span>
               <span aria-hidden="true">·</span>
-              <span>VLESS / VMess / Shadowsocks</span>
+              <span>VLESS / VMess / SS / SSH WS</span>
               <span aria-hidden="true">·</span>
               <span>hev-socks5-tunnel (:10808)</span>
             </div>

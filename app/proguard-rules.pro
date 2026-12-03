@@ -10,5 +10,8 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn org.ietf.jgss.**
 -dontwarn okhttp3.**
 -dontwarn okio.**

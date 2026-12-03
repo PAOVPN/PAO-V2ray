@@ -63,6 +63,10 @@ const STORAGE_KEY_URL = 'pao_v2ray_update_url_v3';
 const STORAGE_KEY_SELECTED = 'pao_v2ray_selected_id_v1';
 
 const QUICK_PORTS = ['80', '443', '2052', '2086', '8080', '8443', '8880'];
+const SSH_QUICK_PORTS = ['22', '80', '443', '8080', '8880', '2052', '2086'];
+const PAYLOAD_TAGS = ['[crlf]', '[split]', '[host]', '[port]', '[ua]'];
+const DEFAULT_SSH_PAYLOAD =
+  'GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]';
 const SS_CIPHERS = [
   'aes-256-gcm',
   'chacha20-ietf-poly1305',
@@ -180,7 +184,7 @@ export function PaoVpnPhonePreview() {
       id: 'init-1',
       timestamp: nowTime(),
       level: 'INFO',
-      message: `Xray Core (VLESS/VMess/SS) ready • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
+      message: `Xray & SSH WS ready • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
     },
   ]);
   const [logExpanded, setLogExpanded] = useState(false);
@@ -197,7 +201,7 @@ export function PaoVpnPhonePreview() {
   const [formError, setFormError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  // Tab 2: Manual Xray Config (VLESS / VMess / Shadowsocks)
+  // Tab 2: Manual Config (VLESS / VMess / Shadowsocks / SSH WS)
   const [manualProtocol, setManualProtocol] = useState<VpnProtocol>('VLESS');
   const [manualName, setManualName] = useState('');
   const [manualHost, setManualHost] = useState('');
@@ -215,6 +219,15 @@ export function PaoVpnPhonePreview() {
   const [manualAlterId, setManualAlterId] = useState('0');
   const [manualVmessSec, setManualVmessSec] = useState('auto');
 
+  // SSH WS + HTTP Proxy + Custom Payload state
+  const [manualSshUser, setManualSshUser] = useState('');
+  const [manualSshPass, setManualSshPass] = useState('');
+  const [showSshPass, setShowSshPass] = useState(false);
+  const [manualProxyHost, setManualProxyHost] = useState('');
+  const [manualProxyPort, setManualProxyPort] = useState('');
+  const [manualSshUseTls, setManualSshUseTls] = useState(false);
+  const [manualPayload, setManualPayload] = useState(DEFAULT_SSH_PAYLOAD);
+
   // Split Tunneling & Settings toggles
   const [splitBanking, setSplitBanking] = useState(true);
   const [splitLan, setSplitLan] = useState(true);
@@ -226,6 +239,7 @@ export function PaoVpnPhonePreview() {
   const timersRef = useRef<number[]>([]);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const appendLog = (level: LogEntry['level'], message: string) => {
     setLogs((prev) => [
@@ -359,6 +373,7 @@ export function PaoVpnPhonePreview() {
     setFormError(null);
     setStatusNotice(null);
     setShowSsPass(false);
+    setShowSshPass(false);
 
     if (nodeToEdit) {
       setEditingNode(nodeToEdit);
@@ -387,6 +402,12 @@ export function PaoVpnPhonePreview() {
       setManualShortId(nodeToEdit.shortId || '');
       setManualAlterId(String(nodeToEdit.alterId ?? 0));
       setManualVmessSec(nodeToEdit.vmessSecurity || 'auto');
+      setManualSshUser(nodeToEdit.username || '');
+      setManualSshPass(nodeToEdit.protocol === 'SSH WS' ? rawPass : '');
+      setManualProxyHost(nodeToEdit.proxyHost || '');
+      setManualProxyPort(nodeToEdit.proxyPort ? String(nodeToEdit.proxyPort) : '');
+      setManualSshUseTls(nodeToEdit.protocol === 'SSH WS' && nodeToEdit.security === 'tls');
+      setManualPayload(nodeToEdit.payload ?? '');
     } else {
       setEditingNode(null);
       setCustomTab(tab);
@@ -406,6 +427,12 @@ export function PaoVpnPhonePreview() {
       setManualShortId('');
       setManualAlterId('0');
       setManualVmessSec('auto');
+      setManualSshUser('');
+      setManualSshPass('');
+      setManualProxyHost('');
+      setManualProxyPort('');
+      setManualSshUseTls(false);
+      setManualPayload(DEFAULT_SSH_PAYLOAD);
     }
     setActiveModal('custom');
   };
@@ -534,39 +561,75 @@ export function PaoVpnPhonePreview() {
       setConnectionState('CONNECTING');
       setTotalDown(0);
       setTotalUp(0);
-      appendLog(
-        'CORE',
-        `Initializing Xray ${selectedServer.protocol} -> ${selectedServer.host}:${selectedServer.port}`
-      );
-
       const activeNode = selectedServer;
-      const t1 = window.setTimeout(() => {
-        appendLog(
-          'INFO',
-          `Os.setenv(XRAY_VLESS_ALLOW_INSECURE=true) • ConfigGenerator built ${activeNode.protocol} JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
-        );
-        appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
-      }, 550);
 
-      const t2 = window.setTimeout(() => {
+      if (activeNode.protocol === 'SSH WS') {
+        const proxyTarget = activeNode.proxyHost
+          ? `${activeNode.proxyHost}:${activeNode.proxyPort ?? activeNode.port}`
+          : `${activeNode.host}:${activeNode.port}`;
         appendLog(
-          'INFO',
-          'VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8, addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
+          'CORE',
+          `[1/3] Starting SSH WS + HTTP Payload -> ${activeNode.host}:${activeNode.port} (proxy ${proxyTarget})`
         );
-        setConnectionState('CONNECTED');
-        appendLog(
-          'OK',
-          `Connected to ${activeNode.name} (${activeNode.protocol} :${activeNode.port}) • hev-socks5-tunnel active`
-        );
-      }, 1350);
 
-      timersRef.current.push(t1, t2);
+        const t1 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            `PayloadSocketFactory: VpnService.protect(sock) -> HTTP/1.1 101 Switching Protocols (${activeNode.security === 'tls' ? 'TLS/SNI' : 'HTTP/WS'})`
+          );
+          appendLog(
+            'CORE',
+            `SshWsTunnelManager: JSch authenticated (${activeNode.username || 'root'}) • SOCKS5 listening on 127.0.0.1:10808`
+          );
+        }, 550);
+
+        const t2 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            '[2/3] VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8) -> TProxyService (hev-socks5-tunnel)'
+          );
+          setConnectionState('CONNECTED');
+          appendLog(
+            'OK',
+            `[3/3] Connected to ${activeNode.name} (SSH WS :${activeNode.port}) • hev-socks5-tunnel active`
+          );
+        }, 1350);
+
+        timersRef.current.push(t1, t2);
+      } else {
+        appendLog(
+          'CORE',
+          `Initializing Xray ${activeNode.protocol} -> ${activeNode.host}:${activeNode.port}`
+        );
+
+        const t1 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            `Os.setenv(XRAY_VLESS_ALLOW_INSECURE=true) • ConfigGenerator built ${activeNode.protocol} JSON (SOCKS5 127.0.0.1:10808, net=${activeNode.transport || 'tcp'}, sec=${activeNode.security || 'none'})`
+          );
+          appendLog('CORE', 'AndroidLibXrayLite startLoop(config, 0) listening on 127.0.0.1:10808');
+        }, 550);
+
+        const t2 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            'VpnService.Builder (10.0.0.2/24, DNS 1.1.1.1/8.8.8.8, addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
+          );
+          setConnectionState('CONNECTED');
+          appendLog(
+            'OK',
+            `Connected to ${activeNode.name} (${activeNode.protocol} :${activeNode.port}) • hev-socks5-tunnel active`
+          );
+        }, 1350);
+
+        timersRef.current.push(t1, t2);
+      }
     } else {
       clearPendingTimers();
       setConnectionState('DISCONNECTED');
       setSpeedDown(0);
       setSpeedUp(0);
-      appendLog('WARN', 'Stopped TProxyService & Xray Core, closed TUN fd');
+      appendLog('WARN', 'Stopped TProxyService & local SOCKS5 tunnel, closed TUN fd');
     }
   };
 
@@ -581,6 +644,22 @@ export function PaoVpnPhonePreview() {
     }
   };
 
+  const insertPayloadTag = (tag: string) => {
+    const el = payloadTextareaRef.current;
+    if (!el) {
+      setManualPayload((prev) => prev + tag);
+      return;
+    }
+    const start = el.selectionStart ?? manualPayload.length;
+    const end = el.selectionEnd ?? manualPayload.length;
+    const next = manualPayload.slice(0, start) + tag + manualPayload.slice(end);
+    setManualPayload(next);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + tag.length, start + tag.length);
+    });
+  };
+
   const handleSaveManualNode = () => {
     const cleanHost = manualHost.trim();
     const port = Number(manualPort);
@@ -590,6 +669,56 @@ export function PaoVpnPhonePreview() {
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       setFormError('Port must be between 1 and 65535.');
+      return;
+    }
+
+    if (manualProtocol === 'SSH WS') {
+      const cleanUser = manualSshUser.trim();
+      if (!cleanUser) {
+        setFormError('Please enter SSH Username.');
+        return;
+      }
+      const cleanProxyHost = manualProxyHost.trim() || undefined;
+      let parsedProxyPort: number | undefined;
+      if (manualProxyPort.trim()) {
+        const p = Number(manualProxyPort.trim());
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+          setFormError('HTTP Proxy Port must be between 1 and 65535.');
+          return;
+        }
+        parsedProxyPort = p;
+      }
+      const cleanSni = manualSni.trim() || undefined;
+      const cleanPayload = manualPayload || undefined;
+      const sub = cleanProxyHost
+        ? `SSH WS • :${port} via ${cleanProxyHost}:${parsedProxyPort ?? port}`
+        : `SSH WS • :${port}`;
+
+      const node: ServerNode = {
+        id: editingNode?.id || `custom-${Date.now()}`,
+        name: manualName.trim() || `SSH WS ${cleanHost}:${port}`,
+        countryCode: editingNode?.countryCode || 'sg',
+        countryName: editingNode?.countryName || 'SG',
+        protocol: 'SSH WS',
+        protocolKey: 'ssh',
+        badgeLabel: 'SSH',
+        port,
+        host: cleanHost,
+        username: cleanUser,
+        password: manualSshPass,
+        proxyHost: cleanProxyHost,
+        proxyPort: parsedProxyPort,
+        payload: cleanPayload,
+        sni: cleanSni,
+        transport: manualSshUseTls ? 'ssl' : 'ws',
+        security: manualSshUseTls ? 'tls' : 'none',
+        subtitle: sub,
+        info: sub,
+        pingMs: editingNode?.pingMs ?? 0,
+        isProtected: editingNode?.isProtected ?? false,
+        isCustom: true,
+      };
+      saveCustomNodes([node]);
       return;
     }
 
@@ -729,7 +858,7 @@ export function PaoVpnPhonePreview() {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 truncate">
-              Xray Core • VLESS / VMess / Shadowsocks
+              Xray Core • VLESS / VMess / SS / SSH WS
             </p>
           </div>
         </div>
@@ -1108,7 +1237,7 @@ export function PaoVpnPhonePreview() {
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-slate-50">Select Server Node</h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks
+                  VLESS · VMess · Shadowsocks · SSH WS
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1160,7 +1289,7 @@ export function PaoVpnPhonePreview() {
                   </div>
                   <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
                     {servers.length === 0
-                      ? 'Tap + Add above to paste vless://, vmess://, ss:// links or tap Update in the bottom bar to sync your subscription URL.'
+                      ? 'Tap + Add above to paste vless://, vmess://, ss://, ssh:// links or tap Update in the bottom bar to sync your subscription URL.'
                       : `No servers found for ${protocolFilter}. Switch filter to All.`}
                   </p>
                 </div>
@@ -1169,6 +1298,7 @@ export function PaoVpnPhonePreview() {
                   const isCurrent = selectedServer !== null && node.id === selectedServer.id;
                   const endpointMeta = [
                     node.host,
+                    node.proxyHost ? `Proxy: ${node.proxyHost}:${node.proxyPort ?? node.port}` : null,
                     node.sni ? `SNI: ${node.sni}` : null,
                     node.path ? `Path: ${node.path}` : null,
                   ]
@@ -1291,7 +1421,7 @@ export function PaoVpnPhonePreview() {
                   {editingNode ? 'Edit Server Configuration' : 'Add / Import Server'}
                 </h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks · .pao/.vip/.txt
+                  VLESS · VMess · Shadowsocks · SSH WS · .pao/.vip/.txt
                 </p>
               </div>
               <button
@@ -1345,7 +1475,8 @@ export function PaoVpnPhonePreview() {
                   <p className="text-[11px] text-slate-400 leading-relaxed">
                     Paste <span className="font-mono text-slate-200">vless://</span>,{' '}
                     <span className="font-mono text-slate-200">vmess://</span>,{' '}
-                    <span className="font-mono text-slate-200">ss://</span>, or encrypted{' '}
+                    <span className="font-mono text-slate-200">ss://</span>,{' '}
+                    <span className="font-mono text-slate-200">ssh://</span>, or encrypted{' '}
                     <span className="font-mono text-slate-200">paolock://</span> links.
                   </p>
                   <textarea
@@ -1355,7 +1486,7 @@ export function PaoVpnPhonePreview() {
                       setUriInput(e.target.value);
                       setFormError(null);
                     }}
-                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;paolock://..."
+                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;ssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS&#10;paolock://..."
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
                   />
                   <div className="grid grid-cols-5 gap-2">
@@ -1470,24 +1601,24 @@ export function PaoVpnPhonePreview() {
                       type="text"
                       value={manualHost}
                       onChange={(e) => setManualHost(e.target.value)}
-                      placeholder="Host / IP"
+                      placeholder={manualProtocol === 'SSH WS' ? 'SSH Host / IP' : 'Host / IP'}
                       className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                     />
                     <input
                       type="text"
                       value={manualPort}
                       onChange={(e) => setManualPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                      placeholder="Port"
+                      placeholder={manualProtocol === 'SSH WS' ? 'SSH Port' : 'Port'}
                       className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
                     />
                   </div>
 
                   <div>
                     <div className="text-[10px] font-semibold text-slate-400 mb-1">
-                      Quick Port
+                      {manualProtocol === 'SSH WS' ? 'Quick SSH Port' : 'Quick Port'}
                     </div>
                     <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
-                      {QUICK_PORTS.map((qp) => (
+                      {(manualProtocol === 'SSH WS' ? SSH_QUICK_PORTS : QUICK_PORTS).map((qp) => (
                         <button
                           key={qp}
                           type="button"
@@ -1504,7 +1635,141 @@ export function PaoVpnPhonePreview() {
                     </div>
                   </div>
 
-                  {manualProtocol === 'Shadowsocks' ? (
+                  {manualProtocol === 'SSH WS' ? (
+                    <>
+                      <div className="grid grid-cols-5 gap-2">
+                        <input
+                          type="text"
+                          value={manualSshUser}
+                          onChange={(e) => setManualSshUser(e.target.value)}
+                          placeholder="Username"
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <div className="col-span-3 relative">
+                          <input
+                            type={showSshPass ? 'text' : 'password'}
+                            value={manualSshPass}
+                            onChange={(e) => setManualSshPass(e.target.value)}
+                            placeholder="SSH Password"
+                            className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Toggle SSH Password"
+                            onClick={() => setShowSshPass((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                          >
+                            {showSshPass ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={manualProxyHost}
+                          onChange={(e) => setManualProxyHost(e.target.value)}
+                          placeholder="HTTP Proxy Host (Opt)"
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <input
+                          type="text"
+                          value={manualProxyPort}
+                          onChange={(e) =>
+                            setManualProxyPort(e.target.value.replace(/\D/g, '').slice(0, 5))
+                          }
+                          placeholder="Proxy Port"
+                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Quick Proxy Port
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                          {SSH_QUICK_PORTS.map((qp) => (
+                            <button
+                              key={`proxy-${qp}`}
+                              type="button"
+                              onClick={() => setManualProxyPort(qp)}
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualProxyPort === qp
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00E676]/50'
+                              }`}
+                            >
+                              {qp}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-5 gap-2 items-center">
+                        <input
+                          type="text"
+                          value={manualSni}
+                          onChange={(e) => setManualSni(e.target.value)}
+                          placeholder="SNI / Bug Host"
+                          className="col-span-3 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <div className="col-span-2 flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setManualSshUseTls(false)}
+                            className={`flex-1 py-2 rounded-full text-[10px] font-bold transition-colors ${
+                              !manualSshUseTls
+                                ? 'bg-[#00E676] text-[#0B1015]'
+                                : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                            }`}
+                          >
+                            HTTP/WS
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setManualSshUseTls(true)}
+                            className={`flex-1 py-2 rounded-full text-[10px] font-bold transition-colors ${
+                              manualSshUseTls
+                                ? 'bg-[#00E676] text-[#0B1015]'
+                                : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                            }`}
+                          >
+                            TLS/SNI
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          Custom Payload (HTTP Injector / SocksHttp)
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1.5">
+                          {PAYLOAD_TAGS.map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => insertPayloadTag(tag)}
+                              className="px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00B8D4] hover:text-[#00B8D4] transition-colors"
+                            >
+                              {tag}
+                            </button>
+                          ))}
+                        </div>
+                        <textarea
+                          ref={payloadTextareaRef}
+                          rows={4}
+                          value={manualPayload}
+                          onChange={(e) => setManualPayload(e.target.value)}
+                          placeholder={DEFAULT_SSH_PAYLOAD}
+                          className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
+                    </>
+                  ) : manualProtocol === 'Shadowsocks' ? (
                     <>
                       <div>
                         <div className="text-[10px] font-semibold text-slate-400 mb-1">

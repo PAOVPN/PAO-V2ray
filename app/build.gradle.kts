@@ -93,6 +93,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
 
+    // JSch (mwiede fork) for SSH over WebSocket / Custom HTTP Proxy + Payload tunneling
+    implementation("com.github.mwiede:jsch:0.2.21")
+
     // Kotlin Coroutines for async network fetch, engine supervision & stats
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 

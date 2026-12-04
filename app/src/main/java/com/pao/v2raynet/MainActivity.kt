@@ -164,6 +164,7 @@ import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
 import com.pao.v2raynet.data.ServerRepository
+import com.pao.v2raynet.data.VipImportResult
 import com.pao.v2raynet.data.VpnProtocol
 import com.pao.v2raynet.service.PaoVpnService
 import kotlinx.coroutines.launch
@@ -3988,7 +3989,7 @@ fun ImportVipConfigDialog(
     deviceId: String,
     onCopyDeviceId: () -> Unit,
     onDismiss: () -> Unit,
-    onImported: (ServerRepository.VipImportResult) -> Unit
+    onImported: (VipImportResult) -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current

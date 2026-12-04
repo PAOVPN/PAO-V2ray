@@ -5754,10 +5754,6 @@ fun PaoV2RayApp() {
                     scope.launch { drawerState.close() }
                     showExportVipDialog = true
                 },
-                onCopyGitHubJson = {
-                    scope.launch { drawerState.close() }
-                    copyGitHubUpdateJsonToClipboard()
-                },
                 onCopyDeviceId = {
                     DeviceIdManager.copyDeviceId(context)
                 },
@@ -5904,14 +5900,6 @@ fun PaoV2RayApp() {
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
-
-                DeviceIdQuickCard(
-                    deviceId = deviceId,
-                    isAdminMode = isAdminMode,
-                    onCopyDeviceId = { DeviceIdManager.copyDeviceId(context) }
-                )
-
-                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }
@@ -6082,7 +6070,6 @@ fun PaoNavigationDrawerSheet(
     onImportVip: () -> Unit,
     onAddCustomServer: () -> Unit,
     onExportVip: () -> Unit,
-    onCopyGitHubJson: () -> Unit,
     onCopyDeviceId: () -> Unit,
     onDeveloperLogs: () -> Unit,
     onLockAdminMode: () -> Unit,
@@ -6200,12 +6187,6 @@ fun PaoNavigationDrawerSheet(
                         title = "Export VIP Config",
                         iconTint = AdminGold,
                         onClick = onExportVip
-                    )
-                    DrawerActionRow(
-                        icon = Icons.Rounded.Code,
-                        title = "Copy GitHub Update JSON",
-                        iconTint = AdminGold,
-                        onClick = onCopyGitHubJson
                     )
                 }
 
@@ -7261,93 +7242,6 @@ fun PowerButtonSection(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-    }
-}
-
-@Composable
-fun DeviceIdQuickCard(
-    deviceId: String,
-    isAdminMode: Boolean,
-    onCopyDeviceId: () -> Unit
-) {
-    val accent = if (isAdminMode) AdminGold else NeonGreen
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = CardSurface,
-        border = BorderStroke(1.dp, BorderSubtle)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accent.copy(alpha = 0.12f))
-                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Fingerprint,
-                    contentDescription = "My Device ID",
-                    tint = accent,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "MY DEVICE ID",
-                    color = TextSecondary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = deviceId,
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onCopyDeviceId),
-                shape = RoundedCornerShape(10.dp),
-                color = accent.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, accent.copy(alpha = 0.55f))
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "Copy ID",
-                        tint = accent,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = "Copy ID",
-                        color = accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
     }
 }
 

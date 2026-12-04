@@ -1530,45 +1530,9 @@ export function PaoVpnPhonePreview() {
             {powerCaption}
           </p>
         </div>
-
-        {/* 5. Device ID Card */}
-        <div className="rounded-2xl bg-[#131B24] border border-[#1F2B38] px-3.5 py-2.5 flex items-center justify-between gap-2.5 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
-                isAdminMode
-                  ? 'bg-[#FFB300]/12 border-[#FFB300]/35 text-[#FFB300]'
-                  : 'bg-[#00E676]/12 border-[#00E676]/35 text-[#00E676]'
-              }`}
-            >
-              <Fingerprint className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[9px] font-bold tracking-wider text-slate-400">
-                MY DEVICE ID
-              </div>
-              <div className="text-[14px] font-extrabold font-mono text-slate-50 truncate">
-                {deviceId}
-              </div>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void handleCopyDeviceId()}
-            className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              isAdminMode
-                ? 'bg-[#FFB300]/14 border-[#FFB300]/55 text-[#FFB300] hover:bg-[#FFB300]/22'
-                : 'bg-[#00E676]/14 border-[#00E676]/55 text-[#00E676] hover:bg-[#00E676]/22'
-            }`}
-          >
-            <Copy className="w-3.5 h-3.5" />
-            <span>Copy ID</span>
-          </button>
-        </div>
       </div>
 
-      {/* 6. Bottom 3-Column Stats Row */}
+      {/* 5. Bottom 3-Column Stats Row */}
       <footer className="bg-[#131B24] border-t border-[#1F2B38] px-2 py-2.5 grid grid-cols-3 items-center shrink-0">
         <div className="flex flex-col items-center px-1 border-r border-[#1F2B38]">
           <span className="text-[9px] font-extrabold tracking-wider text-slate-500">
@@ -2957,21 +2921,6 @@ export function PaoVpnPhonePreview() {
                         <Upload className="w-4 h-4" />
                       </div>
                       <span className="text-xs font-semibold text-slate-100">Export VIP Config</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDrawerOpen(false);
-                        void handleCopyGitHubUpdateJson();
-                      }}
-                      className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
-                    >
-                      <div className="w-8 h-8 rounded-lg bg-[#FFB300]/12 text-[#FFB300] flex items-center justify-center">
-                        <Code className="w-4 h-4" />
-                      </div>
-                      <span className="text-xs font-semibold text-slate-100">
-                        Copy GitHub Update JSON
-                      </span>
                     </button>
                   </>
                 )}

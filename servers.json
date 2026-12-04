@@ -1,70 +1,11 @@
 {
   "version": "v1",
-  "announcement": "PAO V2Ray NET VIP Servers Updated • Telegram: @HiInternets",
+  "announcement": "Server Updated",
   "updatedAt": "2026-12-05",
   "servers": [
     {
-      "id": "srv_1",
-      "name": "Dtac Wetv package",
-      "protocol": "VLESS",
-      "uri": "vless://7a0b07a7-55a5-44e3-836a-251d0ff01c82@debugaccess.wetv.vip:80?path=%2Ftikvpn-sv6%2F&security=none&encryption=none&host=d27g7kjkk3cw22.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 45,
-      "limit": 150
-    },
-    {
-      "id": "srv_2",
-      "name": "🇹🇭-StarLink Bypass 1",
-      "protocol": "VLESS",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 32,
-      "limit": 150
-    },
-    {
-      "id": "srv_3",
-      "name": "🇹🇭-StarLink Bypass 2",
-      "protocol": "VMESS",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 28,
-      "limit": 150
-    },
-    {
-      "id": "srv_4",
-      "name": "🇸🇬-Dtac Gaming WS",
-      "protocol": "SSH",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 50,
-      "limit": 150
-    },
-    {
-      "id": "srv_5",
-      "name": "🇸🇬-True / AIS Bypass",
-      "protocol": "SSH",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 19,
-      "limit": 150
-    },
-    {
-      "id": "srv_6",
-      "name": "🇲🇲-SlowDNS Google DNS",
-      "protocol": "SLOWDNS",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 40,
-      "limit": 150
-    },
-    {
-      "id": "srv_7",
-      "name": "🇹🇭-All Sim & WiFi VIP",
-      "protocol": "VLESS",
-      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package",
-      "isLocked": true,
-      "online": 25,
-      "limit": 150
+      "name": "Dtac Wetv 🇹🇭",
+      "config": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package"
     }
   ]
 }

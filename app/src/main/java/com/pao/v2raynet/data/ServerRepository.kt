@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import com.google.gson.Gson
+import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
@@ -12,11 +13,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -30,10 +34,10 @@ enum class VpnProtocol(
     val filterLabel: String
 ) {
     VLESS("vless", "VLESS", "VLESS", "VLESS"),
-    VMESS("vmess", "VMess", "VMess", "VMess"),
+    VMESS("vmess", "VMess", "VMESS", "VMess"),
     SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)"),
     SSH("ssh", "SSH WS", "SSH", "SSH WS"),
-    SLOWDNS("slowdns", "SlowDNS", "DNSTT", "SlowDNS");
+    SLOWDNS("slowdns", "SlowDNS", "SLOWDNS", "SlowDNS");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol? {
@@ -195,6 +199,15 @@ class ServerRepository(context: Context) {
         }
     }
 
+    fun getLastSyncedLabel(): String {
+        val saved = prefs.getString(KEY_LAST_SYNCED_LABEL, null)
+        return if (saved.isNullOrBlank()) "Not synced" else saved
+    }
+
+    fun setLastSyncedLabel(label: String) {
+        prefs.edit().putString(KEY_LAST_SYNCED_LABEL, label.trim()).apply()
+    }
+
     fun getCustomServers(): List<ServerNode> {
         val raw = prefs.getString(KEY_CUSTOM_SERVERS_JSON, null) ?: return emptyList()
         return try {
@@ -270,20 +283,25 @@ class ServerRepository(context: Context) {
                     .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null && it.host.isNotBlank()) }
                     .map { it.copy(isCustom = false) }
                 if (parsed != null && (validRemote.isNotEmpty() || customServers.isNotEmpty())) {
-                    return parsed.copy(servers = customServers + validRemote)
+                    val syncedAt = parsed.updatedAt.ifBlank { getLastSyncedLabel() }
+                    return parsed.copy(
+                        version = parsed.version.ifBlank { DEFAULT_VERSION },
+                        servers = customServers + validRemote,
+                        updatedAt = syncedAt
+                    )
                 }
             } catch (_: Exception) {
             }
         }
         return CachedServerBundle(
-            version = "READY",
+            version = DEFAULT_VERSION,
             announcement = if (customServers.isEmpty()) {
                 DEFAULT_ANNOUNCEMENT
             } else {
-                "${customServers.size} custom server(s) ready • Tap Update to sync subscription"
+                "${customServers.size} custom server(s) ready • Tap Update Servers to sync"
             },
             servers = customServers,
-            updatedAt = ""
+            updatedAt = getLastSyncedLabel()
         )
     }
 
@@ -330,9 +348,16 @@ class ServerRepository(context: Context) {
                         )
                     }
 
-                    prefs.edit().putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(remoteBundle)).apply()
+                    val nowStamp = formatSyncTimestamp()
+                    val effectiveUpdatedAt = remoteBundle.updatedAt.ifBlank { nowStamp }
+                    val storedBundle = remoteBundle.copy(
+                        version = remoteBundle.version.ifBlank { DEFAULT_VERSION },
+                        updatedAt = effectiveUpdatedAt
+                    )
+                    setLastSyncedLabel(effectiveUpdatedAt)
+                    prefs.edit().putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle)).apply()
                     Result.success(
-                        remoteBundle.copy(servers = getCustomServers() + remoteBundle.servers)
+                        storedBundle.copy(servers = getCustomServers() + storedBundle.servers)
                     )
                 }
             } catch (e: Exception) {
@@ -412,6 +437,7 @@ class ServerRepository(context: Context) {
         private const val KEY_CUSTOM_SERVERS_JSON = "custom_servers_json"
         private const val KEY_UPDATE_URL = "server_update_url"
         private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
+        private const val KEY_LAST_SYNCED_LABEL = "last_synced_label"
         private const val PAOLOCK_PREFIX = "paolock://"
         private const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
@@ -420,10 +446,108 @@ class ServerRepository(context: Context) {
         // Default subscription URL placeholder — replace with your own raw JSON, URI list, or Base64 subscription link
         const val DEFAULT_GITHUB_RAW_URL =
             "https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json"
+        const val DEFAULT_VERSION = "v4"
         const val DEFAULT_ANNOUNCEMENT =
-            "No servers loaded • Tap + Add to import or Update to sync"
+            "No servers loaded • Tap Update Servers or Import VIP Config"
 
         private val staticGson = Gson()
+        private val prettyGson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+
+        fun formatSyncTimestamp(date: Date = Date()): String =
+            SimpleDateFormat("MMM dd, HH:mm", Locale.US).format(date)
+
+        fun exportGitHubUpdateJson(
+            servers: List<ServerNode>,
+            announcement: String,
+            version: String = DEFAULT_VERSION
+        ): String {
+            val items = servers.map { node ->
+                val resolvedCode = detectCountryCode(node.name, node.host, node.countryCode)
+                RemoteServerItem(
+                    id = node.id,
+                    name = node.name,
+                    countryCode = resolvedCode,
+                    countryName = resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
+                    protocol = node.protocol.jsonKey,
+                    host = node.host,
+                    port = node.port,
+                    uuid = node.uuid?.takeIf { it.isNotBlank() },
+                    username = node.username?.takeIf { it.isNotBlank() },
+                    password = node.password?.takeIf { it.isNotEmpty() },
+                    proxyHost = node.proxyHost?.takeIf { it.isNotBlank() },
+                    proxyPort = node.proxyPort,
+                    payload = node.payload?.takeIf { it.isNotBlank() },
+                    dnsResolver = node.dnsResolver?.takeIf { it.isNotBlank() },
+                    dnsMode = node.dnsMode?.takeIf { it.isNotBlank() },
+                    nameserver = node.nameserver?.takeIf { it.isNotBlank() },
+                    sni = node.sni?.takeIf { it.isNotBlank() },
+                    wsHost = node.wsHost?.takeIf { it.isNotBlank() },
+                    path = node.path?.takeIf { it.isNotBlank() },
+                    publicKey = node.publicKey?.takeIf { it.isNotBlank() },
+                    transport = node.transport?.takeIf { it.isNotBlank() },
+                    security = node.security?.takeIf { it.isNotBlank() },
+                    flow = node.flow?.takeIf { it.isNotBlank() },
+                    fingerprint = node.fingerprint?.takeIf { it.isNotBlank() },
+                    shortId = node.shortId?.takeIf { it.isNotBlank() },
+                    alpn = node.alpn?.takeIf { it.isNotBlank() },
+                    alterId = node.alterId,
+                    vmessSecurity = node.vmessSecurity?.takeIf { it.isNotBlank() },
+                    encryption = node.encryption?.takeIf { it.isNotBlank() },
+                    cipher = node.cipher?.takeIf { it.isNotBlank() },
+                    allowInsecure = node.allowInsecure,
+                    info = if (node.protocol == VpnProtocol.SLOWDNS) {
+                        "SlowDNS • Protected Config"
+                    } else {
+                        "V2Ray • Protected"
+                    },
+                    pingMs = node.pingMs,
+                    isProtected = node.isProtected
+                )
+            }
+            val payload = RemoteServerResponse(
+                version = version.trim().ifBlank { DEFAULT_VERSION },
+                announcement = announcement.trim().ifBlank { DEFAULT_ANNOUNCEMENT },
+                updatedAt = formatSyncTimestamp(),
+                servers = items
+            )
+            return prettyGson.toJson(payload)
+        }
+
+        suspend fun measureServerLatencyMs(node: ServerNode): Int = withContext(Dispatchers.IO) {
+            val targetHost = when (node.protocol) {
+                VpnProtocol.SLOWDNS -> {
+                    val raw = node.dnsResolver?.trim().orEmpty()
+                    if (raw.startsWith("http", ignoreCase = true)) {
+                        raw.substringAfter("://").substringBefore("/").substringBefore(":")
+                    } else if (raw.startsWith("[")) {
+                        raw.substringAfter("[").substringBefore("]")
+                    } else {
+                        raw.substringBefore(":")
+                    }.ifBlank { node.host }
+                }
+                VpnProtocol.SSH -> node.proxyHost?.takeIf { it.isNotBlank() } ?: node.host
+                else -> node.host
+            }
+            val targetPort = when (node.protocol) {
+                VpnProtocol.SLOWDNS -> extractPortFromResolver(
+                    node.dnsResolver,
+                    node.dnsMode ?: "udp"
+                ).takeIf { node.dnsMode != "udp" } ?: 53
+                VpnProtocol.SSH -> node.proxyPort ?: node.port
+                else -> node.port
+            }.coerceIn(1, 65535)
+
+            if (targetHost.isBlank()) return@withContext 0
+            val start = System.currentTimeMillis()
+            return@withContext try {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress(targetHost, targetPort), 2500)
+                }
+                (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+            } catch (_: Exception) {
+                0
+            }
+        }
 
         fun extractPortFromResolver(resolver: String?, mode: String): Int {
             val clean = resolver?.trim().orEmpty()
@@ -471,14 +595,14 @@ class ServerRepository(context: Context) {
 
                 val mode = SlowDnsTunnelManager.normalizeDnsMode(dnsMode, resolver)
                 val resolvedPort = extractPortFromResolver(resolver, mode)
-                val code = countryCode.ifBlank { inferCountryCode(name, ns) }.lowercase()
+                val code = detectCountryCode(name, ns, countryCode)
                 val defaultSub = "SlowDNS • ${mode.uppercase()} • $resolver"
 
                 return ServerNode(
                     id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
                     name = name.ifBlank { "SlowDNS $ns" },
                     countryCode = code,
-                    countryName = countryName?.takeIf { it.isNotBlank() } ?: code.uppercase(),
+                    countryName = countryName?.takeIf { it.isNotBlank() } ?: code.ifBlank { "UN" }.uppercase(),
                     protocol = VpnProtocol.SLOWDNS,
                     host = ns,
                     port = resolvedPort,
@@ -497,7 +621,7 @@ class ServerRepository(context: Context) {
 
             if (host.isBlank() || port !in 1..65535) return null
 
-            val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
+            val code = detectCountryCode(name, host, countryCode)
             val validPort = port.coerceIn(1, 65535)
             val validProxyPort = proxyPort?.takeIf { it in 1..65535 }
             val cleanProxyHost = proxyHost?.trim()?.takeIf { it.isNotBlank() }
@@ -1395,22 +1519,154 @@ class ServerRepository(context: Context) {
         }
 
         private fun inferCountryCode(name: String, host: String): String {
-            val combined = "$name $host".lowercase()
-            return when {
-                combined.contains("sg") || combined.contains("singapore") -> "sg"
-                combined.contains("th") || combined.contains("thailand") || combined.contains("bkk") -> "th"
-                combined.contains("jp") || combined.contains("japan") || combined.contains("tokyo") -> "jp"
-                combined.contains("id") || combined.contains("indonesia") || combined.contains("jakarta") -> "id"
-                combined.contains("us") || combined.contains("usa") || combined.contains("america") -> "us"
-                combined.contains("kr") || combined.contains("korea") || combined.contains("seoul") -> "kr"
-                combined.contains("uk") || combined.contains("gb") || combined.contains("london") -> "gb"
-                combined.contains("de") || combined.contains("germany") || combined.contains("frankfurt") -> "de"
-                combined.contains("hk") || combined.contains("hongkong") -> "hk"
-                combined.contains("tw") || combined.contains("taiwan") -> "tw"
-                combined.contains("my") || combined.contains("malaysia") -> "my"
-                combined.contains("vn") || combined.contains("vietnam") -> "vn"
-                else -> "sg"
+            return detectCountryCode(name, host, null)
+        }
+
+        fun detectCountryCode(
+            name: String,
+            host: String = "",
+            explicitCode: String? = null
+        ): String {
+            // 1. Detect any Unicode Regional Indicator Flag Emoji in name (e.g. 🇲🇲, 🇹🇭, 🇸🇬, 🇺🇸, 🇯🇵, 🇬🇧)
+            extractFlagEmojiCountryCode(name)?.let { return it }
+
+            // 2. Detect explicit country prefix or known country/city/carrier keyword in name
+            detectCountryFromText(name)?.let { return it }
+
+            // 3. Respect explicit 2-letter ISO code if valid
+            val cleanExplicit = explicitCode?.trim()?.lowercase(Locale.US).orEmpty()
+            if (cleanExplicit.length == 2 && cleanExplicit.all { it in 'a'..'z' }) {
+                return if (cleanExplicit == "uk") "gb" else cleanExplicit
             }
+
+            // 4. Fallback to host inspection (no wrong UK default)
+            detectCountryFromText(host)?.let { return it }
+            return ""
+        }
+
+        private fun extractFlagEmojiCountryCode(text: String): String? {
+            var i = 0
+            while (i < text.length) {
+                val cp1 = text.codePointAt(i)
+                val nextIdx = i + Character.charCount(cp1)
+                if (cp1 in 0x1F1E6..0x1F1FF && nextIdx < text.length) {
+                    val cp2 = text.codePointAt(nextIdx)
+                    if (cp2 in 0x1F1E6..0x1F1FF) {
+                        val c1 = ('a'.code + (cp1 - 0x1F1E6)).toChar()
+                        val c2 = ('a'.code + (cp2 - 0x1F1E6)).toChar()
+                        return "$c1$c2"
+                    }
+                }
+                i = nextIdx
+            }
+            return null
+        }
+
+        private fun detectCountryFromText(text: String): String? {
+            val lower = text.lowercase(Locale.US).trim()
+            if (lower.isBlank()) return null
+
+            // Check multi-character country/city names first
+            val keywordMap = listOf(
+                "myanmar" to "mm",
+                "burma" to "mm",
+                "yangon" to "mm",
+                "mandalay" to "mm",
+                "thailand" to "th",
+                "thai" to "th",
+                "bangkok" to "th",
+                "singapore" to "sg",
+                "united states" to "us",
+                "america" to "us",
+                "los angeles" to "us",
+                "new york" to "us",
+                "japan" to "jp",
+                "tokyo" to "jp",
+                "osaka" to "jp",
+                "united kingdom" to "gb",
+                "britain" to "gb",
+                "england" to "gb",
+                "london" to "gb",
+                "korea" to "kr",
+                "seoul" to "kr",
+                "indonesia" to "id",
+                "jakarta" to "id",
+                "hong kong" to "hk",
+                "hongkong" to "hk",
+                "taiwan" to "tw",
+                "taipei" to "tw",
+                "malaysia" to "my",
+                "vietnam" to "vn",
+                "hanoi" to "vn",
+                "germany" to "de",
+                "frankfurt" to "de",
+                "france" to "fr",
+                "paris" to "fr",
+                "netherlands" to "nl",
+                "amsterdam" to "nl",
+                "india" to "in",
+                "mumbai" to "in",
+                "australia" to "au",
+                "sydney" to "au",
+                "canada" to "ca",
+                "toronto" to "ca",
+                "finland" to "fi",
+                "helsinki" to "fi",
+                "philippines" to "ph",
+                "manila" to "ph",
+                "cambodia" to "kh",
+                "laos" to "la"
+            )
+            for ((keyword, code) in keywordMap) {
+                if (lower.contains(keyword)) return code
+            }
+
+            // Check delimited 2-3 letter tokens (e.g. "MM-DT", "TH 01", "[SG]", "US2", "JP-VIP")
+            val tokens = lower.split(Regex("[^a-z]+")).filter { it.isNotBlank() }
+            val leadingLetters = tokens.firstOrNull()
+            val tokenMap = mapOf(
+                "mm" to "mm", "mmr" to "mm",
+                "th" to "th", "tha" to "th", "bkk" to "th",
+                "sg" to "sg", "sgp" to "sg",
+                "us" to "us", "usa" to "us",
+                "jp" to "jp", "jpn" to "jp",
+                "gb" to "gb", "uk" to "gb", "gbr" to "gb",
+                "kr" to "kr", "kor" to "kr",
+                "id" to "id", "idn" to "id",
+                "hk" to "hk", "hkg" to "hk",
+                "tw" to "tw", "twn" to "tw",
+                "my" to "my", "mys" to "my",
+                "vn" to "vn", "vnm" to "vn",
+                "de" to "de", "deu" to "de",
+                "fr" to "fr", "fra" to "fr",
+                "nl" to "nl", "nld" to "nl",
+                "in" to "in", "ind" to "in",
+                "au" to "au", "aus" to "au",
+                "ca" to "ca", "can" to "ca",
+                "fi" to "fi", "fin" to "fi",
+                "ph" to "ph", "phl" to "ph",
+                "kh" to "kh", "la" to "la"
+            )
+            if (leadingLetters != null && tokenMap.containsKey(leadingLetters)) {
+                return tokenMap[leadingLetters]
+            }
+            for (tok in tokens) {
+                tokenMap[tok]?.let { return it }
+            }
+            return null
+        }
+
+        fun countryCodeToFlagEmoji(countryCode: String?): String {
+            val normalized = when (val c = countryCode?.trim()?.lowercase(Locale.US).orEmpty()) {
+                "uk" -> "gb"
+                else -> c
+            }
+            if (normalized.length != 2 || !normalized.all { it in 'a'..'z' }) {
+                return "🌐"
+            }
+            val first = Character.toChars(0x1F1E6 + (normalized[0].code - 'a'.code))
+            val second = Character.toChars(0x1F1E6 + (normalized[1].code - 'a'.code))
+            return String(first) + String(second)
         }
     }
 }

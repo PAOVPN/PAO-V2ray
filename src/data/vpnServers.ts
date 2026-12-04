@@ -110,8 +110,10 @@ export interface LogEntry {
 export const DEFAULT_UPDATE_URL =
   'https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json';
 
+export const DEFAULT_VERSION = 'v4';
+
 export const DEFAULT_ANNOUNCEMENT =
-  'No servers loaded • Tap + Add to import or Update to sync';
+  'No servers loaded • Tap Update Servers or Import VIP Config';
 
 export const PROTOCOL_FILTERS: Array<{ value: 'All' | VpnProtocol; label: string }> = [
   { value: 'All', label: 'All' },
@@ -127,7 +129,7 @@ export const PROTOCOL_META: Record<
   { protocol: VpnProtocol; badgeLabel: string; filterLabel: string }
 > = {
   vless: { protocol: 'VLESS', badgeLabel: 'VLESS', filterLabel: 'VLESS' },
-  vmess: { protocol: 'VMess', badgeLabel: 'VMess', filterLabel: 'VMess' },
+  vmess: { protocol: 'VMess', badgeLabel: 'VMESS', filterLabel: 'VMess' },
   shadowsocks: {
     protocol: 'Shadowsocks',
     badgeLabel: 'SS',
@@ -140,18 +142,27 @@ export const PROTOCOL_META: Record<
   },
   slowdns: {
     protocol: 'SlowDNS',
-    badgeLabel: 'DNSTT',
+    badgeLabel: 'SLOWDNS',
     filterLabel: 'SlowDNS',
   },
 };
 
 export const EMPTY_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
-  version: 'v1',
-  announcement:
-    'Paste your VLESS / VMess / Shadowsocks / SSH WS / SlowDNS subscription URL in Settings or Update to sync servers',
+  version: DEFAULT_VERSION,
+  announcement: DEFAULT_ANNOUNCEMENT,
   updatedAt: '',
   servers: [],
 };
+
+export function formatSyncTimestamp(date: Date = new Date()): string {
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
 
 function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
   const lower = (rawProto || '').trim().toLowerCase();
@@ -259,14 +270,15 @@ export function mapRemotePayloadToServers(
       const mode = normalizeSlowDnsMode(item.dnsMode || item.mode, resolver);
       const validPort = extractPortFromDnsResolver(resolver, mode);
       const pubKey = (item.publicKey || item.pubkey || item.pbk || '').trim() || undefined;
-      const code = (item.countryCode || inferCountryCode(item.name || '', ns)).toLowerCase();
+      const resolvedName = item.name || `SlowDNS ${ns}`;
+      const code = detectCountryCode(resolvedName, ns, item.countryCode);
       const subtitleText = item.info || `SlowDNS • ${mode.toUpperCase()} • ${resolver}`;
       return [
         {
-          id: item.id || `${isCustom ? 'custom' : key}-${code}-${Date.now()}-${idx}`,
-          name: item.name || `SlowDNS ${ns}`,
+          id: item.id || `${isCustom ? 'custom' : key}-${code || 'un'}-${Date.now()}-${idx}`,
+          name: resolvedName,
           countryCode: code,
-          countryName: item.countryName || code.toUpperCase(),
+          countryName: item.countryName || (code || 'UN').toUpperCase(),
           protocol: meta.protocol,
           protocolKey: key,
           badgeLabel: meta.badgeLabel,
@@ -292,6 +304,8 @@ export function mapRemotePayloadToServers(
     }
 
     const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
+    const resolvedName = item.name || `${meta.badgeLabel} ${item.host}`;
+    const code = detectCountryCode(resolvedName, item.host, item.countryCode);
     const subtitleText =
       item.info ||
       (key === 'ssh' && item.proxyHost
@@ -299,10 +313,10 @@ export function mapRemotePayloadToServers(
         : `${meta.protocol} • :${validPort}`);
     return [
       {
-        id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
-        name: item.name || `${meta.badgeLabel} ${item.host}`,
-        countryCode: (item.countryCode || 'sg').toLowerCase(),
-        countryName: item.countryName || (item.countryCode || 'SG').toUpperCase(),
+        id: item.id || `${isCustom ? 'custom' : key}-${code || 'un'}-${Date.now()}-${idx}`,
+        name: resolvedName,
+        countryCode: code,
+        countryName: item.countryName || (code || 'UN').toUpperCase(),
         protocol: meta.protocol,
         protocolKey: key,
         badgeLabel: meta.badgeLabel,
@@ -594,21 +608,168 @@ export async function importVipConfig(
   };
 }
 
+function extractFlagEmojiCountryCode(text: string): string | null {
+  const cps = Array.from(text).map((ch) => ch.codePointAt(0) ?? 0);
+  for (let i = 0; i < cps.length - 1; i++) {
+    const cp1 = cps[i];
+    const cp2 = cps[i + 1];
+    if (cp1 >= 0x1f1e6 && cp1 <= 0x1f1ff && cp2 >= 0x1f1e6 && cp2 <= 0x1f1ff) {
+      const c1 = String.fromCharCode(97 + (cp1 - 0x1f1e6));
+      const c2 = String.fromCharCode(97 + (cp2 - 0x1f1e6));
+      return `${c1}${c2}`;
+    }
+  }
+  return null;
+}
+
+const COUNTRY_KEYWORD_MAP: Array<[string, string]> = [
+  ['myanmar', 'mm'],
+  ['burma', 'mm'],
+  ['yangon', 'mm'],
+  ['mandalay', 'mm'],
+  ['thailand', 'th'],
+  ['thai', 'th'],
+  ['bangkok', 'th'],
+  ['singapore', 'sg'],
+  ['united states', 'us'],
+  ['america', 'us'],
+  ['los angeles', 'us'],
+  ['new york', 'us'],
+  ['japan', 'jp'],
+  ['tokyo', 'jp'],
+  ['osaka', 'jp'],
+  ['united kingdom', 'gb'],
+  ['britain', 'gb'],
+  ['england', 'gb'],
+  ['london', 'gb'],
+  ['korea', 'kr'],
+  ['seoul', 'kr'],
+  ['indonesia', 'id'],
+  ['jakarta', 'id'],
+  ['hong kong', 'hk'],
+  ['hongkong', 'hk'],
+  ['taiwan', 'tw'],
+  ['taipei', 'tw'],
+  ['malaysia', 'my'],
+  ['vietnam', 'vn'],
+  ['hanoi', 'vn'],
+  ['germany', 'de'],
+  ['frankfurt', 'de'],
+  ['france', 'fr'],
+  ['paris', 'fr'],
+  ['netherlands', 'nl'],
+  ['amsterdam', 'nl'],
+  ['india', 'in'],
+  ['mumbai', 'in'],
+  ['australia', 'au'],
+  ['sydney', 'au'],
+  ['canada', 'ca'],
+  ['toronto', 'ca'],
+  ['finland', 'fi'],
+  ['helsinki', 'fi'],
+  ['philippines', 'ph'],
+  ['manila', 'ph'],
+  ['cambodia', 'kh'],
+  ['laos', 'la'],
+];
+
+const COUNTRY_TOKEN_MAP: Record<string, string> = {
+  mm: 'mm',
+  mmr: 'mm',
+  th: 'th',
+  tha: 'th',
+  bkk: 'th',
+  sg: 'sg',
+  sgp: 'sg',
+  us: 'us',
+  usa: 'us',
+  jp: 'jp',
+  jpn: 'jp',
+  gb: 'gb',
+  uk: 'gb',
+  gbr: 'gb',
+  kr: 'kr',
+  kor: 'kr',
+  id: 'id',
+  idn: 'id',
+  hk: 'hk',
+  hkg: 'hk',
+  tw: 'tw',
+  twn: 'tw',
+  my: 'my',
+  mys: 'my',
+  vn: 'vn',
+  vnm: 'vn',
+  de: 'de',
+  deu: 'de',
+  fr: 'fr',
+  fra: 'fr',
+  nl: 'nl',
+  nld: 'nl',
+  in: 'in',
+  ind: 'in',
+  au: 'au',
+  aus: 'au',
+  ca: 'ca',
+  can: 'ca',
+  fi: 'fi',
+  fin: 'fi',
+  ph: 'ph',
+  phl: 'ph',
+  kh: 'kh',
+  la: 'la',
+};
+
+function detectCountryFromText(text: string): string | null {
+  const lower = text.trim().toLowerCase();
+  if (!lower) return null;
+
+  for (const [kw, code] of COUNTRY_KEYWORD_MAP) {
+    if (lower.includes(kw)) return code;
+  }
+
+  const tokens = lower.split(/[^a-z]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (COUNTRY_TOKEN_MAP[tok]) {
+      return COUNTRY_TOKEN_MAP[tok];
+    }
+  }
+  return null;
+}
+
+export function detectCountryCode(
+  name: string,
+  host = '',
+  explicitCode?: string
+): string {
+  const fromEmoji = extractFlagEmojiCountryCode(name);
+  if (fromEmoji) return fromEmoji;
+
+  const fromName = detectCountryFromText(name);
+  if (fromName) return fromName;
+
+  const cleanExplicit = (explicitCode || '').trim().toLowerCase();
+  if (/^[a-z]{2}$/.test(cleanExplicit)) {
+    return cleanExplicit === 'uk' ? 'gb' : cleanExplicit;
+  }
+
+  return detectCountryFromText(host) || '';
+}
+
+export function countryCodeToFlagEmoji(countryCode?: string): string {
+  const raw = (countryCode || '').trim().toLowerCase();
+  const normalized = raw === 'uk' ? 'gb' : raw;
+  if (!/^[a-z]{2}$/.test(normalized)) {
+    return '🌐';
+  }
+  return String.fromCodePoint(
+    0x1f1e6 + (normalized.charCodeAt(0) - 97),
+    0x1f1e6 + (normalized.charCodeAt(1) - 97)
+  );
+}
+
 function inferCountryCode(name: string, host: string): string {
-  const combined = `${name} ${host}`.toLowerCase();
-  if (combined.includes('sg') || combined.includes('singapore')) return 'sg';
-  if (combined.includes('th') || combined.includes('thailand') || combined.includes('bkk')) return 'th';
-  if (combined.includes('jp') || combined.includes('japan') || combined.includes('tokyo')) return 'jp';
-  if (combined.includes('id') || combined.includes('indonesia') || combined.includes('jakarta')) return 'id';
-  if (combined.includes('us') || combined.includes('usa') || combined.includes('america')) return 'us';
-  if (combined.includes('kr') || combined.includes('korea') || combined.includes('seoul')) return 'kr';
-  if (combined.includes('uk') || combined.includes('gb') || combined.includes('london')) return 'gb';
-  if (combined.includes('de') || combined.includes('germany') || combined.includes('frankfurt')) return 'de';
-  if (combined.includes('hk') || combined.includes('hongkong')) return 'hk';
-  if (combined.includes('tw') || combined.includes('taiwan')) return 'tw';
-  if (combined.includes('my') || combined.includes('malaysia')) return 'my';
-  if (combined.includes('vn') || combined.includes('vietnam')) return 'vn';
-  return 'sg';
+  return detectCountryCode(name, host);
 }
 
 function splitUriParts(raw: string, defaultPort: number) {
@@ -785,7 +946,7 @@ export function parseShareUri(
           countryName: country.toUpperCase(),
           protocol: 'VMess',
           protocolKey: 'vmess',
-          badgeLabel: 'VMess',
+          badgeLabel: 'VMESS',
           port,
           host,
           uuid,
@@ -976,7 +1137,7 @@ export function parseShareUri(
                 countryName: country.toUpperCase(),
                 protocol: 'SlowDNS',
                 protocolKey: 'slowdns',
-                badgeLabel: 'DNSTT',
+                badgeLabel: 'SLOWDNS',
                 port: resolvedPort,
                 host: ns,
                 username: String(obj.user || obj.username || '').trim() || undefined,
@@ -1067,7 +1228,7 @@ export function parseShareUri(
           countryName: country.toUpperCase(),
           protocol: 'SlowDNS',
           protocolKey: 'slowdns',
-          badgeLabel: 'DNSTT',
+          badgeLabel: 'SLOWDNS',
           port: resolvedPort,
           host: ns,
           username,
@@ -1189,10 +1350,66 @@ export function importConfigText(
   };
 }
 
+export function exportGitHubUpdateJson(
+  servers: ServerNode[],
+  announcement: string,
+  version: string = DEFAULT_VERSION
+): string {
+  const payload: RemoteServerConfigPayload = {
+    version: version.trim() || DEFAULT_VERSION,
+    announcement: announcement.trim() || DEFAULT_ANNOUNCEMENT,
+    updatedAt: formatSyncTimestamp(),
+    servers: servers.map((node) => {
+      const code = detectCountryCode(node.name, node.host, node.countryCode);
+      const item: RemoteServerConfigPayload['servers'][number] = {
+        id: node.id,
+        name: node.name,
+        countryCode: code,
+        countryName: (code || 'UN').toUpperCase(),
+        protocol: node.protocolKey,
+        host: node.host,
+        port: node.port,
+      };
+      if (node.uuid) item.uuid = node.uuid;
+      if (node.username) item.username = node.username;
+      if (node.password) item.password = node.password;
+      if (node.proxyHost) item.proxyHost = node.proxyHost;
+      if (node.proxyPort) item.proxyPort = node.proxyPort;
+      if (node.payload) item.payload = node.payload;
+      if (node.dnsResolver) item.dnsResolver = node.dnsResolver;
+      if (node.dnsMode) item.dnsMode = node.dnsMode;
+      if (node.nameserver) item.nameserver = node.nameserver;
+      if (node.sni) item.sni = node.sni;
+      if (node.wsHost) item.wsHost = node.wsHost;
+      if (node.path) item.path = node.path;
+      if (node.publicKey) item.publicKey = node.publicKey;
+      if (node.transport) item.transport = node.transport;
+      if (node.security) item.security = node.security;
+      if (node.flow) item.flow = node.flow;
+      if (node.fingerprint) item.fingerprint = node.fingerprint;
+      if (node.shortId) item.shortId = node.shortId;
+      if (node.alpn) item.alpn = node.alpn;
+      if (node.alterId) item.alterId = node.alterId;
+      if (node.vmessSecurity) item.vmessSecurity = node.vmessSecurity;
+      if (node.encryption) item.encryption = node.encryption;
+      if (node.cipher) item.cipher = node.cipher;
+      if (node.allowInsecure) item.allowInsecure = node.allowInsecure;
+      item.info =
+        node.protocol === 'SlowDNS'
+          ? 'SlowDNS • Protected Config'
+          : 'V2Ray • Protected';
+      item.pingMs = node.pingMs;
+      item.isProtected = node.isProtected;
+      return item;
+    }),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
 export function parseSubscriptionPayload(
   rawBody: string
 ):
-  | { ok: true; version: string; announcement: string; servers: ServerNode[] }
+  | { ok: true; version: string; announcement: string; updatedAt: string; servers: ServerNode[] }
   | { ok: false; error: string } {
   const trimmed = rawBody.trim();
   if (!trimmed) {
@@ -1205,7 +1422,7 @@ export function parseSubscriptionPayload(
       if (Array.isArray(parsed)) {
         const mapped = mapRemotePayloadToServers(
           {
-            version: 'SYNC',
+            version: DEFAULT_VERSION,
             announcement: '',
             updatedAt: '',
             servers: parsed as RemoteServerConfigPayload['servers'],
@@ -1217,8 +1434,9 @@ export function parseSubscriptionPayload(
         }
         return {
           ok: true,
-          version: 'SYNC',
+          version: DEFAULT_VERSION,
           announcement: `Synced ${mapped.length} servers from JSON subscription`,
+          updatedAt: formatSyncTimestamp(),
           servers: mapped,
         };
       }
@@ -1231,9 +1449,10 @@ export function parseSubscriptionPayload(
           }
           return {
             ok: true,
-            version: payload.version || 'SYNC',
+            version: payload.version?.trim() || DEFAULT_VERSION,
             announcement:
-              payload.announcement || `Synced ${mapped.length} servers from subscription`,
+              payload.announcement?.trim() || `Synced ${mapped.length} servers from subscription`,
+            updatedAt: payload.updatedAt?.trim() || formatSyncTimestamp(),
             servers: mapped,
           };
         }
@@ -1249,8 +1468,9 @@ export function parseSubscriptionPayload(
   }
   return {
     ok: true,
-    version: 'SUB',
+    version: DEFAULT_VERSION,
     announcement: `Synced ${imported.nodes.length} servers from subscription feed`,
+    updatedAt: formatSyncTimestamp(),
     servers: imported.nodes,
   };
 }

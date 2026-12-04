@@ -1,6 +1,6 @@
 {
-  "version": "v1",
-  "announcement": "Paste your VLESS / VMess / Shadowsocks / SSH WS / SlowDNS subscription URL in Settings or Update to sync servers",
+  "version": "v4",
+  "announcement": "No servers loaded • Tap Update Servers or Import VIP Config",
   "updatedAt": "",
   "servers": []
 }

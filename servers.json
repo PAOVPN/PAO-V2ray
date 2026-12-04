@@ -5,7 +5,7 @@
   "servers": [
     {
       "name": "Dtac Wetv 🇹🇭",
-      "config": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package"
+      "uri": "vless://41d635d8-ad01-4463-80b6-de7aa6e0fb55@debugaccess.wetv.vip:80?path=%2Fvip&security=none&encryption=none&host=d3ooiryoz325vj.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package"
     }
   ]
 }

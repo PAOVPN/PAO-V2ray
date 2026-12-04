@@ -15,6 +15,9 @@ import okhttp3.Request
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -131,7 +134,26 @@ data class ServerNode(
     val subtitle: String,
     val pingMs: Int = 0,
     val isProtected: Boolean = false,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val expiresAt: String? = null,
+    val adminNote: String? = null,
+    val lockedDeviceId: String? = null
+)
+
+data class VipConfigEnvelope(
+    val format: String = "PAO_VIP_V1",
+    val targetDeviceId: String? = null,
+    val expiresAt: String? = null,
+    val adminNote: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val servers: List<ServerNode> = emptyList()
+)
+
+data class VipImportResult(
+    val servers: List<ServerNode>,
+    val targetDeviceId: String? = null,
+    val expiresAt: String? = null,
+    val adminNote: String? = null
 )
 
 data class CachedServerBundle(
@@ -391,6 +413,8 @@ class ServerRepository(context: Context) {
         private const val KEY_UPDATE_URL = "server_update_url"
         private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
         private const val PAOLOCK_PREFIX = "paolock://"
+        private const val PAOVIP_PREFIX = "PAOVIP1:"
+        private const val PAOVIP_URI_PREFIX = "paovip://"
         private const val LOCK_SECRET_SEED = "PAO-V2RAY-NET-LOCK-V1-2026"
 
         // Default subscription URL placeholder — replace with your own raw JSON, URI list, or Base64 subscription link
@@ -545,6 +569,175 @@ class ServerRepository(context: Context) {
                 Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
             )
             return "$PAOLOCK_PREFIX$encoded"
+        }
+
+        fun exportVipConfig(
+            nodes: List<ServerNode>,
+            targetDeviceId: String? = null,
+            expiresAt: String? = null,
+            adminNote: String? = null
+        ): String {
+            require(nodes.isNotEmpty()) { "Select at least one server to export" }
+            val cleanDevice = targetDeviceId?.trim()?.uppercase()?.ifBlank { null }
+            val cleanExpiry = expiresAt?.trim()?.ifBlank { null }
+            val cleanNote = adminNote?.trim()?.ifBlank { null }
+
+            val sanitizedNodes = nodes.map { node ->
+                node.copy(
+                    isProtected = true,
+                    isCustom = true,
+                    expiresAt = cleanExpiry ?: node.expiresAt,
+                    adminNote = cleanNote ?: node.adminNote,
+                    lockedDeviceId = cleanDevice ?: node.lockedDeviceId
+                )
+            }
+            val envelope = VipConfigEnvelope(
+                format = "PAO_VIP_V1",
+                targetDeviceId = cleanDevice,
+                expiresAt = cleanExpiry,
+                adminNote = cleanNote,
+                createdAt = System.currentTimeMillis(),
+                servers = sanitizedNodes
+            )
+            val json = staticGson.toJson(envelope)
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
+            val encrypted = cipher.doFinal(json.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + encrypted.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
+            return "$PAOVIP_PREFIX${Base64.encodeToString(combined, Base64.NO_WRAP)}"
+        }
+
+        fun importVipConfig(rawContent: String, currentDeviceId: String): Result<VipImportResult> {
+            val trimmed = rawContent.trim()
+            if (trimmed.isBlank()) {
+                return Result.failure(IllegalArgumentException("VIP config file or text is empty"))
+            }
+
+            if (trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true) ||
+                trimmed.startsWith(PAOVIP_URI_PREFIX, ignoreCase = true)
+            ) {
+                return try {
+                    val encodedPayload = when {
+                        trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true) ->
+                            trimmed.substring(PAOVIP_PREFIX.length).trim()
+                        else ->
+                            trimmed.substring(PAOVIP_URI_PREFIX.length).trim()
+                    }
+                    val rawBytes = decodeBase64BytesFlexible(encodedPayload)
+                    if (rawBytes.size <= 12) {
+                        return Result.failure(IllegalArgumentException("Corrupted encrypted VIP config payload"))
+                    }
+                    val iv = rawBytes.copyOfRange(0, 12)
+                    val ciphertext = rawBytes.copyOfRange(12, rawBytes.size)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, lockKeySpec(), GCMParameterSpec(128, iv))
+                    val decryptedJson = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                    val envelope = staticGson.fromJson(decryptedJson, VipConfigEnvelope::class.java)
+                        ?: return Result.failure(IllegalArgumentException("Invalid decrypted VIP config envelope"))
+
+                    val targetId = envelope.targetDeviceId?.trim()?.uppercase()?.ifBlank { null }
+                    if (targetId != null && !targetId.equals(currentDeviceId.trim(), ignoreCase = true)) {
+                        return Result.failure(
+                            IllegalStateException(
+                                "This VIP Config is locked to Device ID $targetId (Your ID: $currentDeviceId)"
+                            )
+                        )
+                    }
+
+                    val expiry = envelope.expiresAt?.trim()?.ifBlank { null }
+                    if (expiry != null && isDateExpired(expiry)) {
+                        return Result.failure(
+                            IllegalStateException("This VIP Config expired on $expiry")
+                        )
+                    }
+
+                    val note = envelope.adminNote?.trim()?.ifBlank { null }
+                    val stamp = System.currentTimeMillis()
+                    val importedServers = envelope.servers
+                        .filter { @Suppress("SENSELESS_COMPARISON") (it.protocol != null) }
+                        .mapIndexed { idx, node ->
+                            node.copy(
+                                id = "vip-$stamp-$idx",
+                                isProtected = true,
+                                isCustom = true,
+                                expiresAt = expiry ?: node.expiresAt,
+                                adminNote = note ?: node.adminNote,
+                                lockedDeviceId = targetId ?: node.lockedDeviceId
+                            )
+                        }
+
+                    if (importedServers.isEmpty()) {
+                        return Result.failure(IllegalArgumentException("VIP Config contains 0 valid servers"))
+                    }
+
+                    Result.success(
+                        VipImportResult(
+                            servers = importedServers,
+                            targetDeviceId = targetId,
+                            expiresAt = expiry,
+                            adminNote = note
+                        )
+                    )
+                } catch (e: IllegalStateException) {
+                    Result.failure(e)
+                } catch (e: Exception) {
+                    Result.failure(
+                        IllegalArgumentException("Failed to decrypt VIP config: ${e.localizedMessage ?: "Invalid format"}")
+                    )
+                }
+            }
+
+            // Fallback: paolock:// or plain JSON/URI inside .pao/.vip file
+            return importConfigText(trimmed, markAsCustom = true, idPrefix = "vip").fold(
+                onSuccess = { nodes ->
+                    nodes.forEach { n ->
+                        val lockId = n.lockedDeviceId?.trim()?.uppercase()?.ifBlank { null }
+                        if (lockId != null && !lockId.equals(currentDeviceId.trim(), ignoreCase = true)) {
+                            return Result.failure(
+                                IllegalStateException(
+                                    "This VIP Config is locked to Device ID $lockId (Your ID: $currentDeviceId)"
+                                )
+                            )
+                        }
+                        val exp = n.expiresAt?.trim()?.ifBlank { null }
+                        if (exp != null && isDateExpired(exp)) {
+                            return Result.failure(
+                                IllegalStateException("This VIP Config expired on $exp")
+                            )
+                        }
+                    }
+                    val protectedNodes = nodes.map { it.copy(isProtected = true, isCustom = true) }
+                    Result.success(VipImportResult(servers = protectedNodes))
+                },
+                onFailure = { err -> Result.failure(err) }
+            )
+        }
+
+        fun isDateExpired(rawDate: String): Boolean {
+            val clean = rawDate.trim()
+            if (clean.isBlank()) return false
+            val formats = listOf("yyyy-MM-dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd")
+            for (pattern in formats) {
+                try {
+                    val sdf = SimpleDateFormat(pattern, Locale.US).apply { isLenient = false }
+                    val parsed = sdf.parse(clean) ?: continue
+                    val cal = Calendar.getInstance().apply {
+                        time = parsed
+                        if (pattern == "yyyy-MM-dd" || pattern == "yyyy/MM/dd") {
+                            set(Calendar.HOUR_OF_DAY, 23)
+                            set(Calendar.MINUTE, 59)
+                            set(Calendar.SECOND, 59)
+                            set(Calendar.MILLISECOND, 999)
+                        }
+                    }
+                    return System.currentTimeMillis() > cal.timeInMillis
+                } catch (_: Exception) {
+                }
+            }
+            return false
         }
 
         private fun decodeLockedConfig(raw: String): Result<ServerNode> {

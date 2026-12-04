@@ -43,6 +43,9 @@ export interface ServerNode {
   info: string;
   isProtected: boolean;
   isCustom?: boolean;
+  expiresAt?: string;
+  adminNote?: string;
+  lockedDeviceId?: string;
 }
 
 export interface RemoteServerConfigPayload {
@@ -360,6 +363,235 @@ export function exportLockedConfig(node: ServerNode): string {
     isCustom: true,
   });
   return `paolock://${encodeBase64UrlUtf8(payload)}`;
+}
+
+const DEVICE_ID_STORAGE_KEY = 'pao_vpn_web_device_id';
+const ADMIN_PASSWORD_SALT = 'PAO-ADMIN-SALT-2026:';
+const ADMIN_PASSWORD_SHA256_HEX =
+  '47a828f287e479a12f1ecbb16e8de607bcc8296db033c0c9d04c9965765d3573';
+const VIP_CRYPTO_SECRET = 'PAO-V2RAY-NET-LOCK-V1-2026';
+const PAOVIP_PREFIX = 'PAOVIP1:';
+
+export function getOrCreateWebDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && /^PAO-[0-9A-F]{4}-[0-9A-F]{4}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(4);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 4; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const hex = Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+      .join('');
+    const formatted = `PAO-${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, formatted);
+    return formatted;
+  } catch {
+    return 'PAO-8F2A-19C4';
+  }
+}
+
+async function sha256Buffer(input: string): Promise<ArrayBuffer> {
+  const data = new TextEncoder().encode(input);
+  return crypto.subtle.digest('SHA-256', data);
+}
+
+export async function verifyAdminPassword(candidate: string): Promise<boolean> {
+  const clean = candidate.trim();
+  if (!clean) return false;
+  const digest = new Uint8Array(await sha256Buffer(`${ADMIN_PASSWORD_SALT}${clean}`));
+  const hex = Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  if (hex.length !== ADMIN_PASSWORD_SHA256_HEX.length) return false;
+  let diff = 0;
+  for (let i = 0; i < hex.length; i++) {
+    diff |= hex.charCodeAt(i) ^ ADMIN_PASSWORD_SHA256_HEX.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function isDateExpired(rawDate?: string): boolean {
+  const clean = (rawDate || '').trim();
+  if (!clean) return false;
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(clean)
+    ? `${clean}T23:59:59.999`
+    : clean.replace(' ', 'T');
+  const parsed = Date.parse(normalized);
+  if (Number.isNaN(parsed)) return false;
+  return Date.now() > parsed;
+}
+
+async function deriveVipAesKey(usage: 'encrypt' | 'decrypt'): Promise<CryptoKey> {
+  const rawKey = await sha256Buffer(VIP_CRYPTO_SECRET);
+  return crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, [usage]);
+}
+
+export interface VipConfigEnvelope {
+  format: string;
+  targetDeviceId?: string;
+  expiresAt?: string;
+  adminNote?: string;
+  createdAt: number;
+  servers: ServerNode[];
+}
+
+export interface VipImportResult {
+  servers: ServerNode[];
+  targetDeviceId?: string;
+  expiresAt?: string;
+  adminNote?: string;
+}
+
+export async function exportVipConfig(
+  nodes: ServerNode[],
+  targetDeviceId?: string,
+  expiresAt?: string,
+  adminNote?: string
+): Promise<string> {
+  if (!nodes.length) {
+    throw new Error('Select at least one server to export');
+  }
+  const cleanDevice = targetDeviceId?.trim().toUpperCase() || undefined;
+  const cleanExpiry = expiresAt?.trim() || undefined;
+  const cleanNote = adminNote?.trim() || undefined;
+
+  const sanitizedServers = nodes.map((node) => ({
+    ...node,
+    isProtected: true,
+    isCustom: true,
+    expiresAt: cleanExpiry || node.expiresAt,
+    adminNote: cleanNote || node.adminNote,
+    lockedDeviceId: cleanDevice || node.lockedDeviceId,
+  }));
+
+  const envelope: VipConfigEnvelope = {
+    format: 'PAO_VIP_V1',
+    targetDeviceId: cleanDevice,
+    expiresAt: cleanExpiry,
+    adminNote: cleanNote,
+    createdAt: Date.now(),
+    servers: sanitizedServers,
+  };
+
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveVipAesKey('encrypt');
+  const encoded = new TextEncoder().encode(JSON.stringify(envelope));
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded)
+  );
+  const combined = new Uint8Array(iv.length + ciphertext.length);
+  combined.set(iv, 0);
+  combined.set(ciphertext, iv.length);
+
+  let bin = '';
+  combined.forEach((b) => {
+    bin += String.fromCharCode(b);
+  });
+  return `${PAOVIP_PREFIX}${btoa(bin)}`;
+}
+
+export async function importVipConfig(
+  rawContent: string,
+  currentDeviceId: string
+): Promise<{ ok: true; result: VipImportResult } | { ok: false; error: string }> {
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'VIP config file or text is empty' };
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('paovip1:') || lower.startsWith('paovip://')) {
+    try {
+      const prefixLen = lower.startsWith('paovip1:') ? 8 : 9;
+      const b64 = trimmed
+        .slice(prefixLen)
+        .trim()
+        .replace(/-/g, '+')
+        .replace(/_/g, '/');
+      const padded = b64.padEnd(b64.length + ((4 - (b64.length % 4)) % 4), '=');
+      const bin = atob(padded);
+      const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+      if (bytes.length <= 12) {
+        return { ok: false, error: 'Corrupted encrypted VIP config payload' };
+      }
+      const iv = bytes.slice(0, 12);
+      const ciphertext = bytes.slice(12);
+      const key = await deriveVipAesKey('decrypt');
+      const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      const envelope = JSON.parse(new TextDecoder().decode(decrypted)) as VipConfigEnvelope;
+
+      const targetId = envelope.targetDeviceId?.trim().toUpperCase() || undefined;
+      if (targetId && targetId !== currentDeviceId.trim().toUpperCase()) {
+        return {
+          ok: false,
+          error: `This VIP Config is locked to Device ID ${targetId} (Your ID: ${currentDeviceId})`,
+        };
+      }
+
+      const expiry = envelope.expiresAt?.trim() || undefined;
+      if (expiry && isDateExpired(expiry)) {
+        return { ok: false, error: `This VIP Config expired on ${expiry}` };
+      }
+
+      const note = envelope.adminNote?.trim() || undefined;
+      const stamp = Date.now();
+      const imported = (envelope.servers || []).map((n, idx) => ({
+        ...n,
+        id: `vip-${stamp}-${idx}`,
+        isProtected: true,
+        isCustom: true,
+        expiresAt: expiry || n.expiresAt,
+        adminNote: note || n.adminNote,
+        lockedDeviceId: targetId || n.lockedDeviceId,
+      }));
+
+      if (!imported.length) {
+        return { ok: false, error: 'VIP Config contains 0 valid servers' };
+      }
+
+      return {
+        ok: true,
+        result: {
+          servers: imported,
+          targetDeviceId: targetId,
+          expiresAt: expiry,
+          adminNote: note,
+        },
+      };
+    } catch {
+      return { ok: false, error: 'Failed to decrypt VIP config (invalid file or key)' };
+    }
+  }
+
+  const fallback = importConfigText(trimmed, true, 'vip');
+  if (!fallback.ok) {
+    return fallback;
+  }
+  for (const n of fallback.nodes) {
+    if (
+      n.lockedDeviceId &&
+      n.lockedDeviceId.trim().toUpperCase() !== currentDeviceId.trim().toUpperCase()
+    ) {
+      return {
+        ok: false,
+        error: `This VIP Config is locked to Device ID ${n.lockedDeviceId}`,
+      };
+    }
+    if (n.expiresAt && isDateExpired(n.expiresAt)) {
+      return { ok: false, error: `This VIP Config expired on ${n.expiresAt}` };
+    }
+  }
+  return {
+    ok: true,
+    result: {
+      servers: fallback.nodes.map((n) => ({ ...n, isProtected: true, isCustom: true })),
+    },
+  };
 }
 
 function inferCountryCode(name: string, host: string): string {

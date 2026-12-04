@@ -2,9 +2,11 @@ package com.pao.v2raynet
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -61,21 +63,29 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
@@ -84,6 +94,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,6 +104,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -103,6 +116,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -122,6 +136,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -142,6 +157,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
@@ -151,15 +167,19 @@ import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VpnProtocol
 import com.pao.v2raynet.service.PaoVpnService
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.pow
 
 private val BgDeep = Color(0xFF0B1015)
+private val DrawerBg = Color(0xFF0D1520)
 private val CardSurface = Color(0xFF131B24)
 private val CardElevated = Color(0xFF18222D)
 private val BorderSubtle = Color(0xFF1F2B38)
 private val NeonGreen = Color(0xFF00E676)
+private val AdminGold = Color(0xFFFFB300)
 private val DisconnectedRed = Color(0xFFFF3B30)
 private val ConnectingYellow = Color(0xFFFFD60A)
 private val CyanBadge = Color(0xFF00B8D4)
@@ -239,6 +259,10 @@ fun PaoV2RayApp() {
 
     val restoredCrash = remember { CrashReporter.restorePendingCrashToLog(context) }
 
+    val deviceId = remember { DeviceIdManager.getDeviceId(context) }
+    var isAdminMode by remember { mutableStateOf(false) }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
     var isLogExpanded by remember { mutableStateOf(restoredCrash) }
     var showServerSheet by remember { mutableStateOf(false) }
     var showCustomServerDialog by remember { mutableStateOf(false) }
@@ -249,16 +273,55 @@ fun PaoV2RayApp() {
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showTelegramDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showAdminUnlockDialog by remember { mutableStateOf(false) }
+    var showImportVipDialog by remember { mutableStateOf(false) }
+    var showExportVipDialog by remember { mutableStateOf(false) }
+    var showDeveloperLogsDialog by remember { mutableStateOf(false) }
+    var adminTapCount by remember { mutableStateOf(0) }
+    var lastAdminTapMs by remember { mutableStateOf(0L) }
 
     var bypassLan by remember { mutableStateOf(true) }
     var muxEnabled by remember { mutableStateOf(false) }
     var wakeLockEnabled by remember { mutableStateOf(true) }
 
+    fun registerSecretAdminTap() {
+        val now = System.currentTimeMillis()
+        val next = if (now - lastAdminTapMs <= 1600L) adminTapCount + 1 else 1
+        lastAdminTapMs = now
+        if (next >= 5) {
+            adminTapCount = 0
+            if (isAdminMode) {
+                Toast.makeText(context, "Admin Mode already unlocked", Toast.LENGTH_SHORT).show()
+            } else {
+                showAdminUnlockDialog = true
+            }
+        } else {
+            adminTapCount = next
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "No browser app found to open link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun startVpnService() {
         val target = selectedServer
         if (target == null) {
-            VpnRuntimeState.appendLog("WARN", "No server selected. Tap + Add or Update first.")
+            VpnRuntimeState.appendLog("WARN", "No server selected. Import a VIP Config or Update first.")
             showServerSheet = true
+            return
+        }
+        val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
+        if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
+            Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
             return
         }
         try {
@@ -278,7 +341,7 @@ fun PaoV2RayApp() {
                 "WARN",
                 "Failed to launch VPN service (${t.javaClass.simpleName}): ${t.message}"
             )
-            isLogExpanded = true
+            if (isAdminMode) isLogExpanded = true
         }
     }
 
@@ -341,9 +404,16 @@ fun PaoV2RayApp() {
     fun toggleVpnConnection() {
         when (tunnelState) {
             TunnelState.DISCONNECTED -> {
-                if (selectedServer == null) {
-                    VpnRuntimeState.appendLog("WARN", "Server list is empty. Tap + Add or Update to add a server.")
+                val target = selectedServer
+                if (target == null) {
+                    VpnRuntimeState.appendLog("WARN", "Server list is empty. Import a VIP Config or tap Update.")
                     showServerSheet = true
+                    return
+                }
+                val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
+                if (expiry != null && ServerRepository.isDateExpired(expiry)) {
+                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
+                    Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
                     return
                 }
                 val prepareIntent = VpnService.prepare(context)
@@ -359,99 +429,170 @@ fun PaoV2RayApp() {
         }
     }
 
-    Scaffold(
-        containerColor = BgDeep,
-        topBar = {
-            TopHeaderBar(
-                onAddCustomServer = {
-                    editingCustomServer = null
-                    customDialogInitialTab = 1
-                    showCustomServerDialog = true
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            PaoNavigationDrawerSheet(
+                isAdminMode = isAdminMode,
+                deviceId = deviceId,
+                onSecretLogoTap = { registerSecretAdminTap() },
+                onSecretVersionTap = { registerSecretAdminTap() },
+                onImportVip = {
+                    scope.launch { drawerState.close() }
+                    showImportVipDialog = true
                 },
-                onImportConfig = {
-                    editingCustomServer = null
-                    customDialogInitialTab = 0
-                    showCustomServerDialog = true
+                onExportVip = {
+                    scope.launch { drawerState.close() }
+                    showExportVipDialog = true
                 },
-                onServerUpdateUrl = { showServerUpdateUrlDialog = true },
-                onSplitTunneling = { showSplitTunnelDialog = true },
-                onSettings = { showSettingsDialog = true }
+                onCopyDeviceId = {
+                    DeviceIdManager.copyDeviceId(context)
+                },
+                onDeveloperLogs = {
+                    scope.launch { drawerState.close() }
+                    showDeveloperLogsDialog = true
+                },
+                onLockAdminMode = {
+                    isAdminMode = false
+                    isLogExpanded = false
+                    scope.launch { drawerState.close() }
+                    Toast.makeText(context, "Admin Mode locked", Toast.LENGTH_SHORT).show()
+                },
+                onSettings = {
+                    scope.launch { drawerState.close() }
+                    showSettingsDialog = true
+                },
+                onCheckUpdates = {
+                    scope.launch { drawerState.close() }
+                    showUpdateDialog = true
+                    performOnlineServerUpdate()
+                },
+                onOpenTelegram = {
+                    scope.launch { drawerState.close() }
+                    openExternalUrl("https://t.me/HiInternets")
+                },
+                onOpenFacebook = {
+                    scope.launch { drawerState.close() }
+                    openExternalUrl("https://www.facebook.com/HiInternets")
+                }
             )
-        },
-        bottomBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(BgDeep)
-                    .navigationBarsPadding()
-            ) {
-                ExpandableConnectionLogBar(
-                    tunnelState = tunnelState,
-                    logs = logs,
-                    expanded = isLogExpanded,
-                    onToggleExpand = { isLogExpanded = !isLogExpanded },
-                    onClearLogs = { VpnRuntimeState.clearLogs() }
+        }
+    ) {
+        Scaffold(
+            containerColor = BgDeep,
+            topBar = {
+                TopHeaderBar(
+                    isAdminMode = isAdminMode,
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onAddCustomServer = {
+                        editingCustomServer = null
+                        customDialogInitialTab = 1
+                        showCustomServerDialog = true
+                    },
+                    onImportConfig = {
+                        editingCustomServer = null
+                        customDialogInitialTab = 0
+                        showCustomServerDialog = true
+                    },
+                    onImportVipConfig = { showImportVipDialog = true },
+                    onServerUpdateUrl = { showServerUpdateUrlDialog = true },
+                    onSplitTunneling = { showSplitTunnelDialog = true },
+                    onSettings = { showSettingsDialog = true }
                 )
-                PaoBottomNavigationBar(
-                    activeTab = activeTab,
-                    isUpdating = isUpdatingServers,
-                    onTabSelected = { tab ->
-                        activeTab = tab
-                        when (tab) {
-                            BottomTab.APP -> Unit
-                            BottomTab.TELEGRAM -> showTelegramDialog = true
-                            BottomTab.UPDATE -> {
-                                showUpdateDialog = true
-                                performOnlineServerUpdate()
+            },
+            bottomBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BgDeep)
+                        .navigationBarsPadding()
+                ) {
+                    ExpandableConnectionLogBar(
+                        tunnelState = tunnelState,
+                        logs = logs,
+                        isAdminMode = isAdminMode,
+                        expanded = isLogExpanded && isAdminMode,
+                        onToggleExpand = {
+                            if (isAdminMode) {
+                                isLogExpanded = !isLogExpanded
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Logs are hidden in User Mode",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onClearLogs = { VpnRuntimeState.clearLogs() }
+                    )
+                    PaoBottomNavigationBar(
+                        activeTab = activeTab,
+                        isUpdating = isUpdatingServers,
+                        onTabSelected = { tab ->
+                            activeTab = tab
+                            when (tab) {
+                                BottomTab.APP -> Unit
+                                BottomTab.TELEGRAM -> showTelegramDialog = true
+                                BottomTab.UPDATE -> {
+                                    showUpdateDialog = true
+                                    performOnlineServerUpdate()
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             }
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(modifier = Modifier.height(8.dp))
-
-            AnnouncementBar(
-                versionBadge = announcementVersion,
-                text = announcementText,
-                isUpdating = isUpdatingServers
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            LiveTrafficAndProtocolCard(
-                totalDownBytes = traffic.totalDownBytes,
-                speedDownBps = traffic.speedDownBps,
-                totalUpBytes = traffic.totalUpBytes,
-                speedUpBps = traffic.speedUpBps,
-                protocolLabel = selectedServer?.let { "${it.protocol.shortBadge} :${it.port}" } ?: "NO NODE"
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            ServerNodeSelectorCard(
-                server = selectedServer,
-                onClick = { showServerSheet = true }
-            )
-
-            Box(
+        ) { innerPadding ->
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                PowerButtonSection(
-                    tunnelState = tunnelState,
-                    onClick = { toggleVpnConnection() }
+                Spacer(modifier = Modifier.height(8.dp))
+
+                AnnouncementBar(
+                    versionBadge = announcementVersion,
+                    text = announcementText,
+                    isUpdating = isUpdatingServers
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                val protocolBadgeLabel = when {
+                    selectedServer == null -> "NO NODE"
+                    !isAdminMode && selectedServer!!.isProtected -> "${selectedServer!!.protocol.shortBadge} VIP"
+                    else -> "${selectedServer!!.protocol.shortBadge} :${selectedServer!!.port}"
+                }
+
+                LiveTrafficAndProtocolCard(
+                    totalDownBytes = traffic.totalDownBytes,
+                    speedDownBps = traffic.speedDownBps,
+                    totalUpBytes = traffic.totalUpBytes,
+                    speedUpBps = traffic.speedUpBps,
+                    protocolLabel = protocolBadgeLabel
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                ServerNodeSelectorCard(
+                    server = selectedServer,
+                    isAdminMode = isAdminMode,
+                    onClick = { showServerSheet = true }
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    PowerButtonSection(
+                        tunnelState = tunnelState,
+                        onClick = { toggleVpnConnection() }
+                    )
+                }
             }
         }
     }
@@ -460,6 +601,7 @@ fun PaoV2RayApp() {
         ServerSelectionBottomSheet(
             servers = servers,
             selectedServer = selectedServer,
+            isAdminMode = isAdminMode,
             onDismiss = { showServerSheet = false },
             onAddServer = {
                 showServerSheet = false
@@ -493,7 +635,11 @@ fun PaoV2RayApp() {
                 showServerSheet = false
                 VpnRuntimeState.appendLog(
                     "INFO",
-                    "Selected node: ${node.name} (${node.protocol.displayName} :${node.port})"
+                    if (!isAdminMode && node.isProtected) {
+                        "Selected protected VIP node: ${node.name}"
+                    } else {
+                        "Selected node: ${node.name} (${node.protocol.displayName} :${node.port})"
+                    }
                 )
                 if (tunnelState != TunnelState.DISCONNECTED) {
                     stopVpnService()
@@ -502,7 +648,7 @@ fun PaoV2RayApp() {
         )
     }
 
-    if (showCustomServerDialog) {
+    if (showCustomServerDialog && isAdminMode) {
         AddImportServerBottomSheet(
             initialTab = customDialogInitialTab,
             editingNode = editingCustomServer,
@@ -534,6 +680,62 @@ fun PaoV2RayApp() {
                     }
                 )
             }
+        )
+    }
+
+    if (showAdminUnlockDialog) {
+        AdminUnlockDialog(
+            onDismiss = { showAdminUnlockDialog = false },
+            onUnlocked = {
+                isAdminMode = true
+                showAdminUnlockDialog = false
+                Toast.makeText(context, "Admin Mode unlocked", Toast.LENGTH_SHORT).show()
+                VpnRuntimeState.appendLog("OK", "Admin Mode unlocked")
+            }
+        )
+    }
+
+    if (showImportVipDialog) {
+        ImportVipConfigDialog(
+            deviceId = deviceId,
+            onCopyDeviceId = { DeviceIdManager.copyDeviceId(context) },
+            onDismiss = { showImportVipDialog = false },
+            onImported = { importResult ->
+                repository.saveCustomServersBatch(importResult.servers)
+                val merged = repository.getMergedServers()
+                servers = merged
+                val firstNode = merged.firstOrNull { it.id == importResult.servers.first().id }
+                    ?: importResult.servers.first()
+                selectedServer = firstNode
+                repository.setSelectedServerId(firstNode.id)
+                showImportVipDialog = false
+                Toast.makeText(
+                    context,
+                    "Imported ${importResult.servers.size} VIP server(s)",
+                    Toast.LENGTH_SHORT
+                ).show()
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Imported ${importResult.servers.size} encrypted VIP config(s)"
+                )
+            }
+        )
+    }
+
+    if (showExportVipDialog && isAdminMode) {
+        ExportVipConfigDialog(
+            servers = servers,
+            selectedServer = selectedServer,
+            currentDeviceId = deviceId,
+            onDismiss = { showExportVipDialog = false }
+        )
+    }
+
+    if (showDeveloperLogsDialog && isAdminMode) {
+        DeveloperLogsDialog(
+            logs = logs,
+            onClear = { VpnRuntimeState.clearLogs() },
+            onDismiss = { showDeveloperLogsDialog = false }
         )
     }
 
@@ -588,16 +790,28 @@ fun PaoV2RayApp() {
             containerColor = CardSurface,
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
-            title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
+            title = { Text("PAO VPN Community", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks, SSH WS & SlowDNS updates.")
+                Text("Join @HiInternets on Telegram for daily VLESS, VMess, Shadowsocks, SSH WS, SlowDNS & VIP Config updates.")
             },
             confirmButton = {
+                Button(
+                    onClick = {
+                        showTelegramDialog = false
+                        activeTab = BottomTab.APP
+                        openExternalUrl("https://t.me/HiInternets")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+                ) {
+                    Text("Open @HiInternets", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
                 TextButton(onClick = {
                     showTelegramDialog = false
                     activeTab = BottomTab.APP
                 }) {
-                    Text("Close", color = NeonGreen)
+                    Text("Close", color = TextSecondary)
                 }
             }
         )
@@ -624,9 +838,295 @@ fun PaoV2RayApp() {
 }
 
 @Composable
+fun PaoNavigationDrawerSheet(
+    isAdminMode: Boolean,
+    deviceId: String,
+    onSecretLogoTap: () -> Unit,
+    onSecretVersionTap: () -> Unit,
+    onImportVip: () -> Unit,
+    onExportVip: () -> Unit,
+    onCopyDeviceId: () -> Unit,
+    onDeveloperLogs: () -> Unit,
+    onLockAdminMode: () -> Unit,
+    onSettings: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenTelegram: () -> Unit,
+    onOpenFacebook: () -> Unit
+) {
+    val accent = if (isAdminMode) AdminGold else NeonGreen
+
+    ModalDrawerSheet(
+        drawerContainerColor = DrawerBg,
+        drawerContentColor = TextPrimary,
+        modifier = Modifier.width(304.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .border(1.2.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onSecretLogoTap),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = "PAO VPN Logo",
+                        tint = accent,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "PAO VPN",
+                            color = TextPrimary,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        if (isAdminMode) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(AdminGold.copy(alpha = 0.18f))
+                                    .border(1.dp, AdminGold.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "ADMIN",
+                                    color = AdminGold,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.7.sp
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Virtual private network",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DrawerSectionLabel("VIP CONFIG & TOOLS")
+
+                DrawerActionRow(
+                    icon = Icons.Rounded.Download,
+                    title = "Import VIP Config",
+                    iconTint = accent,
+                    onClick = onImportVip
+                )
+
+                if (isAdminMode) {
+                    DrawerActionRow(
+                        icon = Icons.Rounded.UploadFile,
+                        title = "Export VIP Config",
+                        iconTint = AdminGold,
+                        onClick = onExportVip
+                    )
+                }
+
+                DrawerActionRow(
+                    icon = Icons.Rounded.Fingerprint,
+                    title = "My Device ID",
+                    iconTint = accent,
+                    badgeText = deviceId,
+                    badgeColor = accent,
+                    onClick = onCopyDeviceId
+                )
+
+                if (isAdminMode) {
+                    DrawerActionRow(
+                        icon = Icons.Rounded.Terminal,
+                        title = "Developer Logs",
+                        iconTint = AdminGold,
+                        onClick = onDeveloperLogs
+                    )
+                    DrawerActionRow(
+                        icon = Icons.Rounded.LockOpen,
+                        title = "Lock Admin Mode",
+                        iconTint = AdminGold,
+                        onClick = onLockAdminMode
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                DrawerSectionLabel("APP & UPDATES")
+
+                DrawerActionRow(
+                    icon = Icons.Rounded.Settings,
+                    title = "Settings",
+                    iconTint = TextSecondary,
+                    onClick = onSettings
+                )
+                DrawerActionRow(
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = "Check Updates",
+                    iconTint = CyanBadge,
+                    onClick = onCheckUpdates
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                DrawerSectionLabel("COMMUNITY & SUPPORT")
+
+                DrawerActionRow(
+                    icon = Icons.AutoMirrored.Rounded.Send,
+                    title = "Telegram",
+                    iconTint = Color(0xFF29B6F6),
+                    badgeText = "@HiInternets",
+                    badgeColor = TextSecondary,
+                    onClick = onOpenTelegram
+                )
+                DrawerActionRow(
+                    icon = Icons.Rounded.Public,
+                    title = "Facebook",
+                    iconTint = Color(0xFF448AFF),
+                    badgeText = "HiInternets",
+                    badgeColor = TextSecondary,
+                    onClick = onOpenFacebook
+                )
+            }
+
+            HorizontalDivider(color = BorderSubtle, thickness = 1.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onSecretVersionTap)
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Version 1.0",
+                    color = if (isAdminMode) AdminGold else TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerSectionLabel(title: String) {
+    Text(
+        text = title,
+        color = TextMuted,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 1.sp,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+    )
+}
+
+@Composable
+private fun DrawerActionRow(
+    icon: ImageVector,
+    title: String,
+    iconTint: Color,
+    badgeText: String? = null,
+    badgeColor: Color = TextSecondary,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(iconTint.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!badgeText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(badgeColor.copy(alpha = 0.12f))
+                        .border(1.dp, badgeColor.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun TopHeaderBar(
+    isAdminMode: Boolean,
+    onOpenDrawer: () -> Unit,
     onAddCustomServer: () -> Unit,
     onImportConfig: () -> Unit,
+    onImportVipConfig: () -> Unit,
     onServerUpdateUrl: () -> Unit,
     onSplitTunneling: () -> Unit,
     onSettings: () -> Unit
@@ -638,7 +1138,7 @@ fun TopHeaderBar(
             .fillMaxWidth()
             .background(BgDeep)
             .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -646,35 +1146,53 @@ fun TopHeaderBar(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
+            IconButton(
+                onClick = onOpenDrawer,
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Menu,
+                    contentDescription = "Open Navigation Drawer",
+                    tint = if (isAdminMode) AdminGold else TextPrimary,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(38.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(NeonGreen.copy(alpha = 0.14f))
-                    .border(1.dp, NeonGreen.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                    .background((if (isAdminMode) AdminGold else NeonGreen).copy(alpha = 0.14f))
+                    .border(
+                        1.dp,
+                        (if (isAdminMode) AdminGold else NeonGreen).copy(alpha = 0.35f),
+                        RoundedCornerShape(12.dp)
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Shield,
                     contentDescription = "PAO V2Ray NET Logo",
-                    tint = NeonGreen,
-                    modifier = Modifier.size(22.dp)
+                    tint = if (isAdminMode) AdminGold else NeonGreen,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(10.dp))
 
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "PAO V2Ray NET",
                         color = TextPrimary,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -689,6 +1207,24 @@ fun TopHeaderBar(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.6.sp
                         )
+                    }
+                    if (isAdminMode) {
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(AdminGold.copy(alpha = 0.18f))
+                                .border(1.dp, AdminGold.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "ADMIN",
+                                color = AdminGold,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
@@ -715,24 +1251,36 @@ fun TopHeaderBar(
                 onDismissRequest = { menuExpanded = false },
                 containerColor = CardElevated
             ) {
+                if (isAdminMode) {
+                    DropdownMenuItem(
+                        text = { Text("Add Custom Server", color = TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Add, contentDescription = null, tint = AdminGold)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onAddCustomServer()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Import URI Config", color = TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = CyanBadge)
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onImportConfig()
+                        }
+                    )
+                }
                 DropdownMenuItem(
-                    text = { Text("Add Custom Server", color = TextPrimary) },
+                    text = { Text("Import VIP Config", color = TextPrimary) },
                     leadingIcon = {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = NeonGreen)
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = NeonGreen)
                     },
                     onClick = {
                         menuExpanded = false
-                        onAddCustomServer()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Import URI Config", color = TextPrimary) },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = CyanBadge)
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onImportConfig()
+                        onImportVipConfig()
                     }
                 )
                 DropdownMenuItem(
@@ -949,6 +1497,7 @@ fun LiveTrafficAndProtocolCard(
 @Composable
 fun ServerNodeSelectorCard(
     server: ServerNode?,
+    isAdminMode: Boolean,
     onClick: () -> Unit
 ) {
     Surface(
@@ -991,7 +1540,7 @@ fun ServerNodeSelectorCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Add,
-                        contentDescription = "Add Server",
+                        contentDescription = "Select Server",
                         tint = CyanBadge,
                         modifier = Modifier.size(22.dp)
                     )
@@ -1029,8 +1578,19 @@ fun ServerNodeSelectorCard(
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
+                val displayedSubtitle = when {
+                    server == null -> "Import VIP Config from menu or Update to sync"
+                    !isAdminMode && server.isProtected -> {
+                        val meta = listOfNotNull(
+                            server.expiresAt?.takeIf { it.isNotBlank() }?.let { "Exp: $it" },
+                            server.adminNote?.takeIf { it.isNotBlank() }
+                        ).joinToString(" • ")
+                        if (meta.isNotBlank()) "Protected VIP Config • $meta" else "Protected VIP Config"
+                    }
+                    else -> server.subtitle
+                }
                 Text(
-                    text = server?.subtitle ?: "Tap + Add to import or Update to sync",
+                    text = displayedSubtitle,
                     color = TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
@@ -1206,6 +1766,7 @@ fun PowerButtonSection(
 fun ExpandableConnectionLogBar(
     tunnelState: TunnelState,
     logs: List<LogEntry>,
+    isAdminMode: Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onClearLogs: () -> Unit
@@ -1220,11 +1781,19 @@ fun ExpandableConnectionLogBar(
         TunnelState.CONNECTING -> "Connecting"
         TunnelState.CONNECTED -> "Connected"
     }
-    val latestLine = logs.lastOrNull()?.let { "[${it.timestamp}] ${it.message}" } ?: "No logs"
+    val latestLine = if (!isAdminMode) {
+        when (tunnelState) {
+            TunnelState.DISCONNECTED -> "Ready • Select a VIP or subscription node"
+            TunnelState.CONNECTING -> "Establishing encrypted VPN tunnel..."
+            TunnelState.CONNECTED -> "Encrypted VPN tunnel active"
+        }
+    } else {
+        logs.lastOrNull()?.let { "[${it.timestamp}] ${it.message}" } ?: "No logs"
+    }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(logs.size, expanded) {
-        if (expanded && logs.isNotEmpty()) {
+    LaunchedEffect(logs.size, expanded, isAdminMode) {
+        if (expanded && isAdminMode && logs.isNotEmpty()) {
             listState.animateScrollToItem(logs.lastIndex)
         }
     }
@@ -1254,7 +1823,11 @@ fun ExpandableConnectionLogBar(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "$statusText • Connection Log (${logs.size})",
+                        text = if (isAdminMode) {
+                            "$statusText • Connection Log (${logs.size})"
+                        } else {
+                            "$statusText • Tunnel Status"
+                        },
                         color = TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1270,7 +1843,7 @@ fun ExpandableConnectionLogBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (expanded) {
+                if (isAdminMode && expanded) {
                     IconButton(
                         onClick = onClearLogs,
                         modifier = Modifier.size(28.dp)
@@ -1283,16 +1856,25 @@ fun ExpandableConnectionLogBar(
                         )
                     }
                 }
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = "Toggle Log View",
-                    tint = TextSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
+                if (isAdminMode) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = "Toggle Log View",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = "Protected Logs",
+                        tint = TextMuted,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
             }
 
             AnimatedVisibility(
-                visible = expanded,
+                visible = expanded && isAdminMode,
                 enter = expandVertically(),
                 exit = shrinkVertically()
             ) {
@@ -1426,6 +2008,7 @@ private fun BottomTabItem(
 fun ServerSelectionBottomSheet(
     servers: List<ServerNode>,
     selectedServer: ServerNode?,
+    isAdminMode: Boolean,
     onDismiss: () -> Unit,
     onAddServer: () -> Unit,
     onEditCustomServer: (ServerNode) -> Unit,
@@ -1470,33 +2053,35 @@ fun ServerSelectionBottomSheet(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                if (isAdminMode) {
+                    Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onAddServer),
-                    shape = RoundedCornerShape(12.dp),
-                    color = NeonGreen.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.55f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onAddServer),
+                        shape = RoundedCornerShape(12.dp),
+                        color = AdminGold.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.55f))
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "Add Custom Server",
-                            tint = NeonGreen,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Add",
-                            color = NeonGreen,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Add Custom Server",
+                                tint = AdminGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Add",
+                                color = AdminGold,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -1547,7 +2132,11 @@ fun ServerSelectionBottomSheet(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = if (servers.isEmpty()) {
-                                "Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL."
+                                if (isAdminMode) {
+                                    "Tap + Add above to create or paste configs, or tap Update in the bottom bar to sync your subscription URL."
+                                } else {
+                                    "Open the side menu to Import VIP Config (.pao / .vip) or tap Update in the bottom bar."
+                                }
                             } else {
                                 "No servers found for ${activeFilter?.displayName}. Switch filter to All."
                             },
@@ -1565,6 +2154,7 @@ fun ServerSelectionBottomSheet(
                 ) {
                     items(filteredServers, key = { it.id }) { node ->
                         val isSelected = selectedServer != null && node.id == selectedServer.id
+                        val shouldMask = !isAdminMode && node.isProtected
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1628,26 +2218,38 @@ fun ServerSelectionBottomSheet(
                                         }
                                     }
                                     Text(
-                                        text = node.subtitle,
+                                        text = if (shouldMask) "Protected VIP Config" else node.subtitle,
                                         color = TextSecondary,
                                         fontSize = 11.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val detailLine = buildString {
-                                        if (node.protocol == VpnProtocol.SLOWDNS) {
-                                            append("DNS: ${node.dnsResolver ?: node.host}")
-                                            append(" (${(node.dnsMode ?: "udp").uppercase()})")
-                                            node.nameserver?.takeIf { it.isNotBlank() }?.let {
-                                                append(" • NS: $it")
+                                    val detailLine = if (shouldMask) {
+                                        buildString {
+                                            append("Locked • End-to-End Encrypted")
+                                            node.expiresAt?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • Exp: $it")
                                             }
-                                        } else {
-                                            append(node.host)
-                                            node.proxyHost?.takeIf { it.isNotBlank() }?.let {
-                                                append(" • Proxy: $it:${node.proxyPort ?: node.port}")
+                                            node.adminNote?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • $it")
                                             }
-                                            node.sni?.let { append(" • SNI: $it") }
-                                            node.path?.let { append(" • Path: $it") }
+                                        }
+                                    } else {
+                                        buildString {
+                                            if (node.protocol == VpnProtocol.SLOWDNS) {
+                                                append("DNS: ${node.dnsResolver ?: node.host}")
+                                                append(" (${(node.dnsMode ?: "udp").uppercase()})")
+                                                node.nameserver?.takeIf { it.isNotBlank() }?.let {
+                                                    append(" • NS: $it")
+                                                }
+                                            } else {
+                                                append(node.host)
+                                                node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                                                    append(" • Proxy: $it:${node.proxyPort ?: node.port}")
+                                                }
+                                                node.sni?.let { append(" • SNI: $it") }
+                                                node.path?.let { append(" • Path: $it") }
+                                            }
                                         }
                                     }
                                     Text(
@@ -1668,7 +2270,11 @@ fun ServerSelectionBottomSheet(
                                             .padding(horizontal = 8.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = "${node.protocol.shortBadge} :${node.port}",
+                                            text = if (shouldMask) {
+                                                "${node.protocol.shortBadge} VIP"
+                                            } else {
+                                                "${node.protocol.shortBadge} :${node.port}"
+                                            },
                                             color = CyanBadge,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1677,7 +2283,7 @@ fun ServerSelectionBottomSheet(
                                     }
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (node.isCustom) {
+                                        if (node.isCustom && isAdminMode) {
                                             val clipboard = LocalClipboardManager.current
                                             IconButton(
                                                 onClick = {
@@ -1721,10 +2327,17 @@ fun ServerSelectionBottomSheet(
                                             }
                                         } else {
                                             Text(
-                                                text = if (node.pingMs > 0) "${node.pingMs} ms" else "SUB",
-                                                color = if (node.pingMs > 0 && node.pingMs < 80) NeonGreen else CyanBadge,
+                                                text = if (node.isProtected) {
+                                                    "VIP"
+                                                } else if (node.pingMs > 0) {
+                                                    "${node.pingMs} ms"
+                                                } else {
+                                                    "SUB"
+                                                },
+                                                color = if (node.isProtected) LockBlue else if (node.pingMs > 0 && node.pingMs < 80) NeonGreen else CyanBadge,
                                                 fontSize = 11.sp,
-                                                fontFamily = FontFamily.Monospace
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold
                                             )
                                         }
                                         if (isSelected) {
@@ -3261,6 +3874,619 @@ fun SettingsDialog(
                 onDismiss()
             }) {
                 Text("Save", color = NeonGreen, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun AdminUnlockDialog(
+    onDismiss: () -> Unit,
+    onUnlocked: () -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DrawerBg,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = AdminGold,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Unlock Admin Mode", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter administrator password to access Export VIP Config, custom server builder, and raw engine logs.",
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        errorMsg = null
+                    },
+                    label = { Text("Admin Password", color = TextSecondary, fontSize = 11.sp) },
+                    visualTransformation = if (showPassword) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = "Toggle Password Visibility",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AdminGold,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg!!,
+                        color = DisconnectedRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (DeviceIdManager.verifyAdminPassword(password.trim())) {
+                        onUnlocked()
+                    } else {
+                        errorMsg = "Incorrect administrator password"
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AdminGold, contentColor = BgDeep)
+            ) {
+                Text("Unlock", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun ImportVipConfigDialog(
+    deviceId: String,
+    onCopyDeviceId: () -> Unit,
+    onDismiss: () -> Unit,
+    onImported: (ServerRepository.VipImportResult) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var rawInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val fileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    .orEmpty()
+            }.onSuccess { text ->
+                rawInput = text.trim()
+                errorMsg = null
+            }.onFailure {
+                errorMsg = "Failed to read selected .pao / .vip file"
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = null,
+                    tint = NeonGreen,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Import VIP Config", fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCopyDeviceId),
+                    shape = RoundedCornerShape(10.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text(
+                                text = "YOUR DEVICE ID (TAP TO COPY)",
+                                color = TextMuted,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = deviceId,
+                                color = NeonGreen,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy Device ID",
+                            tint = NeonGreen,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { fileLauncher.launch(arrayOf("*/*")) },
+                        border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = CyanBadge,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Pick .pao / .vip", color = CyanBadge, fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val clip = clipboard.getText()?.text?.trim().orEmpty()
+                            if (clip.isNotBlank()) {
+                                rawInput = clip
+                                errorMsg = null
+                            }
+                        },
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = null,
+                            tint = TextPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Paste", color = TextPrimary, fontSize = 11.sp)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = rawInput,
+                    onValueChange = {
+                        rawInput = it
+                        errorMsg = null
+                    },
+                    label = { Text("Encrypted VIP Payload (PAOVIP1:... or .pao/.vip content)", color = TextSecondary, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonGreen,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    minLines = 3,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg!!,
+                        color = DisconnectedRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val result = ServerRepository.importVipConfig(rawInput, deviceId)
+                    result.onSuccess { res ->
+                        onImported(res)
+                    }.onFailure { err ->
+                        errorMsg = err.localizedMessage ?: "Failed to decrypt VIP config"
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+            ) {
+                Text("Import VIP", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun ExportVipConfigDialog(
+    servers: List<ServerNode>,
+    selectedServer: ServerNode?,
+    currentDeviceId: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var exportAll by remember { mutableStateOf(false) }
+    var targetDeviceId by remember { mutableStateOf("") }
+    var expiresAt by remember { mutableStateOf("") }
+    var adminNote by remember { mutableStateOf("") }
+    var pendingPayload by remember { mutableStateOf<String?>(null) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun computeFutureDate(days: Int): String {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, days)
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+    }
+
+    fun buildEncryptedPayload(): String? {
+        val nodesToExport = if (exportAll) servers else listOfNotNull(selectedServer ?: servers.firstOrNull())
+        if (nodesToExport.isEmpty()) {
+            errorMsg = "No servers available to export"
+            return null
+        }
+        return runCatching {
+            ServerRepository.exportVipConfig(
+                nodes = nodesToExport,
+                targetDeviceId = targetDeviceId.trim().ifBlank { null },
+                expiresAt = expiresAt.trim().ifBlank { null },
+                adminNote = adminNote.trim().ifBlank { null }
+            )
+        }.onFailure { err ->
+            errorMsg = err.localizedMessage ?: "Failed to encrypt VIP config"
+        }.getOrNull()
+    }
+
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val payload = pendingPayload
+        if (uri != null && !payload.isNullOrBlank()) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { os ->
+                    os.write(payload.toByteArray(Charsets.UTF_8))
+                }
+            }.onSuccess {
+                statusMessage = "Saved AES-256-GCM VIP Config file"
+                errorMsg = null
+                Toast.makeText(context, "VIP Config file saved", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                errorMsg = "Could not write VIP Config file"
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DrawerBg,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    tint = AdminGold,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Export Encrypted VIP Config", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Scope",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChipButton(
+                        label = "Active Node",
+                        selected = !exportAll,
+                        onClick = { exportAll = false }
+                    )
+                    FilterChipButton(
+                        label = "All (${servers.size})",
+                        selected = exportAll,
+                        onClick = { exportAll = true }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = targetDeviceId,
+                    onValueChange = { targetDeviceId = it.uppercase() },
+                    label = { Text("Target Device ID Lock (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                    placeholder = { Text("PAO-XXXX-XXXX (blank = any device)", color = TextMuted, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AdminGold,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChipButton(
+                        label = "Any Device",
+                        selected = targetDeviceId.isBlank(),
+                        onClick = { targetDeviceId = "" }
+                    )
+                    FilterChipButton(
+                        label = "Lock My ID",
+                        selected = targetDeviceId == currentDeviceId,
+                        onClick = { targetDeviceId = currentDeviceId }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = expiresAt,
+                    onValueChange = { expiresAt = it },
+                    label = { Text("Expiration Date (Optional yyyy-MM-dd)", color = TextSecondary, fontSize = 11.sp) },
+                    placeholder = { Text("2026-12-31 (blank = no expiry)", color = TextMuted, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AdminGold,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChipButton(
+                        label = "+7d",
+                        selected = false,
+                        onClick = { expiresAt = computeFutureDate(7) }
+                    )
+                    FilterChipButton(
+                        label = "+30d",
+                        selected = false,
+                        onClick = { expiresAt = computeFutureDate(30) }
+                    )
+                    FilterChipButton(
+                        label = "Never",
+                        selected = expiresAt.isBlank(),
+                        onClick = { expiresAt = "" }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = adminNote,
+                    onValueChange = { adminNote = it },
+                    label = { Text("Admin Note (Optional)", color = TextSecondary, fontSize = 11.sp) },
+                    placeholder = { Text("e.g. VIP 30 Days • @HiInternets", color = TextMuted, fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AdminGold,
+                        unfocusedBorderColor = BorderSubtle,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val encrypted = buildEncryptedPayload() ?: return@OutlinedButton
+                            pendingPayload = encrypted
+                            saveFileLauncher.launch("pao_vip_config.pao")
+                        },
+                        border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.7f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Save .pao", color = AdminGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val encrypted = buildEncryptedPayload() ?: return@OutlinedButton
+                            pendingPayload = encrypted
+                            saveFileLauncher.launch("pao_vip_config.vip")
+                        },
+                        border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.7f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Save .vip", color = AdminGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (!statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = statusMessage!!,
+                        color = NeonGreen,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg!!,
+                        color = DisconnectedRed,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val encrypted = buildEncryptedPayload() ?: return@Button
+                    clipboard.setText(AnnotatedString(encrypted))
+                    statusMessage = "Copied AES-256-GCM VIP Config to clipboard"
+                    errorMsg = null
+                    Toast.makeText(context, "Copied encrypted VIP Config", Toast.LENGTH_SHORT).show()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AdminGold, contentColor = BgDeep)
+            ) {
+                Text("Copy Encrypted", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+fun DeveloperLogsDialog(
+    logs: List<LogEntry>,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DrawerBg,
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Terminal,
+                    contentDescription = null,
+                    tint = AdminGold,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Developer Logs (${logs.size})", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        text = {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 200.dp, max = 360.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFF070B10),
+                border = BorderStroke(1.dp, BorderSubtle)
+            ) {
+                if (logs.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("No core logs captured yet.", color = TextMuted, fontSize = 12.sp)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(logs) { entry ->
+                            val color = when (entry.level) {
+                                "OK" -> NeonGreen
+                                "WARN" -> DisconnectedRed
+                                "CORE", "SLOWDNS" -> CyanBadge
+                                else -> TextSecondary
+                            }
+                            Text(
+                                text = "[${entry.timestamp}] [${entry.level}] ${entry.message}",
+                                color = color,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 14.sp
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onClear) {
+                    Text("Clear", color = DisconnectedRed, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = {
+                        val fullText = logs.joinToString("\n") {
+                            "[${it.timestamp}] [${it.level}] ${it.message}"
+                        }
+                        clipboard.setText(AnnotatedString(fullText))
+                        Toast.makeText(context, "Copied ${logs.size} log lines", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AdminGold, contentColor = BgDeep)
+                ) {
+                    Text("Copy All", fontWeight = FontWeight.ExtraBold)
+                }
             }
         },
         dismissButton = {

@@ -6,14 +6,20 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Copy,
+  Download,
   Eye,
   EyeOff,
+  Fingerprint,
   FolderOpen,
+  Globe,
   LayoutGrid,
   Link2,
   Loader2,
   Lock,
+  LockOpen,
   Megaphone,
+  Menu,
   MoreVertical,
   Pencil,
   Plus,
@@ -24,6 +30,7 @@ import {
   Settings,
   Shield,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -37,12 +44,17 @@ import {
   ServerNode,
   VpnProtocol,
   exportLockedConfig,
+  exportVipConfig,
   extractPortFromDnsResolver,
   formatBytes,
+  getOrCreateWebDeviceId,
   importConfigText,
+  importVipConfig,
+  isDateExpired,
   isSupportedProtocol,
   normalizeSlowDnsMode,
   parseSubscriptionPayload,
+  verifyAdminPassword,
 } from '../data/vpnServers';
 import { CountryFlag } from './CountryFlag';
 
@@ -55,7 +67,11 @@ type ActiveModal =
   | 'split'
   | 'settings'
   | 'telegram'
-  | 'update';
+  | 'update'
+  | 'admin_unlock'
+  | 'import_vip'
+  | 'export_vip'
+  | 'dev_logs';
 
 type CustomSheetTab = 'link_file' | 'manual';
 
@@ -192,9 +208,30 @@ export function PaoVpnPhonePreview() {
   const [logExpanded, setLogExpanded] = useState(false);
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [isAdminMode, setIsAdminMode] = useState(false);
+  const [deviceId] = useState<string>(() => getOrCreateWebDeviceId());
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [protocolFilter, setProtocolFilter] = useState<'All' | VpnProtocol>('All');
   const [activeTab, setActiveTab] = useState<BottomTab>('app');
+
+  // Hidden Admin Mode unlock & VIP Config modal state
+  const [adminTapCount, setAdminTapCount] = useState(0);
+  const [lastAdminTapMs, setLastAdminTapMs] = useState(0);
+  const [adminPasswordInput, setAdminPasswordInput] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
+  const [adminUnlockError, setAdminUnlockError] = useState<string | null>(null);
+
+  const [vipImportInput, setVipImportInput] = useState('');
+  const [vipImportError, setVipImportError] = useState<string | null>(null);
+
+  const [vipExportAll, setVipExportAll] = useState(false);
+  const [vipTargetDeviceId, setVipTargetDeviceId] = useState('');
+  const [vipExpiresAt, setVipExpiresAt] = useState('');
+  const [vipAdminNote, setVipAdminNote] = useState('');
+  const [vipExportStatus, setVipExportStatus] = useState<string | null>(null);
+  const [vipExportError, setVipExportError] = useState<string | null>(null);
 
   // Add / Import / Edit Server 2-tab Bottom Sheet state
   const [customTab, setCustomTab] = useState<CustomSheetTab>('link_file');
@@ -244,9 +281,148 @@ export function PaoVpnPhonePreview() {
   const [wakeLock, setWakeLock] = useState(true);
 
   const timersRef = useRef<number[]>([]);
+  const toastTimerRef = useRef<number | null>(null);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const vipFileInputRef = useRef<HTMLInputElement>(null);
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+    }, 2600);
+  };
+
+  const handleCopyDeviceId = async () => {
+    try {
+      await navigator.clipboard.writeText(deviceId);
+    } catch {
+      // Fallback still displays toast
+    }
+    showToast(`Device ID copied: ${deviceId}`);
+  };
+
+  const handleSecretAdminTap = () => {
+    const now = Date.now();
+    const next = now - lastAdminTapMs <= 1600 ? adminTapCount + 1 : 1;
+    setLastAdminTapMs(now);
+    if (next >= 5) {
+      setAdminTapCount(0);
+      if (isAdminMode) {
+        showToast('Admin Mode is already unlocked');
+      } else {
+        setDrawerOpen(false);
+        setAdminPasswordInput('');
+        setAdminUnlockError(null);
+        setShowAdminPassword(false);
+        setActiveModal('admin_unlock');
+      }
+    } else {
+      setAdminTapCount(next);
+    }
+  };
+
+  const handleUnlockAdminSubmit = async () => {
+    const ok = await verifyAdminPassword(adminPasswordInput);
+    if (ok) {
+      setIsAdminMode(true);
+      setActiveModal(null);
+      setAdminPasswordInput('');
+      setAdminUnlockError(null);
+      showToast('Admin Mode unlocked');
+      appendLog('OK', 'Admin Mode unlocked');
+    } else {
+      setAdminUnlockError('Incorrect administrator password');
+    }
+  };
+
+  const handleVipFileSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setVipImportInput(text.trim());
+      setVipImportError(null);
+    } catch {
+      setVipImportError('Failed to read .pao / .vip file');
+    }
+  };
+
+  const handleImportVipSubmit = async () => {
+    const res = await importVipConfig(vipImportInput, deviceId);
+    if (!res.ok) {
+      setVipImportError(res.error);
+      return;
+    }
+    saveCustomNodes(res.result.servers);
+    setVipImportInput('');
+    setVipImportError(null);
+    showToast(`Imported ${res.result.servers.length} VIP server(s)`);
+    appendLog('OK', `Imported ${res.result.servers.length} encrypted VIP config(s)`);
+  };
+
+  const computeFutureDate = (days: number): string => {
+    const d = new Date(Date.now() + days * 86400000);
+    return d.toISOString().slice(0, 10);
+  };
+
+  const buildVipExportPayload = async (): Promise<string | null> => {
+    const targets = vipExportAll
+      ? servers
+      : selectedServer
+        ? [selectedServer]
+        : servers[0]
+          ? [servers[0]]
+          : [];
+    if (!targets.length) {
+      setVipExportError('No servers available to export');
+      return null;
+    }
+    try {
+      return await exportVipConfig(
+        targets,
+        vipTargetDeviceId.trim() || undefined,
+        vipExpiresAt.trim() || undefined,
+        vipAdminNote.trim() || undefined
+      );
+    } catch (err) {
+      setVipExportError(err instanceof Error ? err.message : 'Failed to encrypt VIP config');
+      return null;
+    }
+  };
+
+  const handleDownloadVipFile = async (ext: 'pao' | 'vip') => {
+    const encrypted = await buildVipExportPayload();
+    if (!encrypted) return;
+    const blob = new Blob([encrypted], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pao_vip_config.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setVipExportError(null);
+    setVipExportStatus(`Exported AES-256-GCM pao_vip_config.${ext}`);
+    showToast(`Saved pao_vip_config.${ext}`);
+  };
+
+  const handleCopyVipPayload = async () => {
+    const encrypted = await buildVipExportPayload();
+    if (!encrypted) return;
+    try {
+      await navigator.clipboard.writeText(encrypted);
+      setVipExportError(null);
+      setVipExportStatus('Copied AES-256-GCM VIP Config to clipboard');
+      showToast('Copied encrypted VIP Config');
+    } catch {
+      setVipExportError('Clipboard write blocked by browser — download .pao or .vip instead');
+    }
+  };
 
   const appendLog = (level: LogEntry['level'], message: string) => {
     setLogs((prev) => [
@@ -572,8 +748,13 @@ export function PaoVpnPhonePreview() {
   const handleTogglePower = () => {
     if (connectionState === 'DISCONNECTED') {
       if (!selectedServer) {
-        appendLog('WARN', 'No server selected. Tap + Add or Update to load servers first.');
+        appendLog('WARN', 'No server selected. Import a VIP Config or tap Update first.');
         setActiveModal('servers');
+        return;
+      }
+      if (selectedServer.expiresAt && isDateExpired(selectedServer.expiresAt)) {
+        appendLog('WARN', `VIP Config expired on ${selectedServer.expiresAt}`);
+        showToast(`VIP Config expired on ${selectedServer.expiresAt}`);
         return;
       }
       clearPendingTimers();
@@ -939,21 +1120,42 @@ export function PaoVpnPhonePreview() {
       </div>
 
       {/* 2. Top Header */}
-      <header className="relative px-4 py-2.5 flex items-center justify-between bg-[#0B1015] shrink-0 z-20">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-[#00E676]/15 border border-[#00E676]/35 flex items-center justify-center shrink-0">
-            <Shield className="w-5 h-5 text-[#00E676]" />
+      <header className="relative px-3.5 py-2.5 flex items-center justify-between bg-[#0B1015] shrink-0 z-20">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            aria-label="Open Navigation Drawer"
+            onClick={() => setDrawerOpen(true)}
+            className={`w-9 h-9 rounded-full flex items-center justify-center hover:bg-[#131B24] transition-colors shrink-0 ${
+              isAdminMode ? 'text-[#FFB300]' : 'text-slate-200'
+            }`}
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+              isAdminMode
+                ? 'bg-[#FFB300]/15 border-[#FFB300]/40'
+                : 'bg-[#00E676]/15 border-[#00E676]/35'
+            }`}
+          >
+            <Shield className={`w-4 h-4 ${isAdminMode ? 'text-[#FFB300]' : 'text-[#00E676]'}`} />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="text-[15px] font-extrabold text-slate-50 tracking-tight truncate">
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-[14px] font-extrabold text-slate-50 tracking-tight truncate">
                 PAO V2Ray NET
               </h1>
-              <span className="px-1.5 py-0.5 rounded-[5px] bg-[#00B8D4]/15 border border-[#00B8D4]/50 text-[#00B8D4] text-[9px] font-bold tracking-wider shrink-0">
+              <span className="px-1.5 py-0.5 rounded-[5px] bg-[#00B8D4]/15 border border-[#00B8D4]/50 text-[#00B8D4] text-[8px] font-bold tracking-wider shrink-0">
                 NO ADS
               </span>
+              {isAdminMode && (
+                <span className="px-1.5 py-0.5 rounded-[5px] bg-[#FFB300]/20 border border-[#FFB300]/70 text-[#FFB300] text-[8px] font-extrabold tracking-wider shrink-0">
+                  ADMIN
+                </span>
+              )}
             </div>
-            <p className="text-[11px] text-slate-400 truncate">
+            <p className="text-[10px] text-slate-400 truncate">
               Xray, SSH WS &amp; SlowDNS • VLESS / VMess / SS / SSH / DNSTT
             </p>
           </div>
@@ -965,7 +1167,7 @@ export function PaoVpnPhonePreview() {
             type="button"
             aria-label="More Options"
             onClick={() => setMenuOpen((o) => !o)}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-slate-200 hover:bg-[#131B24] transition-colors"
+            className="w-9 h-9 rounded-full flex items-center justify-center text-slate-200 hover:bg-[#131B24] transition-colors"
           >
             <MoreVertical className="w-5 h-5" />
           </button>
@@ -973,28 +1175,44 @@ export function PaoVpnPhonePreview() {
           {menuOpen && (
             <>
               <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
-              <div className="absolute right-0 top-11 z-30 w-52 rounded-xl bg-[#18222D] border border-[#1F2B38] shadow-xl py-1.5">
+              <div className="absolute right-0 top-10 z-30 w-52 rounded-xl bg-[#18222D] border border-[#1F2B38] shadow-xl py-1.5">
+                {isAdminMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        openCustomServerModal('manual');
+                      }}
+                      className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs font-medium text-slate-100 hover:bg-[#1F2B38]"
+                    >
+                      <Plus className="w-4 h-4 text-[#FFB300]" />
+                      <span>Add Custom Server</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        openCustomServerModal('link_file');
+                      }}
+                      className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs font-medium text-slate-100 hover:bg-[#1F2B38]"
+                    >
+                      <Upload className="w-4 h-4 text-[#00B8D4]" />
+                      <span>Import URI Config</span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setMenuOpen(false);
-                    openCustomServerModal('manual');
+                    setVipImportError(null);
+                    setActiveModal('import_vip');
                   }}
                   className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs font-medium text-slate-100 hover:bg-[#1F2B38]"
                 >
-                  <Plus className="w-4 h-4 text-[#00E676]" />
-                  <span>Add Custom Server</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    openCustomServerModal('link_file');
-                  }}
-                  className="w-full px-3.5 py-2.5 flex items-center gap-2.5 text-left text-xs font-medium text-slate-100 hover:bg-[#1F2B38]"
-                >
-                  <Upload className="w-4 h-4 text-[#00B8D4]" />
-                  <span>Import Link / File</span>
+                  <Download className="w-4 h-4 text-[#00E676]" />
+                  <span>Import VIP Config</span>
                 </button>
                 <button
                   type="button"
@@ -1093,7 +1311,11 @@ export function PaoVpnPhonePreview() {
           </div>
 
           <div className="px-2.5 py-1.5 rounded-full border border-[#00B8D4] bg-[#00B8D4]/10 text-[#00B8D4] text-[11px] font-bold font-mono whitespace-nowrap shrink-0">
-            {selectedServer ? `${selectedServer.badgeLabel} :${selectedServer.port}` : 'NO NODE'}
+            {!selectedServer
+              ? 'NO NODE'
+              : !isAdminMode && selectedServer.isProtected
+                ? `${selectedServer.badgeLabel} VIP`
+                : `${selectedServer.badgeLabel} :${selectedServer.port}`}
           </div>
         </div>
 
@@ -1126,14 +1348,24 @@ export function PaoVpnPhonePreview() {
               {selectedServer?.isProtected && (
                 <Lock className="w-3.5 h-3.5 text-[#2979FF] shrink-0" />
               )}
-              {selectedServer?.isCustom && (
+              {selectedServer?.isCustom && isAdminMode && (
                 <span className="text-[10px] font-bold text-[#00E676] shrink-0">
                   · Custom
                 </span>
               )}
             </div>
             <div className="text-xs text-slate-400 truncate mt-0.5">
-              {selectedServer?.subtitle || 'Tap + Add to import or Update to sync'}
+              {!selectedServer
+                ? 'Import VIP Config from menu or Update to sync'
+                : !isAdminMode && selectedServer.isProtected
+                  ? [
+                      'Protected VIP Config',
+                      selectedServer.expiresAt ? `Exp: ${selectedServer.expiresAt}` : null,
+                      selectedServer.adminNote || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' • ')
+                  : selectedServer.subtitle}
             </div>
           </div>
 
@@ -1202,7 +1434,13 @@ export function PaoVpnPhonePreview() {
           <div className="flex items-center">
             <button
               type="button"
-              onClick={() => setLogExpanded((v) => !v)}
+              onClick={() => {
+                if (isAdminMode) {
+                  setLogExpanded((v) => !v);
+                } else {
+                  showToast('Logs are hidden in User Mode');
+                }
+              }}
               className="flex-1 px-3 py-2.5 flex items-center gap-2.5 text-left min-w-0 hover:bg-[#18222D]/60 transition-colors"
             >
               <span
@@ -1211,20 +1449,32 @@ export function PaoVpnPhonePreview() {
               />
               <div className="flex-1 min-w-0">
                 <div className="text-xs font-semibold text-slate-100 truncate">
-                  {logStatusWord} • Connection Log ({logs.length})
+                  {isAdminMode
+                    ? `${logStatusWord} • Connection Log (${logs.length})`
+                    : `${logStatusWord} • Tunnel Status`}
                 </div>
                 <div className="text-[10px] font-mono text-slate-400 truncate">
-                  [{latestLog.timestamp}] {latestLog.message}
+                  {isAdminMode
+                    ? `[${latestLog.timestamp}] ${latestLog.message}`
+                    : connectionState === 'CONNECTED'
+                      ? 'Encrypted VPN tunnel active'
+                      : connectionState === 'CONNECTING'
+                        ? 'Establishing encrypted VPN tunnel...'
+                        : 'Ready • Select a VIP or subscription node'}
                 </div>
               </div>
-              {logExpanded ? (
-                <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+              {isAdminMode ? (
+                logExpanded ? (
+                  <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                ) : (
+                  <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+                )
               ) : (
-                <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+                <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               )}
             </button>
 
-            {logExpanded && (
+            {isAdminMode && logExpanded && (
               <button
                 type="button"
                 aria-label="Clear Logs"
@@ -1245,7 +1495,7 @@ export function PaoVpnPhonePreview() {
             )}
           </div>
 
-          {logExpanded && (
+          {isAdminMode && logExpanded && (
             <div
               ref={logContainerRef}
               className="border-t border-[#1F2B38] bg-[#080C10] px-3 py-2 max-h-36 overflow-y-auto dark-scroll space-y-1 font-mono text-[10px]"
@@ -1337,15 +1587,17 @@ export function PaoVpnPhonePreview() {
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  aria-label="Add Custom Server"
-                  onClick={() => openCustomServerModal('link_file')}
-                  className="h-8 px-2.5 rounded-full bg-[#00E676]/15 border border-[#00E676]/60 flex items-center gap-1 text-[#00E676] text-xs font-bold hover:bg-[#00E676]/25 whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add</span>
-                </button>
+                {isAdminMode && (
+                  <button
+                    type="button"
+                    aria-label="Add Custom Server"
+                    onClick={() => openCustomServerModal('link_file')}
+                    className="h-8 px-2.5 rounded-full bg-[#FFB300]/15 border border-[#FFB300]/60 flex items-center gap-1 text-[#FFB300] text-xs font-bold hover:bg-[#FFB300]/25 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label="Close Server Selector"
@@ -1385,15 +1637,25 @@ export function PaoVpnPhonePreview() {
                   </div>
                   <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
                     {servers.length === 0
-                      ? 'Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL.'
+                      ? isAdminMode
+                        ? 'Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL.'
+                        : 'Open the side menu to Import VIP Config (.pao / .vip) or tap Update in the bottom bar to sync servers.'
                       : `No servers found for ${protocolFilter}. Switch filter to All.`}
                   </p>
                 </div>
               ) : (
                 filteredServers.map((node) => {
                   const isCurrent = selectedServer !== null && node.id === selectedServer.id;
-                  const endpointMeta =
-                    node.protocol === 'SlowDNS'
+                  const shouldMask = !isAdminMode && node.isProtected;
+                  const endpointMeta = shouldMask
+                    ? [
+                        'Locked • End-to-End Encrypted',
+                        node.expiresAt ? `Exp: ${node.expiresAt}` : null,
+                        node.adminNote || null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : node.protocol === 'SlowDNS'
                       ? [
                           `DNS: ${node.dnsResolver || node.host} (${(node.dnsMode || 'udp').toUpperCase()})`,
                           node.nameserver ? `NS: ${node.nameserver}` : null,
@@ -1438,14 +1700,14 @@ export function PaoVpnPhonePreview() {
                           {node.isProtected && (
                             <Lock className="w-3 h-3 text-[#2979FF] shrink-0" />
                           )}
-                          {node.isCustom && (
+                          {node.isCustom && isAdminMode && (
                             <span className="text-[10px] font-bold text-[#00E676] shrink-0">
                               · Custom
                             </span>
                           )}
                         </div>
                         <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                          {node.subtitle}
+                          {shouldMask ? 'Protected VIP Config' : node.subtitle}
                         </div>
                         <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
                           {endpointMeta}
@@ -1454,10 +1716,12 @@ export function PaoVpnPhonePreview() {
 
                       <div className="flex flex-col items-end shrink-0">
                         <span className="px-2 py-0.5 rounded-full border border-[#00B8D4]/70 text-[#00B8D4] text-[10px] font-bold font-mono">
-                          {node.badgeLabel} :{node.port}
+                          {shouldMask
+                            ? `${node.badgeLabel} VIP`
+                            : `${node.badgeLabel} :${node.port}`}
                         </span>
                         <div className="mt-1 flex items-center gap-1.5">
-                          {node.isCustom ? (
+                          {node.isCustom && isAdminMode ? (
                             <>
                               <button
                                 type="button"
@@ -1494,8 +1758,12 @@ export function PaoVpnPhonePreview() {
                               </button>
                             </>
                           ) : (
-                            <span className="text-[11px] font-mono tabular-nums text-[#00B8D4]">
-                              {node.pingMs > 0 ? `${node.pingMs} ms` : 'SUB'}
+                            <span
+                              className={`text-[11px] font-mono tabular-nums font-bold ${
+                                node.isProtected ? 'text-[#2979FF]' : 'text-[#00B8D4]'
+                              }`}
+                            >
+                              {node.isProtected ? 'VIP' : node.pingMs > 0 ? `${node.pingMs} ms` : 'SUB'}
                             </span>
                           )}
                           {isCurrent && (
@@ -1512,8 +1780,8 @@ export function PaoVpnPhonePreview() {
         </div>
       )}
 
-      {/* 2-Tab Add / Import Server BottomSheet */}
-      {activeModal === 'custom' && (
+      {/* 2-Tab Add / Import Server BottomSheet (Admin Only) */}
+      {activeModal === 'custom' && isAdminMode && (
         <div className="absolute inset-0 z-40 bg-black/75 backdrop-blur-[2px] flex flex-col justify-end">
           <div className="flex-1" onClick={() => setActiveModal(null)} />
           <div className="rounded-t-3xl bg-[#0B1015] border-t border-[#1F2B38] px-4 pt-3 pb-5 max-h-[88%] flex flex-col">
@@ -2361,21 +2629,412 @@ export function PaoVpnPhonePreview() {
 
             {activeModal === 'telegram' && (
               <>
-                <h3 className="text-sm font-bold text-slate-50">
-                  PAO V2Ray NET Telegram
-                </h3>
+                <h3 className="text-sm font-bold text-slate-50">PAO VPN Community</h3>
                 <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                  Official channel @paov2raynet shares daily VLESS, VMess, Shadowsocks, SSH WS
-                  &amp; SlowDNS configs with zero ads.
+                  Join <span className="font-mono text-[#00E676]">@HiInternets</span> on Telegram
+                  for daily VLESS, VMess, Shadowsocks, SSH WS, SlowDNS &amp; encrypted VIP Config
+                  updates.
                 </p>
-                <div className="mt-4 flex justify-end">
+                <div className="mt-4 flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => {
                       setActiveModal(null);
                       setActiveTab('app');
                     }}
-                    className="px-4 py-1.5 rounded-lg text-xs font-bold text-[#00E676]"
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
+                  >
+                    Close
+                  </button>
+                  <a
+                    href="https://t.me/HiInternets"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      setActiveModal(null);
+                      setActiveTab('app');
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#00E676] text-[#0B1015]"
+                  >
+                    Open @HiInternets
+                  </a>
+                </div>
+              </>
+            )}
+
+            {activeModal === 'admin_unlock' && (
+              <>
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-[#FFB300]" />
+                  <h3 className="text-sm font-extrabold text-slate-50">Unlock Admin Mode</h3>
+                </div>
+                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                  Enter administrator password to unlock Export VIP Config, custom server builder,
+                  and raw developer logs.
+                </p>
+                <div className="relative mt-3">
+                  <input
+                    type={showAdminPassword ? 'text' : 'password'}
+                    value={adminPasswordInput}
+                    onChange={(e) => {
+                      setAdminPasswordInput(e.target.value);
+                      setAdminUnlockError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleUnlockAdminSubmit();
+                    }}
+                    placeholder="Administrator Password"
+                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none pl-3 pr-9 py-2 text-xs font-mono text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Toggle Admin Password"
+                    onClick={() => setShowAdminPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  >
+                    {showAdminPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+                {adminUnlockError && (
+                  <div className="mt-2 text-[11px] font-semibold text-[#FF3B30]">
+                    {adminUnlockError}
+                  </div>
+                )}
+                <div className="mt-4 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleUnlockAdminSubmit()}
+                    className="px-4 py-1.5 rounded-lg text-xs font-extrabold bg-[#FFB300] text-[#0B1015]"
+                  >
+                    Unlock
+                  </button>
+                </div>
+              </>
+            )}
+
+            {activeModal === 'import_vip' && (
+              <>
+                <div className="flex items-center gap-2">
+                  <Download className="w-4 h-4 text-[#00E676]" />
+                  <h3 className="text-sm font-bold text-slate-50">Import VIP Config</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDeviceId()}
+                  className="mt-2.5 w-full rounded-xl bg-[#0B1015] border border-[#00E676]/35 px-3 py-2 flex items-center justify-between text-left"
+                >
+                  <div>
+                    <div className="text-[9px] font-bold text-slate-400">
+                      YOUR DEVICE ID (TAP TO COPY)
+                    </div>
+                    <div className="text-xs font-extrabold font-mono text-[#00E676]">
+                      {deviceId}
+                    </div>
+                  </div>
+                  <Copy className="w-4 h-4 text-[#00E676]" />
+                </button>
+                <input
+                  ref={vipFileInputRef}
+                  type="file"
+                  accept=".pao,.vip,.txt"
+                  onChange={handleVipFileSelected}
+                  className="hidden"
+                />
+                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => vipFileInputRef.current?.click()}
+                    className="py-1.5 rounded-lg border border-[#00B8D4]/60 bg-[#0B1015] text-[11px] font-semibold text-[#00B8D4] flex items-center justify-center gap-1.5"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Pick .pao / .vip</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const text = (await navigator.clipboard.readText()).trim();
+                        if (text) {
+                          setVipImportInput(text);
+                          setVipImportError(null);
+                        }
+                      } catch {
+                        setVipImportError('Clipboard read blocked — paste directly below');
+                      }
+                    }}
+                    className="py-1.5 rounded-lg border border-[#1F2B38] bg-[#0B1015] text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span>Paste</span>
+                  </button>
+                </div>
+                <textarea
+                  rows={4}
+                  value={vipImportInput}
+                  onChange={(e) => {
+                    setVipImportInput(e.target.value);
+                    setVipImportError(null);
+                  }}
+                  placeholder="PAOVIP1:... or .pao / .vip file payload"
+                  className="mt-2.5 w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
+                />
+                {vipImportError && (
+                  <div className="mt-1.5 text-[11px] font-semibold text-[#FF3B30]">
+                    {vipImportError}
+                  </div>
+                )}
+                <div className="mt-3 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportVipSubmit()}
+                    className="px-4 py-1.5 rounded-lg text-xs font-extrabold bg-[#00E676] text-[#0B1015]"
+                  >
+                    Import VIP
+                  </button>
+                </div>
+              </>
+            )}
+
+            {activeModal === 'export_vip' && isAdminMode && (
+              <div className="overflow-y-auto dark-scroll pr-0.5 space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-[#FFB300]" />
+                  <h3 className="text-sm font-extrabold text-slate-50">
+                    Export Encrypted VIP Config
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setVipExportAll(false)}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold ${
+                      !vipExportAll
+                        ? 'bg-[#FFB300] text-[#0B1015]'
+                        : 'bg-[#0B1015] text-slate-400 border border-[#1F2B38]'
+                    }`}
+                  >
+                    Active Node
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVipExportAll(true)}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold ${
+                      vipExportAll
+                        ? 'bg-[#FFB300] text-[#0B1015]'
+                        : 'bg-[#0B1015] text-slate-400 border border-[#1F2B38]'
+                    }`}
+                  >
+                    All ({servers.length})
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
+                    Target Device ID Lock (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={vipTargetDeviceId}
+                    onChange={(e) => setVipTargetDeviceId(e.target.value.toUpperCase())}
+                    placeholder="PAO-XXXX-XXXX (blank = any device)"
+                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] font-mono text-slate-100"
+                  />
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setVipTargetDeviceId('')}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
+                    >
+                      Any Device
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVipTargetDeviceId(deviceId)}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#FFB300]/50 text-[#FFB300]"
+                    >
+                      Lock My ID
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
+                    Expiration Date (Optional yyyy-MM-dd)
+                  </label>
+                  <input
+                    type="text"
+                    value={vipExpiresAt}
+                    onChange={(e) => setVipExpiresAt(e.target.value)}
+                    placeholder="2026-12-31 (blank = never)"
+                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] font-mono text-slate-100"
+                  />
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setVipExpiresAt(computeFutureDate(7))}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
+                    >
+                      +7d
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVipExpiresAt(computeFutureDate(30))}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
+                    >
+                      +30d
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVipExpiresAt('')}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
+                    >
+                      Never
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
+                    Admin Note (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={vipAdminNote}
+                    onChange={(e) => setVipAdminNote(e.target.value)}
+                    placeholder="e.g. VIP 30 Days • @HiInternets"
+                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] text-slate-100"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadVipFile('pao')}
+                    className="py-1.5 rounded-lg border border-[#FFB300]/60 bg-[#0B1015] text-[11px] font-bold text-[#FFB300]"
+                  >
+                    Save .pao
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadVipFile('vip')}
+                    className="py-1.5 rounded-lg border border-[#FFB300]/60 bg-[#0B1015] text-[11px] font-bold text-[#FFB300]"
+                  >
+                    Save .vip
+                  </button>
+                </div>
+
+                {vipExportStatus && (
+                  <div className="text-[11px] font-semibold text-[#00E676]">
+                    {vipExportStatus}
+                  </div>
+                )}
+                {vipExportError && (
+                  <div className="text-[11px] font-semibold text-[#FF3B30]">
+                    {vipExportError}
+                  </div>
+                )}
+
+                <div className="pt-1 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyVipPayload()}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold bg-[#FFB300] text-[#0B1015]"
+                  >
+                    Copy Encrypted
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activeModal === 'dev_logs' && isAdminMode && (
+              <>
+                <div className="flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-[#FFB300]" />
+                  <h3 className="text-sm font-extrabold text-slate-50">
+                    Developer Logs ({logs.length})
+                  </h3>
+                </div>
+                <div className="mt-2.5 rounded-xl bg-[#070B10] border border-[#1F2B38] p-2.5 max-h-64 overflow-y-auto dark-scroll space-y-1 font-mono text-[10px]">
+                  {logs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className={
+                        entry.level === 'OK'
+                          ? 'text-[#00E676]'
+                          : entry.level === 'WARN'
+                            ? 'text-[#FF3B30]'
+                            : entry.level === 'CORE' || entry.level === 'SLOWDNS'
+                              ? 'text-[#00B8D4]'
+                              : 'text-slate-400'
+                      }
+                    >
+                      [{entry.timestamp}] [{entry.level}] {entry.message}
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-3 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLogs([
+                        {
+                          id: `clr-${Date.now()}`,
+                          timestamp: nowTime(),
+                          level: 'INFO',
+                          message: 'Log buffer cleared',
+                        },
+                      ])
+                    }
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold text-[#FF3B30]"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const raw = logs
+                        .map((l) => `[${l.timestamp}] [${l.level}] ${l.message}`)
+                        .join('\n');
+                      try {
+                        await navigator.clipboard.writeText(raw);
+                        showToast(`Copied ${logs.length} log lines`);
+                      } catch {
+                        showToast('Clipboard blocked by browser');
+                      }
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold bg-[#FFB300] text-[#0B1015]"
+                  >
+                    Copy All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
                   >
                     Close
                   </button>
@@ -2383,6 +3042,250 @@ export function PaoVpnPhonePreview() {
               </>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Slide-out Navigation Drawer Overlay */}
+      {drawerOpen && (
+        <div className="absolute inset-0 z-50 flex">
+          <div className="w-[276px] h-full bg-[#0D1520] border-r border-[#1F2B38] flex flex-col px-4 py-4 shadow-2xl">
+            {/* Drawer Header */}
+            <div className="flex items-center gap-3 pb-3 border-b border-[#1F2B38]">
+              <button
+                type="button"
+                aria-label="PAO VPN Logo"
+                onClick={handleSecretAdminTap}
+                className={`w-11 h-11 rounded-xl flex items-center justify-center border transition-colors shrink-0 ${
+                  isAdminMode
+                    ? 'bg-[#FFB300]/15 border-[#FFB300]/50 text-[#FFB300]'
+                    : 'bg-[#00E676]/15 border-[#00E676]/45 text-[#00E676]'
+                }`}
+              >
+                <Shield className="w-6 h-6" />
+              </button>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-base font-extrabold text-slate-50 tracking-tight">
+                    PAO VPN
+                  </span>
+                  {isAdminMode && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#FFB300]/20 border border-[#FFB300]/70 text-[#FFB300] text-[9px] font-extrabold">
+                      ADMIN
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400">Virtual private network</div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Drawer"
+                onClick={() => setDrawerOpen(false)}
+                className="w-7 h-7 rounded-full flex items-center justify-center text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Drawer Sections */}
+            <div className="flex-1 overflow-y-auto dark-scroll py-3 space-y-4">
+              <div className="space-y-1">
+                <div className="px-2 text-[10px] font-extrabold tracking-widest text-slate-500">
+                  VIP CONFIG &amp; TOOLS
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    setVipImportError(null);
+                    setActiveModal('import_vip');
+                  }}
+                  className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center ${
+                      isAdminMode
+                        ? 'bg-[#FFB300]/12 text-[#FFB300]'
+                        : 'bg-[#00E676]/12 text-[#00E676]'
+                    }`}
+                  >
+                    <Download className="w-4 h-4" />
+                  </div>
+                  <span className="text-xs font-semibold text-slate-100">Import VIP Config</span>
+                </button>
+
+                {isAdminMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      setVipExportError(null);
+                      setVipExportStatus(null);
+                      setActiveModal('export_vip');
+                    }}
+                    className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-[#FFB300]/12 text-[#FFB300] flex items-center justify-center">
+                      <Upload className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-100">Export VIP Config</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDeviceId()}
+                  className="w-full px-2 py-2 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                        isAdminMode
+                          ? 'bg-[#FFB300]/12 text-[#FFB300]'
+                          : 'bg-[#00E676]/12 text-[#00E676]'
+                      }`}
+                    >
+                      <Fingerprint className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-100 truncate">
+                      My Device ID
+                    </span>
+                  </div>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[9px] font-bold font-mono shrink-0 ${
+                      isAdminMode
+                        ? 'bg-[#FFB300]/10 border-[#FFB300]/40 text-[#FFB300]'
+                        : 'bg-[#00E676]/10 border-[#00E676]/40 text-[#00E676]'
+                    }`}
+                  >
+                    {deviceId}
+                  </span>
+                </button>
+
+                {isAdminMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        setActiveModal('dev_logs');
+                      }}
+                      className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[#FFB300]/12 text-[#FFB300] flex items-center justify-center">
+                        <Terminal className="w-4 h-4" />
+                      </div>
+                      <span className="text-xs font-semibold text-slate-100">Developer Logs</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAdminMode(false);
+                        setLogExpanded(false);
+                        setDrawerOpen(false);
+                        showToast('Admin Mode locked');
+                      }}
+                      className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[#FFB300]/12 text-[#FFB300] flex items-center justify-center">
+                        <LockOpen className="w-4 h-4" />
+                      </div>
+                      <span className="text-xs font-semibold text-slate-100">Lock Admin Mode</span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="px-2 text-[10px] font-extrabold tracking-widest text-slate-500">
+                  APP &amp; UPDATES
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    setUrlDraft(updateUrl);
+                    setActiveModal('settings');
+                  }}
+                  className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-slate-400/12 text-slate-300 flex items-center justify-center">
+                    <Settings className="w-4 h-4" />
+                  </div>
+                  <span className="text-xs font-semibold text-slate-100">Settings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    setUrlDraft(updateUrl);
+                    setActiveModal('update');
+                    void handleOnlineUpdate(updateUrl);
+                  }}
+                  className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-[#00B8D4]/12 text-[#00B8D4] flex items-center justify-center">
+                    <RefreshCw className="w-4 h-4" />
+                  </div>
+                  <span className="text-xs font-semibold text-slate-100">Check Updates</span>
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                <div className="px-2 text-[10px] font-extrabold tracking-widest text-slate-500">
+                  COMMUNITY &amp; SUPPORT
+                </div>
+                <a
+                  href="https://t.me/HiInternets"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setDrawerOpen(false)}
+                  className="w-full px-2 py-2 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-[#29B6F6]/12 text-[#29B6F6] flex items-center justify-center">
+                      <Send className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-100">Telegram</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">@HiInternets</span>
+                </a>
+                <a
+                  href="https://www.facebook.com/HiInternets"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setDrawerOpen(false)}
+                  className="w-full px-2 py-2 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-[#131B24] transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-[#448AFF]/12 text-[#448AFF] flex items-center justify-center">
+                      <Globe className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-100">Facebook</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-400">HiInternets</span>
+                </a>
+              </div>
+            </div>
+
+            {/* Drawer Footer */}
+            <button
+              type="button"
+              onClick={handleSecretAdminTap}
+              className={`pt-3 border-t border-[#1F2B38] text-center text-xs font-mono font-semibold ${
+                isAdminMode ? 'text-[#FFB300]' : 'text-slate-500 hover:text-slate-300'
+              }`}
+            >
+              Version 1.0
+            </button>
+          </div>
+          <div className="flex-1 bg-black/65 backdrop-blur-[1px]" onClick={() => setDrawerOpen(false)} />
+        </div>
+      )}
+
+      {/* Confirmation Toast */}
+      {toastMessage && (
+        <div className="absolute bottom-20 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl bg-[#18222D] border border-[#00E676]/50 shadow-xl text-[11px] font-semibold text-slate-100 whitespace-nowrap">
+          {toastMessage}
         </div>
       )}
     </div>

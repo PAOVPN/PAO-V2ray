@@ -569,8 +569,9 @@ object ConfigGenerator {
                 })
             }
 
-            VpnProtocol.SSH -> {
-                // SSH WS tunnels are handled directly by SshWsTunnelManager on 127.0.0.1:10808.
+            VpnProtocol.SSH,
+            VpnProtocol.SLOWDNS -> {
+                // SSH WS and SlowDNS tunnels are handled directly on 127.0.0.1:10808 (not Xray-core).
                 // Provide a valid fallback outbound to satisfy exhaustive enum handling in Xray JSON generation.
                 outbound.addProperty("protocol", "freedom")
                 outbound.add("settings", JsonObject().apply {
@@ -1921,6 +1922,867 @@ class SshWsTunnelManager(private val vpnService: VpnService) {
 }
 `;
 
+export const SLOW_DNS_TUNNEL_MANAGER_KT = `package com.pao.v2raynet.core
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import com.jcraft.jsch.ChannelDirectTCPIP
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Session
+import com.jcraft.jsch.SocketFactory
+import com.pao.v2raynet.data.ServerNode
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Properties
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Manages DNSTT SlowDNS tunnels using the native \`libdnstt.so\` binary extracted into
+ * \`applicationInfo.nativeLibraryDir\`:
+ * 1. Accepts ANY user-supplied Custom DNS IP/Port, DoH URL, or DoT Host:Port (no hardcoded whitelist).
+ * 2. Supports UDP (\`-udp\`), DNS-over-HTTPS (\`-doh\`), and DNS-over-TLS (\`-dot\`).
+ * 3. Runs \`libdnstt.so\` listening on \`127.0.0.1:7000\` and streams logs to [VpnRuntimeState].
+ * 4. Bridges \`127.0.0.1:7000\` -> \`127.0.0.1:10808\` either via JSch SSH dynamic SOCKS5 (when
+ *    SSH credentials are provided) or direct SOCKS5 TCP relay (when SSH credentials are empty).
+ */
+class SlowDnsTunnelManager(private val vpnService: VpnService) {
+
+    @Volatile
+    private var dnsttProcess: Process? = null
+
+    @Volatile
+    private var logThread: Thread? = null
+
+    @Volatile
+    private var sshSession: Session? = null
+
+    @Volatile
+    private var socksServerSocket: ServerSocket? = null
+
+    @Volatile
+    private var acceptThread: Thread? = null
+
+    private var workerPool: ExecutorService? = null
+    private val running = AtomicBoolean(false)
+
+    private val totalDownBytes = AtomicLong(0L)
+    private val totalUpBytes = AtomicLong(0L)
+
+    fun getTotalDownBytes(): Long = totalDownBytes.get()
+    fun getTotalUpBytes(): Long = totalUpBytes.get()
+
+    fun start(node: ServerNode) {
+        stop()
+        totalDownBytes.set(0L)
+        totalUpBytes.set(0L)
+
+        val rawDns = node.dnsResolver?.trim()?.takeIf { it.isNotBlank() }
+            ?: node.proxyHost?.trim()?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Custom DNS IP / Resolver is required for SlowDNS")
+
+        val nsDomain = node.nameserver?.trim()?.takeIf { it.isNotBlank() }
+            ?: node.host.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Nameserver (NS Domain) is required for SlowDNS")
+
+        val pubKey = node.publicKey?.trim()?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("DNSTT Public Key is required for SlowDNS")
+
+        val mode = normalizeDnsMode(node.dnsMode, rawDns)
+        val (flag, targetArg) = buildDnsFlagAndTarget(mode, rawDns)
+
+        val binaryFile = File(vpnService.applicationInfo.nativeLibraryDir, DNSTT_BINARY_NAME)
+        if (!binaryFile.exists()) {
+            throw IllegalStateException(
+                "$DNSTT_BINARY_NAME not found in \${vpnService.applicationInfo.nativeLibraryDir}. " +
+                    "Build APK with Go DNSTT step enabled."
+            )
+        }
+        if (!binaryFile.canExecute()) {
+            binaryFile.setExecutable(true, false)
+        }
+
+        val cmd = listOf(
+            binaryFile.absolutePath,
+            flag,
+            targetArg,
+            "-pubkey",
+            pubKey,
+            nsDomain,
+            "$DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT"
+        )
+
+        VpnRuntimeState.appendLog(
+            "SLOWDNS",
+            "Starting $DNSTT_BINARY_NAME ($flag $targetArg, ns=$nsDomain -> $DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT)"
+        )
+
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        dnsttProcess = process
+        running.set(true)
+
+        val recentOutput = StringBuilder()
+        logThread = Thread({
+            try {
+                process.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) {
+                            synchronized(recentOutput) {
+                                if (recentOutput.length < 1024) {
+                                    if (recentOutput.isNotEmpty()) recentOutput.append(" | ")
+                                    recentOutput.append(trimmed)
+                                }
+                            }
+                            VpnRuntimeState.appendLog("SLOWDNS", trimmed)
+                        }
+                        line = reader.readLine()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }, "dnstt-log-reader").apply {
+            isDaemon = true
+            start()
+        }
+
+        waitForDnsttListener(process, recentOutput)
+
+        val sshUser = node.username?.trim().orEmpty()
+        val sshPass = node.password.orEmpty()
+
+        if (sshUser.isNotBlank()) {
+            startSshBridgeOverDnstt(sshUser, sshPass)
+        } else {
+            startDirectSocksRelayOverDnstt()
+        }
+    }
+
+    private fun waitForDnsttListener(process: Process, recentOutput: StringBuilder) {
+        repeat(65) {
+            if (!process.isAlive) {
+                val exitCode = try {
+                    process.exitValue()
+                } catch (_: Throwable) {
+                    -1
+                }
+                val errText = synchronized(recentOutput) { recentOutput.toString() }
+                throw IllegalStateException(
+                    "libdnstt.so exited early (code=$exitCode)\${if (errText.isNotBlank()) ": $errText" else ""}"
+                )
+            }
+            val ready = try {
+                Socket().use { probe ->
+                    vpnService.protect(probe)
+                    probe.connect(InetSocketAddress(DNSTT_LISTEN_HOST, DNSTT_LISTEN_PORT), 120)
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (ready) {
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "DNSTT tunnel ready on $DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT"
+                )
+                return
+            }
+            Thread.sleep(120L)
+        }
+        throw IllegalStateException(
+            "Timed out waiting for libdnstt.so on $DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT"
+        )
+    }
+
+    private fun startSshBridgeOverDnstt(username: String, password: String) {
+        val localSocketFactory = object : SocketFactory {
+            override fun createSocket(host: String, port: Int): Socket {
+                val sock = Socket()
+                vpnService.protect(sock)
+                sock.tcpNoDelay = true
+                sock.keepAlive = true
+                sock.connect(InetSocketAddress(DNSTT_LISTEN_HOST, DNSTT_LISTEN_PORT), 20_000)
+                return sock
+            }
+
+            override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+            override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+        }
+
+        val jsch = JSch()
+        val session = jsch.getSession(username, DNSTT_LISTEN_HOST, DNSTT_LISTEN_PORT).apply {
+            setPassword(password)
+            setSocketFactory(localSocketFactory)
+            setConfig(Properties().apply {
+                put("StrictHostKeyChecking", "no")
+                put("PreferredAuthentications", "password,keyboard-interactive")
+                put("Compression", "no")
+            })
+            serverAliveInterval = 15_000
+            serverAliveCountMax = 3
+        }
+
+        VpnRuntimeState.appendLog(
+            "SLOWDNS",
+            "Authenticating SSH over SlowDNS ($username@$DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT)..."
+        )
+        session.connect(25_000)
+        sshSession = session
+        VpnRuntimeState.appendLog("OK", "SSH over SlowDNS authenticated (\${session.serverVersion})")
+
+        val server = bindLocalSocksServer()
+        acceptThread = Thread({
+            while (running.get() && !server.isClosed) {
+                val client = try {
+                    server.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                workerPool?.execute {
+                    handleSocks5ClientOverSsh(client, session)
+                } ?: closeQuietly(client)
+            }
+        }, "slowdns-ssh-socks5").apply {
+            isDaemon = true
+            start()
+        }
+
+        VpnRuntimeState.appendLog(
+            "OK",
+            "SlowDNS + SSH SOCKS5 listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+        )
+    }
+
+    private fun startDirectSocksRelayOverDnstt() {
+        val server = bindLocalSocksServer()
+        acceptThread = Thread({
+            while (running.get() && !server.isClosed) {
+                val client = try {
+                    server.accept()
+                } catch (_: Throwable) {
+                    break
+                }
+                workerPool?.execute {
+                    relayClientDirectlyToDnstt(client)
+                } ?: closeQuietly(client)
+            }
+        }, "slowdns-direct-relay").apply {
+            isDaemon = true
+            start()
+        }
+
+        VpnRuntimeState.appendLog(
+            "OK",
+            "SlowDNS direct SOCKS5 relay listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT} -> $DNSTT_LISTEN_HOST:$DNSTT_LISTEN_PORT"
+        )
+    }
+
+    private fun bindLocalSocksServer(): ServerSocket {
+        val server = ServerSocket().apply {
+            reuseAddress = true
+            bind(
+                InetSocketAddress(
+                    InetAddress.getByName(ConfigGenerator.LOCAL_SOCKS_HOST),
+                    ConfigGenerator.LOCAL_SOCKS_PORT
+                ),
+                128
+            )
+        }
+        socksServerSocket = server
+        workerPool = Executors.newCachedThreadPool()
+        return server
+    }
+
+    private fun relayClientDirectlyToDnstt(client: Socket) {
+        var upstream: Socket? = null
+        try {
+            client.tcpNoDelay = true
+            upstream = Socket().apply {
+                vpnService.protect(this)
+                tcpNoDelay = true
+                keepAlive = true
+                connect(InetSocketAddress(DNSTT_LISTEN_HOST, DNSTT_LISTEN_PORT), 12_000)
+            }
+
+            val clientIn = client.getInputStream()
+            val clientOut = client.getOutputStream()
+            val upIn = upstream.getInputStream()
+            val upOut = upstream.getOutputStream()
+
+            val upPump = Thread({
+                pumpStream(clientIn, upOut, totalUpBytes)
+                try {
+                    upstream.shutdownOutput()
+                } catch (_: Throwable) {
+                }
+            }, "dnstt-up").apply {
+                isDaemon = true
+                start()
+            }
+
+            pumpStream(upIn, clientOut, totalDownBytes)
+            try {
+                client.shutdownOutput()
+            } catch (_: Throwable) {
+            }
+            try {
+                upPump.join(300L)
+            } catch (_: Throwable) {
+            }
+        } catch (_: Throwable) {
+        } finally {
+            closeQuietly(upstream)
+            closeQuietly(client)
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+
+        try {
+            socksServerSocket?.close()
+        } catch (_: Throwable) {
+        }
+        socksServerSocket = null
+
+        try {
+            acceptThread?.interrupt()
+        } catch (_: Throwable) {
+        }
+        acceptThread = null
+
+        try {
+            workerPool?.shutdownNow()
+        } catch (_: Throwable) {
+        }
+        workerPool = null
+
+        try {
+            sshSession?.disconnect()
+        } catch (_: Throwable) {
+        }
+        sshSession = null
+
+        val proc = dnsttProcess
+        dnsttProcess = null
+        if (proc != null) {
+            try {
+                proc.destroy()
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    if (proc.isAlive) {
+                        proc.destroyForcibly()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        try {
+            logThread?.interrupt()
+        } catch (_: Throwable) {
+        }
+        logThread = null
+    }
+
+    private fun handleSocks5ClientOverSsh(client: Socket, session: Session) {
+        try {
+            client.tcpNoDelay = true
+            val input = client.getInputStream()
+            val output = client.getOutputStream()
+
+            val ver = input.read()
+            if (ver != 0x05) {
+                client.close()
+                return
+            }
+            val nMethods = input.read()
+            if (nMethods <= 0) {
+                client.close()
+                return
+            }
+            val methods = ByteArray(nMethods)
+            readFully(input, methods)
+            output.write(byteArrayOf(0x05, 0x00))
+            output.flush()
+
+            val reqVer = input.read()
+            val cmd = input.read()
+            input.read() // RSV
+            val atyp = input.read()
+            if (reqVer != 0x05 || cmd < 0 || atyp < 0) {
+                client.close()
+                return
+            }
+
+            val destHost = when (atyp) {
+                0x01 -> {
+                    val addr = ByteArray(4)
+                    readFully(input, addr)
+                    InetAddress.getByAddress(addr).hostAddress ?: "0.0.0.0"
+                }
+                0x03 -> {
+                    val len = input.read()
+                    if (len <= 0) {
+                        client.close()
+                        return
+                    }
+                    val domain = ByteArray(len)
+                    readFully(input, domain)
+                    String(domain, Charsets.UTF_8)
+                }
+                0x04 -> {
+                    val addr = ByteArray(16)
+                    readFully(input, addr)
+                    InetAddress.getByAddress(addr).hostAddress ?: "::"
+                }
+                else -> {
+                    sendSocksReply(output, 0x08)
+                    client.close()
+                    return
+                }
+            }
+
+            val portHi = input.read()
+            val portLo = input.read()
+            if (portHi < 0 || portLo < 0) {
+                client.close()
+                return
+            }
+            val destPort = (portHi shl 8) or portLo
+
+            when (cmd) {
+                0x01 -> handleTcpConnect(client, input, output, session, destHost, destPort)
+                0x03 -> handleUdpAssociate(client, input, output, session)
+                else -> {
+                    sendSocksReply(output, 0x07)
+                    client.close()
+                }
+            }
+        } catch (_: Throwable) {
+            closeQuietly(client)
+        }
+    }
+
+    private fun handleTcpConnect(
+        client: Socket,
+        clientIn: InputStream,
+        clientOut: OutputStream,
+        session: Session,
+        destHost: String,
+        destPort: Int
+    ) {
+        if (!session.isConnected) {
+            sendSocksReply(clientOut, 0x01)
+            closeQuietly(client)
+            return
+        }
+
+        var channel: ChannelDirectTCPIP? = null
+        try {
+            channel = (session.openChannel("direct-tcpip") as ChannelDirectTCPIP).apply {
+                setHost(destHost)
+                setPort(destPort)
+                setOrgIPAddress("127.0.0.1")
+                setOrgPort(0)
+            }
+            val sshIn = channel.inputStream
+            val sshOut = channel.outputStream
+            channel.connect(15_000)
+
+            sendSocksReply(clientOut, 0x00)
+
+            val upPump = Thread({
+                pumpStream(clientIn, sshOut, totalUpBytes)
+                try {
+                    channel.disconnect()
+                } catch (_: Throwable) {
+                }
+            }, "slowdns-ssh-up").apply {
+                isDaemon = true
+                start()
+            }
+
+            pumpStream(sshIn, clientOut, totalDownBytes)
+            try {
+                client.shutdownOutput()
+            } catch (_: Throwable) {
+            }
+            try {
+                upPump.join(300L)
+            } catch (_: Throwable) {
+            }
+        } catch (_: Throwable) {
+            try {
+                sendSocksReply(clientOut, 0x05)
+            } catch (_: Throwable) {
+            }
+        } finally {
+            try {
+                channel?.disconnect()
+            } catch (_: Throwable) {
+            }
+            closeQuietly(client)
+        }
+    }
+
+    private fun handleUdpAssociate(
+        controlSocket: Socket,
+        controlIn: InputStream,
+        controlOut: OutputStream,
+        session: Session
+    ) {
+        val udpSocket = DatagramSocket(0, InetAddress.getByName(ConfigGenerator.LOCAL_SOCKS_HOST))
+        try {
+            val localPort = udpSocket.localPort
+            controlOut.write(
+                byteArrayOf(
+                    0x05, 0x00, 0x00, 0x01,
+                    127, 0, 0, 1,
+                    ((localPort ushr 8) and 0xFF).toByte(),
+                    (localPort and 0xFF).toByte()
+                )
+            )
+            controlOut.flush()
+
+            val controlWatcher = Thread({
+                try {
+                    val buf = ByteArray(64)
+                    while (running.get() && !controlSocket.isClosed) {
+                        if (controlIn.read(buf) == -1) break
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        udpSocket.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }, "slowdns-udp-ctrl").apply {
+                isDaemon = true
+                start()
+            }
+
+            val recvBuf = ByteArray(4096)
+            while (running.get() && !udpSocket.isClosed && session.isConnected) {
+                val packet = DatagramPacket(recvBuf, recvBuf.size)
+                try {
+                    udpSocket.receive(packet)
+                } catch (_: Throwable) {
+                    break
+                }
+
+                val data = packet.data
+                val len = packet.length
+                if (len < 10) continue
+                val frag = data[2].toInt() and 0xFF
+                if (frag != 0) continue
+
+                val atyp = data[3].toInt() and 0xFF
+                var offset = 4
+                val dstHost: String = when (atyp) {
+                    0x01 -> {
+                        if (len < offset + 6) continue
+                        val addr = data.copyOfRange(offset, offset + 4)
+                        offset += 4
+                        InetAddress.getByAddress(addr).hostAddress ?: continue
+                    }
+                    0x03 -> {
+                        val dLen = data[offset].toInt() and 0xFF
+                        offset += 1
+                        if (len < offset + dLen + 2) continue
+                        val hostStr = String(data, offset, dLen, Charsets.UTF_8)
+                        offset += dLen
+                        hostStr
+                    }
+                    0x04 -> {
+                        if (len < offset + 18) continue
+                        val addr = data.copyOfRange(offset, offset + 16)
+                        offset += 16
+                        InetAddress.getByAddress(addr).hostAddress ?: continue
+                    }
+                    else -> continue
+                }
+
+                val dstPort = ((data[offset].toInt() and 0xFF) shl 8) or
+                    (data[offset + 1].toInt() and 0xFF)
+                offset += 2
+
+                val headerEnd = offset
+                val payload = data.copyOfRange(headerEnd, len)
+                totalUpBytes.addAndGet(payload.size.toLong())
+
+                if (dstPort == 53) {
+                    val clientAddr = packet.address
+                    val clientPort = packet.port
+                    val headerPrefix = data.copyOfRange(0, headerEnd)
+                    workerPool?.execute {
+                        val dnsReply = resolveDnsOverSshTcp(session, dstHost, dstPort, payload)
+                        if (dnsReply != null && !udpSocket.isClosed) {
+                            totalDownBytes.addAndGet(dnsReply.size.toLong())
+                            val outPacketBytes = ByteArray(headerPrefix.size + dnsReply.size)
+                            System.arraycopy(headerPrefix, 0, outPacketBytes, 0, headerPrefix.size)
+                            System.arraycopy(dnsReply, 0, outPacketBytes, headerPrefix.size, dnsReply.size)
+                            try {
+                                udpSocket.send(
+                                    DatagramPacket(outPacketBytes, outPacketBytes.size, clientAddr, clientPort)
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            }
+            controlWatcher.interrupt()
+        } finally {
+            try {
+                udpSocket.close()
+            } catch (_: Throwable) {
+            }
+            closeQuietly(controlSocket)
+        }
+    }
+
+    private fun resolveDnsOverSshTcp(
+        session: Session,
+        dnsHost: String,
+        dnsPort: Int,
+        queryPayload: ByteArray
+    ): ByteArray? {
+        if (!session.isConnected) return null
+        var channel: ChannelDirectTCPIP? = null
+        return try {
+            channel = (session.openChannel("direct-tcpip") as ChannelDirectTCPIP).apply {
+                setHost(dnsHost)
+                setPort(dnsPort)
+                setOrgIPAddress("127.0.0.1")
+                setOrgPort(0)
+            }
+            val sshIn = channel.inputStream
+            val sshOut = channel.outputStream
+            channel.connect(8_000)
+
+            val framed = ByteArray(2 + queryPayload.size)
+            framed[0] = ((queryPayload.size ushr 8) and 0xFF).toByte()
+            framed[1] = (queryPayload.size and 0xFF).toByte()
+            System.arraycopy(queryPayload, 0, framed, 2, queryPayload.size)
+            sshOut.write(framed)
+            sshOut.flush()
+
+            val dis = DataInputStream(sshIn)
+            val respLen = dis.readUnsignedShort()
+            if (respLen <= 0 || respLen > 4096) return null
+            val resp = ByteArray(respLen)
+            dis.readFully(resp)
+            resp
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                channel?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun pumpStream(src: InputStream, dst: OutputStream, counter: AtomicLong) {
+        val buf = ByteArray(16_384)
+        try {
+            while (running.get()) {
+                val read = src.read(buf)
+                if (read == -1) break
+                if (read > 0) {
+                    dst.write(buf, 0, read)
+                    dst.flush()
+                    counter.addAndGet(read.toLong())
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sendSocksReply(out: OutputStream, rep: Int) {
+        val reply = ByteArrayOutputStream(10)
+        reply.write(0x05)
+        reply.write(rep)
+        reply.write(0x00)
+        reply.write(0x01)
+        reply.write(byteArrayOf(0, 0, 0, 0, 0, 0))
+        out.write(reply.toByteArray())
+        out.flush()
+    }
+
+    private fun readFully(input: InputStream, target: ByteArray) {
+        var offset = 0
+        while (offset < target.size) {
+            val n = input.read(target, offset, target.size - offset)
+            if (n < 0) throw EOFException("Unexpected EOF on SOCKS5 stream")
+            offset += n
+        }
+    }
+
+    private fun closeQuietly(socket: Socket?) {
+        try {
+            socket?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        const val DNSTT_BINARY_NAME = "libdnstt.so"
+        const val DNSTT_LISTEN_HOST = "127.0.0.1"
+        const val DNSTT_LISTEN_PORT = 7000
+
+        fun normalizeDnsMode(rawMode: String?, rawResolver: String): String {
+            val lower = rawMode?.trim()?.lowercase().orEmpty()
+            return when {
+                lower == "doh" || lower == "https" -> "doh"
+                lower == "dot" || lower == "tls" -> "dot"
+                lower == "udp" -> "udp"
+                rawResolver.trim().startsWith("https://", ignoreCase = true) ||
+                    rawResolver.trim().startsWith("http://", ignoreCase = true) -> "doh"
+                rawResolver.trim().endsWith(":853") -> "dot"
+                else -> "udp"
+            }
+        }
+
+        fun buildDnsFlagAndTarget(mode: String, rawResolver: String): Pair<String, String> {
+            val clean = rawResolver.trim()
+            return when (mode.lowercase()) {
+                "doh" -> {
+                    val url = if (clean.startsWith("https://", ignoreCase = true) ||
+                        clean.startsWith("http://", ignoreCase = true)
+                    ) {
+                        clean
+                    } else {
+                        "https://$clean/dns-query"
+                    }
+                    "-doh" to url
+                }
+                "dot" -> "-dot" to ensureHostPort(clean, 853)
+                else -> "-udp" to ensureHostPort(clean, 53)
+            }
+        }
+
+        fun ensureHostPort(rawHostPort: String, defaultPort: Int): String {
+            val trimmed = rawHostPort.trim()
+            if (trimmed.isBlank()) return "1.1.1.1:$defaultPort"
+
+            // Bracketed IPv6 e.g. [2606:4700:4700::1111] or [2606:4700:4700::1111]:5353
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                return if (closeIdx > 0 && closeIdx + 1 < trimmed.length && trimmed[closeIdx + 1] == ':') {
+                    trimmed
+                } else if (closeIdx > 0) {
+                    "\${trimmed.substring(0, closeIdx + 1)}:$defaultPort"
+                } else {
+                    trimmed
+                }
+            }
+
+            // Unbracketed IPv6 literal (contains multiple colons)
+            val firstColon = trimmed.indexOf(':')
+            val lastColon = trimmed.lastIndexOf(':')
+            if (firstColon != lastColon) {
+                return "[$trimmed]:$defaultPort"
+            }
+
+            // IPv4 or hostname with optional :port
+            return if (lastColon > 0) {
+                val portPart = trimmed.substring(lastColon + 1).toIntOrNull()
+                if (portPart != null && portPart in 1..65535) {
+                    trimmed
+                } else {
+                    "\${trimmed.substring(0, lastColon)}:$defaultPort"
+                }
+            } else {
+                "$trimmed:$defaultPort"
+            }
+        }
+
+        /**
+         * Reads the active non-VPN physical network's DNS servers (mobile SIM / Wi-Fi) from Android
+         * [ConnectivityManager] so carrier internal DNS IPs (e.g. Dtac/True/AIS) can be auto-filled.
+         */
+        fun detectActiveNetworkDns(context: Context): List<String> {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return emptyList()
+
+            val candidateNetworks = mutableListOf<android.net.Network>()
+            val active = cm.activeNetwork
+            val all = try {
+                @Suppress("DEPRECATION")
+                cm.allNetworks.toList()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+
+            // Prefer non-VPN cellular networks first, then non-VPN Wi-Fi, then other non-VPN, then active
+            val nonVpnNetworks = all.filter { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }.sortedByDescending { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 2
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 1
+                    else -> 0
+                }
+            }
+
+            candidateNetworks.addAll(nonVpnNetworks)
+            if (active != null && !candidateNetworks.contains(active)) {
+                candidateNetworks.add(active)
+            }
+
+            for (net in candidateNetworks) {
+                val linkProps = try {
+                    cm.getLinkProperties(net)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+
+                val servers = linkProps.dnsServers
+                if (servers.isNotEmpty()) {
+                    val ipv4 = servers.filterIsInstance<Inet4Address>()
+                        .mapNotNull { it.hostAddress?.substringBefore('%')?.trim() }
+                        .filter { it.isNotBlank() }
+                    val ipv6 = servers.filterIsInstance<Inet6Address>()
+                        .mapNotNull { it.hostAddress?.substringBefore('%')?.trim() }
+                        .filter { it.isNotBlank() }
+                    val combined = (ipv4 + ipv6).distinct()
+                    if (combined.isNotEmpty()) return combined
+                }
+            }
+            return emptyList()
+        }
+
+        fun detectPrimaryNetworkDns(context: Context): String? =
+            detectActiveNetworkDns(context).firstOrNull()
+    }
+}
+`;
+
 export const PAO_VPN_SERVICE_KT = `package com.pao.v2raynet.service
 
 import android.app.Notification
@@ -1940,6 +2802,7 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
@@ -1979,6 +2842,7 @@ class PaoVpnService : VpnService() {
     private var detachedTunFd: Int = -1
     private var coreController: CoreController? = null
     private var sshTunnelManager: SshWsTunnelManager? = null
+    private var slowDnsTunnelManager: SlowDnsTunnelManager? = null
 
     @Volatile
     private var tproxyStarted = false
@@ -2017,10 +2881,10 @@ class PaoVpnService : VpnService() {
                     null
                 }
 
-                if (node == null || node.host.isBlank()) {
+                if (node == null || (node.host.isBlank() && node.nameserver.isNullOrBlank())) {
                     // Always satisfy startForeground contract before stopping on API 26+/34+
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "Xray", "Stopping...")
+                        buildNotification("PAO V2Ray NET", "VPN", "Stopping...")
                     )
                     VpnRuntimeState.appendLog("WARN", "Cannot start VPN: no valid server selected")
                     stopForegroundCompat()
@@ -2084,34 +2948,54 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Libv2ray.initCoreEnv failed: \${buildThrowableSummary(t)}", t)
                 }
 
-                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core OR SSH WS + Payload)
-                if (node.protocol == VpnProtocol.SSH) {
-                    val proxyDisplay = node.proxyHost?.takeIf { it.isNotBlank() }?.let {
-                        "$it:\${node.proxyPort ?: node.port}"
-                    } ?: "\${node.host}:\${node.port}"
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SSH WS SOCKS5 (127.0.0.1:10808) -> \${node.host}:\${node.port} via $proxyDisplay"
-                    )
-                    val sshMgr = SshWsTunnelManager(this@PaoVpnService)
-                    sshTunnelManager = sshMgr
-                    sshMgr.start(node)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "SSH WS SOCKS5 listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
-                } else {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> \${node.protocol.displayName} \${node.host}:\${node.port}"
-                    )
-                    startXrayCoreSocks(node, bypassLan, muxEnabled)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "Xray-core listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
+                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, or SlowDNS)
+                when (node.protocol) {
+                    VpnProtocol.SLOWDNS -> {
+                        val dnsDisplay = node.dnsResolver?.takeIf { it.isNotBlank() } ?: "1.1.1.1:53"
+                        val nsDisplay = node.nameserver?.takeIf { it.isNotBlank() } ?: node.host
+                        val modeDisplay = SlowDnsTunnelManager.normalizeDnsMode(node.dnsMode, dnsDisplay).uppercase()
+                        VpnRuntimeState.appendLog(
+                            "SLOWDNS",
+                            "[1/3] Starting SlowDNS ($modeDisplay $dnsDisplay, ns=$nsDisplay) -> 127.0.0.1:10808"
+                        )
+                        val slowMgr = SlowDnsTunnelManager(this@PaoVpnService)
+                        slowDnsTunnelManager = slowMgr
+                        slowMgr.start(node)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "SlowDNS SOCKS5 listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
+                    VpnProtocol.SSH -> {
+                        val proxyDisplay = node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                            "$it:\${node.proxyPort ?: node.port}"
+                        } ?: "\${node.host}:\${node.port}"
+                        VpnRuntimeState.appendLog(
+                            "CORE",
+                            "[1/3] Starting SSH WS SOCKS5 (127.0.0.1:10808) -> \${node.host}:\${node.port} via $proxyDisplay"
+                        )
+                        val sshMgr = SshWsTunnelManager(this@PaoVpnService)
+                        sshTunnelManager = sshMgr
+                        sshMgr.start(node)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "SSH WS SOCKS5 listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
+                    else -> {
+                        VpnRuntimeState.appendLog(
+                            "CORE",
+                            "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> \${node.protocol.displayName} \${node.host}:\${node.port}"
+                        )
+                        startXrayCoreSocks(node, bypassLan, muxEnabled)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "Xray-core listening on \${ConfigGenerator.LOCAL_SOCKS_HOST}:\${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
                 }
 
                 // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
@@ -2168,7 +3052,10 @@ class PaoVpnService : VpnService() {
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
                 // Poll real outbound + TUN traffic counters
-                startTrafficStatsMonitor(node.protocol.displayName, isSsh = (node.protocol == VpnProtocol.SSH))
+                startTrafficStatsMonitor(
+                    node.protocol.displayName,
+                    useCustomTunnelCounters = (node.protocol == VpnProtocol.SSH || node.protocol == VpnProtocol.SLOWDNS)
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -2348,15 +3235,15 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTrafficStatsMonitor(protocolName: String, isSsh: Boolean) {
+    private fun startTrafficStatsMonitor(protocolName: String, useCustomTunnelCounters: Boolean) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var sessionDown = 0L
             var sessionUp = 0L
             var prevTproxyRx = 0L
             var prevTproxyTx = 0L
-            var prevSshDown = 0L
-            var prevSshUp = 0L
+            var prevLocalDown = 0L
+            var prevLocalUp = 0L
             var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
             var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var loggedActiveFlow = false
@@ -2364,15 +3251,16 @@ class PaoVpnService : VpnService() {
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
 
-                if (isSsh) {
-                    val mgr = sshTunnelManager
-                    val currDown = mgr?.getTotalDownBytes() ?: 0L
-                    val currUp = mgr?.getTotalUpBytes() ?: 0L
+                if (useCustomTunnelCounters) {
+                    val currDown = (sshTunnelManager?.getTotalDownBytes() ?: 0L) +
+                        (slowDnsTunnelManager?.getTotalDownBytes() ?: 0L)
+                    val currUp = (sshTunnelManager?.getTotalUpBytes() ?: 0L) +
+                        (slowDnsTunnelManager?.getTotalUpBytes() ?: 0L)
                     if (currDown > 0L || currUp > 0L) {
-                        val deltaDown = (currDown - prevSshDown).coerceAtLeast(0L)
-                        val deltaUp = (currUp - prevSshUp).coerceAtLeast(0L)
-                        prevSshDown = currDown
-                        prevSshUp = currUp
+                        val deltaDown = (currDown - prevLocalDown).coerceAtLeast(0L)
+                        val deltaUp = (currUp - prevLocalUp).coerceAtLeast(0L)
+                        prevLocalDown = currDown
+                        prevLocalUp = currUp
                         sessionDown = currDown
                         sessionUp = currUp
                         VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
@@ -2475,6 +3363,13 @@ class PaoVpnService : VpnService() {
             tproxyStarted = false
         }
         closeDetachedTunFd()
+
+        try {
+            slowDnsTunnelManager?.stop()
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "SlowDNS tunnel stop warning: \${buildThrowableSummary(t)}")
+        }
+        slowDnsTunnelManager = null
 
         try {
             sshTunnelManager?.stop()
@@ -2610,6 +3505,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -2631,7 +3527,8 @@ enum class VpnProtocol(
     VLESS("vless", "VLESS", "VLESS", "VLESS"),
     VMESS("vmess", "VMess", "VMess", "VMess"),
     SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)"),
-    SSH("ssh", "SSH WS", "SSH", "SSH WS");
+    SSH("ssh", "SSH WS", "SSH", "SSH WS"),
+    SLOWDNS("slowdns", "SlowDNS", "DNSTT", "SlowDNS");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol? {
@@ -2641,6 +3538,7 @@ enum class VpnProtocol(
                 "vmess" -> VMESS
                 "ss", "shadowsocks" -> SHADOWSOCKS
                 "ssh", "ssh-ws", "sshws", "ssh_ws", "ssh-ssl", "ssh-payload" -> SSH
+                "slowdns", "dnstt", "dns", "slow_dns", "slow-dns" -> SLOWDNS
                 else -> null
             }
         }
@@ -2661,9 +3559,16 @@ data class RemoteServerItem(
     val proxyHost: String? = null,
     val proxyPort: Int? = null,
     val payload: String? = null,
+    @SerializedName(value = "dnsResolver", alternate = ["dns", "dnsIp", "resolver"])
+    val dnsResolver: String? = null,
+    @SerializedName(value = "dnsMode", alternate = ["mode"])
+    val dnsMode: String? = null,
+    @SerializedName(value = "nameserver", alternate = ["ns", "nsDomain", "domain"])
+    val nameserver: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
+    @SerializedName(value = "publicKey", alternate = ["pubkey", "pbk"])
     val publicKey: String? = null,
     val transport: String? = null,
     val security: String? = null,
@@ -2676,7 +3581,7 @@ data class RemoteServerItem(
     val encryption: String? = null,
     val cipher: String? = null,
     val allowInsecure: Boolean = false,
-    val info: String = "Imported Config",
+    val info: String = "",
     val pingMs: Int = 0,
     val isProtected: Boolean = false
 )
@@ -2703,6 +3608,9 @@ data class ServerNode(
     val proxyHost: String? = null,
     val proxyPort: Int? = null,
     val payload: String? = null,
+    val dnsResolver: String? = null,
+    val dnsMode: String? = null,
+    val nameserver: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -2894,7 +3802,7 @@ class ServerRepository(context: Context) {
 
                     if (remoteBundle.servers.isEmpty()) {
                         return@withContext Result.failure(
-                            IllegalStateException("Subscription contains 0 valid VLESS/VMess/SS/SSH servers")
+                            IllegalStateException("Subscription contains 0 valid servers")
                         )
                     }
 
@@ -2921,7 +3829,6 @@ class ServerRepository(context: Context) {
                         val resp = gson.fromJson(obj, RemoteServerResponse::class.java)
                         val mapped = resp?.servers.orEmpty()
                             .mapIndexedNotNull { idx, item ->
-                                if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
                                 val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                                 item.toServerNode(
                                     fallbackId = "sub-\${proto.jsonKey}-$idx",
@@ -2944,7 +3851,6 @@ class ServerRepository(context: Context) {
                     val items: List<RemoteServerItem>? = gson.fromJson(element, type)
                     val mapped = items.orEmpty()
                         .mapIndexedNotNull { idx, item ->
-                            if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
                             val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                             item.toServerNode(
                                 fallbackId = "sub-\${proto.jsonKey}-$idx",
@@ -2993,8 +3899,78 @@ class ServerRepository(context: Context) {
 
         private val staticGson = Gson()
 
+        fun extractPortFromResolver(resolver: String?, mode: String): Int {
+            val clean = resolver?.trim().orEmpty()
+            if (clean.startsWith("https://", ignoreCase = true)) {
+                val withoutScheme = clean.substringAfter("://").substringBefore("/")
+                val colon = withoutScheme.lastIndexOf(':')
+                if (colon > 0) {
+                    withoutScheme.substring(colon + 1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+                return 443
+            }
+            if (clean.startsWith("http://", ignoreCase = true)) {
+                return 80
+            }
+            if (clean.startsWith("[")) {
+                val close = clean.indexOf(']')
+                if (close > 0 && close + 1 < clean.length && clean[close + 1] == ':') {
+                    clean.substring(close + 2).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+            } else {
+                val firstColon = clean.indexOf(':')
+                val lastColon = clean.lastIndexOf(':')
+                if (lastColon > 0 && firstColon == lastColon) {
+                    clean.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+            }
+            return when (mode.lowercase()) {
+                "doh" -> 443
+                "dot" -> 853
+                else -> 53
+            }
+        }
+
         private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
             val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
+
+            if (proto == VpnProtocol.SLOWDNS) {
+                val ns = nameserver?.trim()?.takeIf { it.isNotBlank() }
+                    ?: sni?.trim()?.takeIf { it.isNotBlank() }
+                    ?: host.trim()
+                val resolver = dnsResolver?.trim()?.takeIf { it.isNotBlank() }
+                    ?: proxyHost?.trim()?.takeIf { it.isNotBlank() }
+                    ?: host.trim()
+                if (ns.isBlank() || resolver.isBlank()) return null
+
+                val mode = SlowDnsTunnelManager.normalizeDnsMode(dnsMode, resolver)
+                val resolvedPort = extractPortFromResolver(resolver, mode)
+                val code = countryCode.ifBlank { inferCountryCode(name, ns) }.lowercase()
+                val defaultSub = "SlowDNS • \${mode.uppercase()} • $resolver"
+
+                return ServerNode(
+                    id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                    name = name.ifBlank { "SlowDNS $ns" },
+                    countryCode = code,
+                    countryName = countryName?.takeIf { it.isNotBlank() } ?: code.uppercase(),
+                    protocol = VpnProtocol.SLOWDNS,
+                    host = ns,
+                    port = resolvedPort,
+                    username = username?.trim()?.takeIf { it.isNotBlank() },
+                    password = password,
+                    dnsResolver = resolver,
+                    dnsMode = mode,
+                    nameserver = ns,
+                    publicKey = publicKey?.trim(),
+                    subtitle = info.ifBlank { defaultSub },
+                    pingMs = pingMs,
+                    isProtected = isProtected,
+                    isCustom = isCustom
+                )
+            }
+
+            if (host.isBlank() || port !in 1..65535) return null
+
             val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
             val validPort = port.coerceIn(1, 65535)
             val validProxyPort = proxyPort?.takeIf { it in 1..65535 }
@@ -3123,30 +4099,24 @@ class ServerRepository(context: Context) {
                         if (obj.has("servers") && obj.get("servers").isJsonArray) {
                             val resp = staticGson.fromJson(obj, RemoteServerResponse::class.java)
                             resp?.servers?.forEachIndexed { idx, item ->
-                                if (item.host.isNotBlank() && item.port in 1..65535) {
-                                    item.toServerNode(
-                                        fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
-                                        isCustom = markAsCustom
-                                    )?.let { imported.add(it) }
-                                }
-                            }
-                        } else if (obj.has("host") && obj.has("protocol")) {
-                            val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
-                            if (item != null && item.host.isNotBlank()) {
-                                item.toServerNode("$idPrefix-\${System.currentTimeMillis()}", isCustom = markAsCustom)
-                                    ?.let { imported.add(it) }
-                            }
-                        }
-                    } else if (element.isJsonArray) {
-                        val type = object : TypeToken<List<RemoteServerItem>>() {}.type
-                        val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
-                        list?.forEachIndexed { idx, item ->
-                            if (item.host.isNotBlank() && item.port in 1..65535) {
                                 item.toServerNode(
                                     fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
                                     isCustom = markAsCustom
                                 )?.let { imported.add(it) }
                             }
+                        } else if (obj.has("protocol")) {
+                            val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
+                            item?.toServerNode("$idPrefix-\${System.currentTimeMillis()}", isCustom = markAsCustom)
+                                ?.let { imported.add(it) }
+                        }
+                    } else if (element.isJsonArray) {
+                        val type = object : TypeToken<List<RemoteServerItem>>() {}.type
+                        val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
+                        list?.forEachIndexed { idx, item ->
+                            item.toServerNode(
+                                fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
+                                isCustom = markAsCustom
+                            )?.let { imported.add(it) }
                         }
                     }
                     if (imported.isNotEmpty()) {
@@ -3194,7 +4164,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, or paolock:// config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, or paolock:// config found")
             )
         }
 
@@ -3211,9 +4181,11 @@ class ServerRepository(context: Context) {
                     raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
                     raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
                     raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
+                    raw.startsWith("slowdns://", ignoreCase = true) ||
+                        raw.startsWith("dnstt://", ignoreCase = true) -> parseSlowDnsUri(raw)
                     else -> Result.failure(
                         IllegalArgumentException(
-                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, or paolock://"
+                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, or paolock://"
                         )
                     )
                 }
@@ -3556,6 +4528,139 @@ class ServerRepository(context: Context) {
             )
         }
 
+        private fun parseSlowDnsUri(raw: String): Result<ServerNode> {
+            val afterScheme = raw.substringAfter("://").trim()
+            val beforeFrag = afterScheme.substringBefore("#")
+            val rawFrag = if (afterScheme.contains('#')) afterScheme.substringAfter('#') else null
+            val fallbackRemark = decodeFragment(rawFrag)
+
+            // Support Base64 JSON slowdns://<base64>
+            if (!beforeFrag.contains('?') && !beforeFrag.contains('@') && !beforeFrag.contains('.')) {
+                val decoded = runCatching { decodeBase64Flexible(beforeFrag) }.getOrNull()
+                if (!decoded.isNullOrBlank() && decoded.trim().startsWith("{")) {
+                    val obj = JsonParser.parseString(decoded).asJsonObject
+                    val ns = (obj.get("ns") ?: obj.get("nameserver") ?: obj.get("domain") ?: obj.get("host"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalArgumentException("Missing nameserver in slowdns:// JSON")
+                    val resolver = (obj.get("dns") ?: obj.get("dnsResolver") ?: obj.get("dnsIp") ?: obj.get("resolver"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "1.1.1.1:53"
+                    val pubKey = (obj.get("pubkey") ?: obj.get("publicKey") ?: obj.get("pbk"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalArgumentException("Missing pubkey in slowdns:// JSON")
+                    val mode = SlowDnsTunnelManager.normalizeDnsMode(
+                        (obj.get("mode") ?: obj.get("dnsMode"))?.asString,
+                        resolver
+                    )
+                    val user = (obj.get("user") ?: obj.get("username"))?.asString?.trim()?.takeIf { it.isNotBlank() }
+                    val pass = (obj.get("pass") ?: obj.get("password"))?.asString
+                    val remark = (obj.get("ps") ?: obj.get("name") ?: obj.get("remark"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: fallbackRemark
+                        ?: "SlowDNS $ns"
+                    val resolvedPort = extractPortFromResolver(resolver, mode)
+                    val country = inferCountryCode(remark, ns)
+                    return Result.success(
+                        ServerNode(
+                            id = "custom-\${System.currentTimeMillis()}",
+                            name = remark,
+                            countryCode = country,
+                            countryName = country.uppercase(),
+                            protocol = VpnProtocol.SLOWDNS,
+                            host = ns,
+                            port = resolvedPort,
+                            username = user,
+                            password = pass,
+                            dnsResolver = resolver,
+                            dnsMode = mode,
+                            nameserver = ns,
+                            publicKey = pubKey,
+                            subtitle = "SlowDNS • \${mode.uppercase()} • $resolver",
+                            pingMs = 0,
+                            isProtected = false,
+                            isCustom = true
+                        )
+                    )
+                }
+            }
+
+            // URL-style slowdns://[user[:pass]@]nameserver?dns=...&mode=udp|doh|dot&pubkey=...#Remark
+            val parts = splitUriParts(raw, 53)
+            val params = parts.params
+            val ns = params["ns"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["nameserver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["domain"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing nameserver in slowdns:// URI")
+
+            var resolver = params["dns"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["dnsResolver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["resolver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["dnsIp"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: if (!params["ns"].isNullOrBlank() && parts.host.isNotBlank()) parts.host else "1.1.1.1:53"
+
+            val dnsPortParam = params["port"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+            if (dnsPortParam != null && !resolver.contains(':') && !resolver.startsWith("http", ignoreCase = true)) {
+                resolver = "$resolver:$dnsPortParam"
+            }
+
+            val mode = SlowDnsTunnelManager.normalizeDnsMode(
+                params["mode"] ?: params["dnsMode"] ?: params["type"],
+                resolver
+            )
+
+            var pubKey = params["pubkey"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["publicKey"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["pbk"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["key"]?.trim()?.takeIf { it.isNotBlank() }
+
+            var username = params["user"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["username"]?.trim()?.takeIf { it.isNotBlank() }
+            var password = params["pass"] ?: params["password"]
+
+            if (parts.userInfo.isNotBlank()) {
+                if (parts.userInfo.contains(':')) {
+                    val cred = parts.userInfo.split(':', limit = 2)
+                    if (username.isNullOrBlank()) username = cred[0].trim().takeIf { it.isNotBlank() }
+                    if (password == null) password = cred[1]
+                } else if (pubKey.isNullOrBlank() && parts.userInfo.length >= 32) {
+                    pubKey = parts.userInfo.trim()
+                } else if (username.isNullOrBlank()) {
+                    username = parts.userInfo.trim()
+                }
+            }
+
+            if (pubKey.isNullOrBlank()) {
+                throw IllegalArgumentException("Missing public key (pubkey=) in slowdns:// URI")
+            }
+
+            val resolvedPort = extractPortFromResolver(resolver, mode)
+            val remark = parts.fragment ?: "SlowDNS $ns"
+            val country = inferCountryCode(remark, ns)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-\${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.SLOWDNS,
+                    host = ns,
+                    port = resolvedPort,
+                    username = username,
+                    password = password,
+                    dnsResolver = resolver,
+                    dnsMode = mode,
+                    nameserver = ns,
+                    publicKey = pubKey,
+                    subtitle = "SlowDNS • \${mode.uppercase()} • $resolver",
+                    pingMs = 0,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
         private fun parseQueryParams(rawQuery: String?): Map<String, String> {
             if (rawQuery.isNullOrBlank()) return emptyMap()
             return rawQuery.split("&")
@@ -3761,6 +4866,7 @@ import coil.request.ImageRequest
 import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
@@ -4207,7 +5313,7 @@ fun PaoV2RayApp() {
             textContentColor = TextSecondary,
             title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks & SSH WS updates.")
+                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks, SSH WS & SlowDNS updates.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -4310,7 +5416,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Xray & SSH WS • VLESS / VMess / SS / SSH",
+                    text = "Xray, SSH WS & SlowDNS • VLESS / VMess / SS / SSH / DNSTT",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -4931,7 +6037,7 @@ fun ExpandableConnectionLogBar(
                             val levelColor = when (entry.level) {
                                 "OK" -> NeonGreen
                                 "WARN" -> DisconnectedRed
-                                "CORE" -> CyanBadge
+                                "CORE", "SLOWDNS" -> CyanBadge
                                 else -> TextSecondary
                             }
                             Text(
@@ -5081,7 +6187,7 @@ fun ServerSelectionBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -5164,7 +6270,7 @@ fun ServerSelectionBottomSheet(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = if (servers.isEmpty()) {
-                                "Tap + Add above to paste vless://, vmess://, ss://, ssh:// links or tap Update in the bottom bar to sync your subscription URL."
+                                "Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL."
                             } else {
                                 "No servers found for \${activeFilter?.displayName}. Switch filter to All."
                             },
@@ -5252,12 +6358,20 @@ fun ServerSelectionBottomSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val detailLine = buildString {
-                                        append(node.host)
-                                        node.proxyHost?.takeIf { it.isNotBlank() }?.let {
-                                            append(" • Proxy: $it:\${node.proxyPort ?: node.port}")
+                                        if (node.protocol == VpnProtocol.SLOWDNS) {
+                                            append("DNS: \${node.dnsResolver ?: node.host}")
+                                            append(" (\${(node.dnsMode ?: "udp").uppercase()})")
+                                            node.nameserver?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • NS: $it")
+                                            }
+                                        } else {
+                                            append(node.host)
+                                            node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • Proxy: $it:\${node.proxyPort ?: node.port}")
+                                            }
+                                            node.sni?.let { append(" • SNI: $it") }
+                                            node.path?.let { append(" • Path: $it") }
                                         }
-                                        node.sni?.let { append(" • SNI: $it") }
-                                        node.path?.let { append(" • Path: $it") }
                                     }
                                     Text(
                                         text = detailLine,
@@ -5579,7 +6693,11 @@ fun AddImportServerBottomSheet(
         mutableStateOf(editingNode?.username ?: "")
     }
     var sshPassword by remember(editingNode) {
-        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH) editingNode.password.orEmpty() else ""
+        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH || editingNode?.protocol == VpnProtocol.SLOWDNS) {
+            editingNode.password.orEmpty()
+        } else {
+            ""
+        }
         mutableStateOf(initialPass)
     }
     var showSshPassword by remember { mutableStateOf(false) }
@@ -5599,6 +6717,24 @@ fun AddImportServerBottomSheet(
             "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
         }
         mutableStateOf(TextFieldValue(initialPayload, TextRange(initialPayload.length)))
+    }
+
+    // SlowDNS (DNSTT) state
+    var slowDnsResolver by remember(editingNode) {
+        mutableStateOf(editingNode?.dnsResolver ?: "1.1.1.1:53")
+    }
+    var slowDnsMode by remember(editingNode) {
+        mutableStateOf(editingNode?.dnsMode ?: "udp")
+    }
+    var slowDnsNameserver by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.nameserver
+                ?: editingNode?.takeIf { it.protocol == VpnProtocol.SLOWDNS }?.host
+                ?: ""
+        )
+    }
+    var detectedSimDnsList by remember {
+        mutableStateOf<List<String>>(emptyList())
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -5679,7 +6815,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS • .pao/.vip/.txt",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • .pao/.vip",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -5754,7 +6890,7 @@ fun AddImportServerBottomSheet(
                     // ============================================================
                     0 -> {
                         Text(
-                            text = "Paste vless://, vmess://, ss://, ssh://, or encrypted paolock:// links (multiple lines supported).",
+                            text = "Paste vless://, vmess://, ss://, ssh://, slowdns://, or encrypted paolock:// links (multiple lines supported).",
                             color = TextSecondary,
                             fontSize = 12.sp
                         )
@@ -5766,7 +6902,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\\npaolock://...",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -5948,68 +7084,243 @@ fun AddImportServerBottomSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = serverHost,
-                                onValueChange = { serverHost = it },
-                                label = {
-                                    Text(
-                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Host / IP" else "Host / IP",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1.7f)
-                            )
-                            OutlinedTextField(
-                                value = serverPortText,
-                                onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                label = {
-                                    Text(
-                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Port" else "Port (1-65535)",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
+                        if (selectedProtocol != VpnProtocol.SLOWDNS) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = serverHost,
+                                    onValueChange = { serverHost = it },
+                                    label = {
+                                        Text(
+                                            text = if (selectedProtocol == VpnProtocol.SSH) "SSH Host / IP" else "Host / IP",
+                                            color = TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.7f)
+                                )
+                                OutlinedTextField(
+                                    value = serverPortText,
+                                    onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = {
+                                        Text(
+                                            text = if (selectedProtocol == VpnProtocol.SSH) "SSH Port" else "Port (1-65535)",
+                                            color = TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (selectedProtocol == VpnProtocol.SSH) "Quick SSH Port" else "Quick Port",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val quickPorts = if (selectedProtocol == VpnProtocol.SSH) {
+                                        listOf("22", "80", "443", "8080", "8880", "2052", "2086")
+                                    } else {
+                                        listOf("80", "443", "2052", "2086", "8080", "8443", "8880")
+                                    }
+                                    quickPorts.forEach { qp ->
+                                        FilterChipButton(
+                                            label = qp,
+                                            selected = serverPortText == qp,
+                                            onClick = { serverPortText = qp }
+                                        )
+                                    }
+                                }
+                            }
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (selectedProtocol == VpnProtocol.SLOWDNS) {
                             Text(
-                                text = if (selectedProtocol == VpnProtocol.SSH) "Quick SSH Port" else "Quick Port",
+                                text = "DNS Mode",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                val quickPorts = if (selectedProtocol == VpnProtocol.SSH) {
-                                    listOf("22", "80", "443", "8080", "8880", "2052", "2086")
-                                } else {
-                                    listOf("80", "443", "2052", "2086", "8080", "8443", "8880")
-                                }
-                                quickPorts.forEach { qp ->
+                                listOf(
+                                    "udp" to "UDP",
+                                    "doh" to "DoH",
+                                    "dot" to "DoT"
+                                ).forEach { (modeKey, modeLabel) ->
                                     FilterChipButton(
-                                        label = qp,
-                                        selected = serverPortText == qp,
-                                        onClick = { serverPortText = qp }
+                                        label = modeLabel,
+                                        selected = slowDnsMode == modeKey,
+                                        onClick = { slowDnsMode = modeKey }
                                     )
                                 }
                             }
-                        }
 
-                        if (selectedProtocol == VpnProtocol.SSH) {
+                            OutlinedTextField(
+                                value = slowDnsResolver,
+                                onValueChange = { slowDnsResolver = it },
+                                label = {
+                                    Text(
+                                        text = when (slowDnsMode) {
+                                            "doh" -> "Custom DoH Resolver URL"
+                                            "dot" -> "Custom DoT Host / IP:Port"
+                                            else -> "Custom DNS IP / Resolver (:Port)"
+                                        },
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        text = when (slowDnsMode) {
+                                            "doh" -> "https://1.1.1.1/dns-query"
+                                            "dot" -> "1.1.1.1:853"
+                                            else -> "1.1.1.1:53 or Carrier SIM DNS IP"
+                                        },
+                                        color = TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val detected = SlowDnsTunnelManager.detectActiveNetworkDns(context)
+                                        detectedSimDnsList = detected
+                                        if (detected.isNotEmpty()) {
+                                            val firstDns = detected.first()
+                                            slowDnsMode = "udp"
+                                            slowDnsResolver = if (firstDns.contains(":")) firstDns else "$firstDns:53"
+                                            statusNotice = "Detected SIM/Network DNS: \${detected.joinToString(", ")}"
+                                            formError = null
+                                        } else {
+                                            formError = "No active network DNS detected — enter any custom DNS IP manually"
+                                        }
+                                    },
+                                    border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.65f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = CyanBadge,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Auto-Detect Sim DNS",
+                                        color = CyanBadge,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            if (detectedSimDnsList.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    detectedSimDnsList.forEach { dnsIp ->
+                                        val withPort = if (dnsIp.contains(":")) dnsIp else "$dnsIp:53"
+                                        FilterChipButton(
+                                            label = withPort,
+                                            selected = slowDnsResolver == withPort || slowDnsResolver == dnsIp,
+                                            onClick = {
+                                                slowDnsMode = "udp"
+                                                slowDnsResolver = withPort
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = slowDnsNameserver,
+                                onValueChange = { slowDnsNameserver = it },
+                                label = { Text("Nameserver (NS Domain)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("ns.example.com", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            OutlinedTextField(
+                                value = publicKey,
+                                onValueChange = { publicKey = it },
+                                label = { Text("Public Key (DNSTT Pubkey)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("Hex public key from dnstt-server", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshUsername,
+                                    onValueChange = { sshUsername = it },
+                                    label = { Text("SSH User (Opt)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("Optional", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("SSH Pass (Opt)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("Optional", color = TextMuted, fontSize = 11.sp) },
+                                    visualTransformation = if (showSshPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                            Icon(
+                                                imageVector = if (showSshPassword) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle SSH Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                            }
+                        } else if (selectedProtocol == VpnProtocol.SSH) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = sshUsername,
@@ -6354,6 +7665,46 @@ fun AddImportServerBottomSheet(
 
                         Button(
                             onClick = {
+                                if (selectedProtocol == VpnProtocol.SLOWDNS) {
+                                    val cleanResolver = slowDnsResolver.trim()
+                                    val cleanNs = slowDnsNameserver.trim()
+                                    val cleanPubKey = publicKey.trim()
+                                    if (cleanResolver.isBlank()) {
+                                        formError = "Please enter Custom DNS IP / Resolver"
+                                        return@Button
+                                    }
+                                    if (cleanNs.isBlank()) {
+                                        formError = "Please enter Nameserver (NS Domain)"
+                                        return@Button
+                                    }
+                                    if (cleanPubKey.isBlank()) {
+                                        formError = "Please enter DNSTT Public Key"
+                                        return@Button
+                                    }
+                                    val normalizedMode = SlowDnsTunnelManager.normalizeDnsMode(slowDnsMode, cleanResolver)
+                                    val resolvedPort = ServerRepository.extractPortFromResolver(cleanResolver, normalizedMode)
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-\${System.currentTimeMillis()}",
+                                        name = serverName.trim().ifBlank { "SlowDNS $cleanNs" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.SLOWDNS,
+                                        host = cleanNs,
+                                        port = resolvedPort,
+                                        username = sshUsername.trim().ifBlank { null },
+                                        password = sshPassword.ifBlank { null },
+                                        dnsResolver = cleanResolver,
+                                        dnsMode = normalizedMode,
+                                        nameserver = cleanNs,
+                                        publicKey = cleanPubKey,
+                                        subtitle = "SlowDNS • \${normalizedMode.uppercase()} • $cleanResolver",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                    return@Button
+                                }
                                 val cleanHost = serverHost.trim()
                                 val port = serverPortText.toIntOrNull()
                                 if (cleanHost.isBlank()) {
@@ -6890,6 +8241,36 @@ jobs:
           done
           strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService|TProxyIsRunning" || true
 
+      - name: Set up Go for DNSTT (SlowDNS)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build libdnstt.so (DNSTT SlowDNS Client)
+        run: |
+          rm -rf /tmp/dnstt
+          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          cd /tmp/dnstt/dnstt-client
+
+          build_dnstt() {
+            local ABI="$1"
+            local GOARCH="$2"
+            local GOARM_ENV="$3"
+            local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            mkdir -p "$OUT_DIR"
+            echo "Building libdnstt.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
+            CGO_ENABLED=0 GOOS=android GOARCH="$GOARCH" GOARM="$GOARM_ENV" \\
+              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libdnstt.so" .
+            chmod 755 "$OUT_DIR/libdnstt.so"
+            ls -lh "$OUT_DIR/libdnstt.so"
+            file "$OUT_DIR/libdnstt.so" || true
+          }
+
+          build_dnstt "arm64-v8a" "arm64" ""
+          build_dnstt "armeabi-v7a" "arm" "7"
+          build_dnstt "x86_64" "amd64" ""
+          build_dnstt "x86" "386" ""
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -7127,6 +8508,15 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     summary:
       'JSch SSH session manager with RFC 1928 dynamic SOCKS5 server on 127.0.0.1:10808, direct-tcpip forwarding, DNS relay, and live byte counters.',
     content: SSH_WS_TUNNEL_MANAGER_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/SlowDnsTunnelManager.kt',
+    name: 'SlowDnsTunnelManager.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary:
+      'DNSTT SlowDNS engine launching libdnstt.so with custom UDP/DoH/DoT DNS resolvers, ConnectivityManager SIM DNS auto-detect, and JSch/direct SOCKS5 :10808 bridge.',
+    content: SLOW_DNS_TUNNEL_MANAGER_KT,
   },
   {
     path: 'app/src/main/java/com/pao/v2raynet/core/CrashReporter.kt',

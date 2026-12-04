@@ -1,6 +1,6 @@
-export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS';
+export type VpnProtocol = 'VLESS' | 'VMess' | 'Shadowsocks' | 'SSH WS' | 'SlowDNS';
 
-export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh';
+export type JsonProtocolKey = 'vless' | 'vmess' | 'shadowsocks' | 'ssh' | 'slowdns';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED';
 
@@ -22,6 +22,9 @@ export interface ServerNode {
   proxyHost?: string;
   proxyPort?: number;
   payload?: string;
+  dnsResolver?: string;
+  dnsMode?: string;
+  nameserver?: string;
   sni?: string;
   wsHost?: string;
   path?: string;
@@ -60,10 +63,22 @@ export interface RemoteServerConfigPayload {
     proxyHost?: string;
     proxyPort?: number;
     payload?: string;
+    dnsResolver?: string;
+    dns?: string;
+    dnsIp?: string;
+    resolver?: string;
+    dnsMode?: string;
+    mode?: string;
+    nameserver?: string;
+    ns?: string;
+    nsDomain?: string;
+    domain?: string;
     sni?: string;
     wsHost?: string;
     path?: string;
     publicKey?: string;
+    pubkey?: string;
+    pbk?: string;
     transport?: string;
     security?: string;
     flow?: string;
@@ -84,7 +99,7 @@ export interface RemoteServerConfigPayload {
 export interface LogEntry {
   id: string;
   timestamp: string;
-  level: 'INFO' | 'CORE' | 'WARN' | 'OK';
+  level: 'INFO' | 'CORE' | 'SLOWDNS' | 'WARN' | 'OK';
   message: string;
 }
 
@@ -101,6 +116,7 @@ export const PROTOCOL_FILTERS: Array<{ value: 'All' | VpnProtocol; label: string
   { value: 'VMess', label: 'VMess' },
   { value: 'Shadowsocks', label: 'Shadowsocks (SS)' },
   { value: 'SSH WS', label: 'SSH WS' },
+  { value: 'SlowDNS', label: 'SlowDNS' },
 ];
 
 export const PROTOCOL_META: Record<
@@ -119,12 +135,17 @@ export const PROTOCOL_META: Record<
     badgeLabel: 'SSH',
     filterLabel: 'SSH WS',
   },
+  slowdns: {
+    protocol: 'SlowDNS',
+    badgeLabel: 'DNSTT',
+    filterLabel: 'SlowDNS',
+  },
 };
 
 export const EMPTY_SERVERS_PAYLOAD: RemoteServerConfigPayload = {
   version: 'v1',
   announcement:
-    'Paste your VLESS / VMess / Shadowsocks / SSH WS subscription URL in Settings or Update to sync servers',
+    'Paste your VLESS / VMess / Shadowsocks / SSH WS / SlowDNS subscription URL in Settings or Update to sync servers',
   updatedAt: '',
   servers: [],
 };
@@ -145,69 +166,174 @@ function normalizeProtocolKey(rawProto?: string): JsonProtocolKey | null {
   ) {
     return 'ssh';
   }
+  if (
+    lower === 'slowdns' ||
+    lower === 'dnstt' ||
+    lower === 'dns' ||
+    lower === 'slow_dns' ||
+    lower === 'slow-dns'
+  ) {
+    return 'slowdns';
+  }
   return null;
 }
 
+export function normalizeSlowDnsMode(rawMode?: string, rawResolver = ''): 'udp' | 'doh' | 'dot' {
+  const lower = (rawMode || '').trim().toLowerCase();
+  if (lower === 'doh' || lower === 'https') return 'doh';
+  if (lower === 'dot' || lower === 'tls') return 'dot';
+  if (lower === 'udp') return 'udp';
+  const r = rawResolver.trim().toLowerCase();
+  if (r.startsWith('https://') || r.startsWith('http://')) return 'doh';
+  if (r.endsWith(':853')) return 'dot';
+  return 'udp';
+}
+
+export function extractPortFromDnsResolver(resolver: string, mode: string): number {
+  const clean = resolver.trim();
+  if (clean.toLowerCase().startsWith('https://')) {
+    const afterScheme = clean.slice(8).split('/')[0];
+    const colon = afterScheme.lastIndexOf(':');
+    if (colon > 0) {
+      const p = Number(afterScheme.slice(colon + 1));
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    }
+    return 443;
+  }
+  if (clean.toLowerCase().startsWith('http://')) {
+    return 80;
+  }
+  if (clean.startsWith('[')) {
+    const close = clean.indexOf(']');
+    if (close > 0 && close + 1 < clean.length && clean[close + 1] === ':') {
+      const p = Number(clean.slice(close + 2));
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    }
+  } else {
+    const firstColon = clean.indexOf(':');
+    const lastColon = clean.lastIndexOf(':');
+    if (lastColon > 0 && firstColon === lastColon) {
+      const p = Number(clean.slice(lastColon + 1));
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    }
+  }
+  if (mode === 'doh') return 443;
+  if (mode === 'dot') return 853;
+  return 53;
+}
+
 export function isSupportedProtocol(value?: string): value is VpnProtocol {
-  return value === 'VLESS' || value === 'VMess' || value === 'Shadowsocks' || value === 'SSH WS';
+  return (
+    value === 'VLESS' ||
+    value === 'VMess' ||
+    value === 'Shadowsocks' ||
+    value === 'SSH WS' ||
+    value === 'SlowDNS'
+  );
 }
 
 export function mapRemotePayloadToServers(
   payload: RemoteServerConfigPayload,
   isCustom = false
 ): ServerNode[] {
-  return payload.servers
-    .filter((item) => item.host && item.host.trim() && item.port >= 1 && item.port <= 65535)
-    .flatMap((item, idx) => {
-      const key = normalizeProtocolKey(item.protocol);
-      if (!key) return [];
-      const meta = PROTOCOL_META[key];
-      const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
-      const subtitleText =
-        item.info ||
-        (key === 'ssh' && item.proxyHost
-          ? `SSH WS • :${validPort} via ${item.proxyHost.trim()}:${item.proxyPort ?? validPort}`
-          : `${meta.protocol} • :${validPort}`);
+  return payload.servers.flatMap<ServerNode>((item, idx) => {
+    const key = normalizeProtocolKey(item.protocol);
+    if (!key) return [];
+    const meta = PROTOCOL_META[key];
+
+    if (key === 'slowdns') {
+      const ns = (item.nameserver || item.ns || item.nsDomain || item.domain || item.sni || item.host || '').trim();
+      const resolver = (
+        item.dnsResolver ||
+        item.dns ||
+        item.dnsIp ||
+        item.resolver ||
+        item.proxyHost ||
+        item.host ||
+        ''
+      ).trim();
+      if (!ns || !resolver) return [];
+      const mode = normalizeSlowDnsMode(item.dnsMode || item.mode, resolver);
+      const validPort = extractPortFromDnsResolver(resolver, mode);
+      const pubKey = (item.publicKey || item.pubkey || item.pbk || '').trim() || undefined;
+      const code = (item.countryCode || inferCountryCode(item.name || '', ns)).toLowerCase();
+      const subtitleText = item.info || `SlowDNS • ${mode.toUpperCase()} • ${resolver}`;
       return [
         {
-          id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
-          name: item.name || `${meta.badgeLabel} ${item.host}`,
-          countryCode: (item.countryCode || 'sg').toLowerCase(),
-          countryName: item.countryName || (item.countryCode || 'SG').toUpperCase(),
+          id: item.id || `${isCustom ? 'custom' : key}-${code}-${Date.now()}-${idx}`,
+          name: item.name || `SlowDNS ${ns}`,
+          countryCode: code,
+          countryName: item.countryName || code.toUpperCase(),
           protocol: meta.protocol,
           protocolKey: key,
           badgeLabel: meta.badgeLabel,
           port: validPort,
           subtitle: subtitleText,
           pingMs: item.pingMs ?? 0,
-          host: item.host.trim(),
-          uuid: item.uuid?.trim(),
-          username: item.username?.trim(),
+          host: ns,
+          username: item.username?.trim() || undefined,
           password: item.password,
-          proxyHost: item.proxyHost?.trim(),
-          proxyPort: item.proxyPort,
-          payload: item.payload,
-          sni: item.sni?.trim(),
-          wsHost: item.wsHost?.trim(),
-          path: item.path?.trim(),
-          publicKey: item.publicKey?.trim(),
-          transport: item.transport?.trim().toLowerCase(),
-          security: item.security?.trim().toLowerCase(),
-          flow: item.flow?.trim(),
-          fingerprint: item.fingerprint?.trim(),
-          shortId: item.shortId?.trim(),
-          alpn: item.alpn?.trim(),
-          alterId: item.alterId ?? 0,
-          vmessSecurity: item.vmessSecurity?.trim(),
-          encryption: item.encryption?.trim(),
-          cipher: item.cipher?.trim(),
-          allowInsecure: item.allowInsecure ?? false,
+          dnsResolver: resolver,
+          dnsMode: mode,
+          nameserver: ns,
+          publicKey: pubKey,
           info: subtitleText,
           isProtected: item.isProtected ?? false,
           isCustom,
         },
       ];
-    });
+    }
+
+    if (!item.host || !item.host.trim() || item.port < 1 || item.port > 65535) {
+      return [];
+    }
+
+    const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
+    const subtitleText =
+      item.info ||
+      (key === 'ssh' && item.proxyHost
+        ? `SSH WS • :${validPort} via ${item.proxyHost.trim()}:${item.proxyPort ?? validPort}`
+        : `${meta.protocol} • :${validPort}`);
+    return [
+      {
+        id: item.id || `${isCustom ? 'custom' : key}-${item.countryCode || 'sg'}-${Date.now()}-${idx}`,
+        name: item.name || `${meta.badgeLabel} ${item.host}`,
+        countryCode: (item.countryCode || 'sg').toLowerCase(),
+        countryName: item.countryName || (item.countryCode || 'SG').toUpperCase(),
+        protocol: meta.protocol,
+        protocolKey: key,
+        badgeLabel: meta.badgeLabel,
+        port: validPort,
+        subtitle: subtitleText,
+        pingMs: item.pingMs ?? 0,
+        host: item.host.trim(),
+        uuid: item.uuid?.trim(),
+        username: item.username?.trim(),
+        password: item.password,
+        proxyHost: item.proxyHost?.trim(),
+        proxyPort: item.proxyPort,
+        payload: item.payload,
+        sni: item.sni?.trim(),
+        wsHost: item.wsHost?.trim(),
+        path: item.path?.trim(),
+        publicKey: item.publicKey?.trim(),
+        transport: item.transport?.trim().toLowerCase(),
+        security: item.security?.trim().toLowerCase(),
+        flow: item.flow?.trim(),
+        fingerprint: item.fingerprint?.trim(),
+        shortId: item.shortId?.trim(),
+        alpn: item.alpn?.trim(),
+        alterId: item.alterId ?? 0,
+        vmessSecurity: item.vmessSecurity?.trim(),
+        encryption: item.encryption?.trim(),
+        cipher: item.cipher?.trim(),
+        allowInsecure: item.allowInsecure ?? false,
+        info: subtitleText,
+        isProtected: item.isProtected ?? false,
+        isCustom,
+      },
+    ];
+  });
 }
 
 function encodeBase64UrlUtf8(text: string): string {
@@ -314,7 +440,7 @@ export function parseShareUri(
       if (!key) {
         return {
           ok: false,
-          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks, SSH WS supported)',
+          error: 'Unsupported protocol in paolock:// (only VLESS, VMess, Shadowsocks, SSH WS, SlowDNS supported)',
         };
       }
       const meta = PROTOCOL_META[key];
@@ -589,9 +715,147 @@ export function parseShareUri(
       };
     }
 
+    if (lower.startsWith('slowdns://') || lower.startsWith('dnstt://')) {
+      const afterScheme = raw.slice(raw.indexOf('://') + 3).trim();
+      const beforeFrag = afterScheme.split('#')[0];
+      const rawFrag = afterScheme.includes('#') ? decodeURIComponent(afterScheme.slice(afterScheme.indexOf('#') + 1)) : '';
+
+      if (!beforeFrag.includes('?') && !beforeFrag.includes('@') && !beforeFrag.includes('.')) {
+        try {
+          const decoded = decodeBase64Flexible(beforeFrag);
+          if (decoded.trim().startsWith('{')) {
+            const obj = JSON.parse(decoded) as Record<string, unknown>;
+            const ns = String(obj.ns || obj.nameserver || obj.domain || obj.host || '').trim();
+            const resolver = String(obj.dns || obj.dnsResolver || obj.dnsIp || obj.resolver || '1.1.1.1:53').trim();
+            const pubKey = String(obj.pubkey || obj.publicKey || obj.pbk || '').trim();
+            if (!ns || !pubKey) {
+              return { ok: false, error: 'Missing nameserver or pubkey in slowdns:// JSON' };
+            }
+            const mode = normalizeSlowDnsMode(String(obj.mode || obj.dnsMode || ''), resolver);
+            const resolvedPort = extractPortFromDnsResolver(resolver, mode);
+            const remark = String(obj.ps || obj.name || obj.remark || rawFrag || `SlowDNS ${ns}`).trim();
+            const country = inferCountryCode(remark, ns);
+            return {
+              ok: true,
+              node: {
+                id: `custom-${Date.now()}`,
+                name: remark,
+                countryCode: country,
+                countryName: country.toUpperCase(),
+                protocol: 'SlowDNS',
+                protocolKey: 'slowdns',
+                badgeLabel: 'DNSTT',
+                port: resolvedPort,
+                host: ns,
+                username: String(obj.user || obj.username || '').trim() || undefined,
+                password: obj.pass !== undefined ? String(obj.pass) : obj.password !== undefined ? String(obj.password) : undefined,
+                dnsResolver: resolver,
+                dnsMode: mode,
+                nameserver: ns,
+                publicKey: pubKey,
+                subtitle: `SlowDNS • ${mode.toUpperCase()} • ${resolver}`,
+                info: `SlowDNS • ${mode.toUpperCase()} • ${resolver}`,
+                pingMs: 0,
+                isProtected: false,
+                isCustom: true,
+              },
+            };
+          }
+        } catch {
+          // Fall through to URL-style parser
+        }
+      }
+
+      const { userInfo, host: parsedHost, params, fragment } = splitUriParts(raw, 53);
+      const ns =
+        params.get('ns')?.trim() ||
+        params.get('nameserver')?.trim() ||
+        params.get('domain')?.trim() ||
+        parsedHost;
+      if (!ns) return { ok: false, error: 'Missing nameserver in slowdns:// URI' };
+
+      let resolver =
+        params.get('dns')?.trim() ||
+        params.get('dnsResolver')?.trim() ||
+        params.get('resolver')?.trim() ||
+        params.get('dnsIp')?.trim() ||
+        (params.get('ns')?.trim() && parsedHost ? parsedHost : '1.1.1.1:53');
+
+      const dnsPortParam = Number(params.get('port'));
+      if (
+        Number.isInteger(dnsPortParam) &&
+        dnsPortParam >= 1 &&
+        dnsPortParam <= 65535 &&
+        !resolver.includes(':') &&
+        !resolver.toLowerCase().startsWith('http')
+      ) {
+        resolver = `${resolver}:${dnsPortParam}`;
+      }
+
+      const mode = normalizeSlowDnsMode(
+        params.get('mode') || params.get('dnsMode') || params.get('type') || undefined,
+        resolver
+      );
+
+      let pubKey =
+        params.get('pubkey')?.trim() ||
+        params.get('publicKey')?.trim() ||
+        params.get('pbk')?.trim() ||
+        params.get('key')?.trim() ||
+        '';
+
+      let username = params.get('user')?.trim() || params.get('username')?.trim() || undefined;
+      let password = params.get('pass') ?? params.get('password') ?? undefined;
+
+      if (userInfo) {
+        if (userInfo.includes(':')) {
+          const colonIdx = userInfo.indexOf(':');
+          if (!username) username = userInfo.slice(0, colonIdx).trim() || undefined;
+          if (password === undefined) password = userInfo.slice(colonIdx + 1);
+        } else if (!pubKey && userInfo.length >= 32) {
+          pubKey = userInfo.trim();
+        } else if (!username) {
+          username = userInfo.trim();
+        }
+      }
+
+      if (!pubKey) {
+        return { ok: false, error: 'Missing public key (pubkey=) in slowdns:// URI' };
+      }
+
+      const resolvedPort = extractPortFromDnsResolver(resolver, mode);
+      const remark = fragment || `SlowDNS ${ns}`;
+      const country = inferCountryCode(remark, ns);
+      return {
+        ok: true,
+        node: {
+          id: `custom-${Date.now()}`,
+          name: remark,
+          countryCode: country,
+          countryName: country.toUpperCase(),
+          protocol: 'SlowDNS',
+          protocolKey: 'slowdns',
+          badgeLabel: 'DNSTT',
+          port: resolvedPort,
+          host: ns,
+          username,
+          password,
+          dnsResolver: resolver,
+          dnsMode: mode,
+          nameserver: ns,
+          publicKey: pubKey,
+          subtitle: `SlowDNS • ${mode.toUpperCase()} • ${resolver}`,
+          info: `SlowDNS • ${mode.toUpperCase()} • ${resolver}`,
+          pingMs: 0,
+          isProtected: false,
+          isCustom: true,
+        },
+      };
+    }
+
     return {
       ok: false,
-      error: 'Unsupported scheme. Use vless://, vmess://, ss://, ssh://, or paolock://',
+      error: 'Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, or paolock://',
     };
   } catch {
     return { ok: false, error: 'Could not parse URI configuration' };
@@ -687,7 +951,9 @@ export function importConfigText(
 
   return {
     ok: false,
-    error: lastError || 'No valid vless://, vmess://, ss://, ssh://, or paolock:// config found',
+    error:
+      lastError ||
+      'No valid vless://, vmess://, ss://, ssh://, slowdns://, or paolock:// config found',
   };
 }
 

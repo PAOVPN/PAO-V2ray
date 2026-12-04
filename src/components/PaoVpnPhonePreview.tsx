@@ -37,9 +37,11 @@ import {
   ServerNode,
   VpnProtocol,
   exportLockedConfig,
+  extractPortFromDnsResolver,
   formatBytes,
   importConfigText,
   isSupportedProtocol,
+  normalizeSlowDnsMode,
   parseSubscriptionPayload,
 } from '../data/vpnServers';
 import { CountryFlag } from './CountryFlag';
@@ -184,7 +186,7 @@ export function PaoVpnPhonePreview() {
       id: 'init-1',
       timestamp: nowTime(),
       level: 'INFO',
-      message: `Xray & SSH WS ready • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
+      message: `Xray, SSH WS & SlowDNS ready • ${initialCustom.length} custom + ${initialRemote.servers.length} cached nodes`,
     },
   ]);
   const [logExpanded, setLogExpanded] = useState(false);
@@ -227,6 +229,11 @@ export function PaoVpnPhonePreview() {
   const [manualProxyPort, setManualProxyPort] = useState('');
   const [manualSshUseTls, setManualSshUseTls] = useState(false);
   const [manualPayload, setManualPayload] = useState(DEFAULT_SSH_PAYLOAD);
+
+  // SlowDNS (DNSTT) state
+  const [manualDnsResolver, setManualDnsResolver] = useState('1.1.1.1:53');
+  const [manualDnsMode, setManualDnsMode] = useState<'udp' | 'doh' | 'dot'>('udp');
+  const [manualNameserver, setManualNameserver] = useState('');
 
   // Split Tunneling & Settings toggles
   const [splitBanking, setSplitBanking] = useState(true);
@@ -403,11 +410,20 @@ export function PaoVpnPhonePreview() {
       setManualAlterId(String(nodeToEdit.alterId ?? 0));
       setManualVmessSec(nodeToEdit.vmessSecurity || 'auto');
       setManualSshUser(nodeToEdit.username || '');
-      setManualSshPass(nodeToEdit.protocol === 'SSH WS' ? rawPass : '');
+      setManualSshPass(
+        nodeToEdit.protocol === 'SSH WS' || nodeToEdit.protocol === 'SlowDNS' ? rawPass : ''
+      );
       setManualProxyHost(nodeToEdit.proxyHost || '');
       setManualProxyPort(nodeToEdit.proxyPort ? String(nodeToEdit.proxyPort) : '');
       setManualSshUseTls(nodeToEdit.protocol === 'SSH WS' && nodeToEdit.security === 'tls');
       setManualPayload(nodeToEdit.payload ?? '');
+      setManualDnsResolver(nodeToEdit.dnsResolver || '1.1.1.1:53');
+      setManualDnsMode(
+        normalizeSlowDnsMode(nodeToEdit.dnsMode, nodeToEdit.dnsResolver || '1.1.1.1:53')
+      );
+      setManualNameserver(
+        nodeToEdit.nameserver || (nodeToEdit.protocol === 'SlowDNS' ? nodeToEdit.host : '')
+      );
     } else {
       setEditingNode(null);
       setCustomTab(tab);
@@ -433,6 +449,9 @@ export function PaoVpnPhonePreview() {
       setManualProxyPort('');
       setManualSshUseTls(false);
       setManualPayload(DEFAULT_SSH_PAYLOAD);
+      setManualDnsResolver('1.1.1.1:53');
+      setManualDnsMode('udp');
+      setManualNameserver('');
     }
     setActiveModal('custom');
   };
@@ -563,7 +582,39 @@ export function PaoVpnPhonePreview() {
       setTotalUp(0);
       const activeNode = selectedServer;
 
-      if (activeNode.protocol === 'SSH WS') {
+      if (activeNode.protocol === 'SlowDNS') {
+        const resolver = activeNode.dnsResolver || '1.1.1.1:53';
+        const mode = normalizeSlowDnsMode(activeNode.dnsMode, resolver);
+        const flag = mode === 'doh' ? '-doh' : mode === 'dot' ? '-dot' : '-udp';
+        const nsDomain = activeNode.nameserver || activeNode.host;
+        appendLog(
+          'SLOWDNS',
+          `[1/3] Starting libdnstt.so (${flag} ${resolver}, ns=${nsDomain} -> 127.0.0.1:7000)`
+        );
+
+        const t1 = window.setTimeout(() => {
+          appendLog(
+            'SLOWDNS',
+            activeNode.username
+              ? `DNSTT 127.0.0.1:7000 -> JSch SSH (${activeNode.username}) -> SOCKS5 127.0.0.1:10808`
+              : 'DNSTT 127.0.0.1:7000 -> Direct SOCKS5 relay listening on 127.0.0.1:10808'
+          );
+        }, 550);
+
+        const t2 = window.setTimeout(() => {
+          appendLog(
+            'INFO',
+            '[2/3] VpnService.Builder (addDisallowedApplication) -> TProxyService (hev-socks5-tunnel)'
+          );
+          setConnectionState('CONNECTED');
+          appendLog(
+            'OK',
+            `[3/3] Connected to ${activeNode.name} (SlowDNS ${mode.toUpperCase()} :${activeNode.port}) • hev-socks5-tunnel active`
+          );
+        }, 1350);
+
+        timersRef.current.push(t1, t2);
+      } else if (activeNode.protocol === 'SSH WS') {
         const proxyTarget = activeNode.proxyHost
           ? `${activeNode.proxyHost}:${activeNode.proxyPort ?? activeNode.port}`
           : `${activeNode.host}:${activeNode.port}`;
@@ -661,6 +712,51 @@ export function PaoVpnPhonePreview() {
   };
 
   const handleSaveManualNode = () => {
+    if (manualProtocol === 'SlowDNS') {
+      const cleanResolver = manualDnsResolver.trim();
+      const cleanNs = manualNameserver.trim();
+      const cleanPubKey = manualPubKey.trim();
+      if (!cleanResolver) {
+        setFormError('Please enter Custom DNS IP / Resolver.');
+        return;
+      }
+      if (!cleanNs) {
+        setFormError('Please enter Nameserver (NS Domain).');
+        return;
+      }
+      if (!cleanPubKey) {
+        setFormError('Please enter DNSTT Public Key.');
+        return;
+      }
+      const mode = normalizeSlowDnsMode(manualDnsMode, cleanResolver);
+      const resolvedPort = extractPortFromDnsResolver(cleanResolver, mode);
+      const sub = `SlowDNS • ${mode.toUpperCase()} • ${cleanResolver}`;
+      const node: ServerNode = {
+        id: editingNode?.id || `custom-${Date.now()}`,
+        name: manualName.trim() || `SlowDNS ${cleanNs}`,
+        countryCode: editingNode?.countryCode || 'sg',
+        countryName: editingNode?.countryName || 'SG',
+        protocol: 'SlowDNS',
+        protocolKey: 'slowdns',
+        badgeLabel: 'DNSTT',
+        port: resolvedPort,
+        host: cleanNs,
+        username: manualSshUser.trim() || undefined,
+        password: manualSshPass || undefined,
+        dnsResolver: cleanResolver,
+        dnsMode: mode,
+        nameserver: cleanNs,
+        publicKey: cleanPubKey,
+        subtitle: sub,
+        info: sub,
+        pingMs: editingNode?.pingMs ?? 0,
+        isProtected: editingNode?.isProtected ?? false,
+        isCustom: true,
+      };
+      saveCustomNodes([node]);
+      return;
+    }
+
     const cleanHost = manualHost.trim();
     const port = Number(manualPort);
     if (!cleanHost) {
@@ -858,7 +954,7 @@ export function PaoVpnPhonePreview() {
               </span>
             </div>
             <p className="text-[11px] text-slate-400 truncate">
-              Xray Core • VLESS / VMess / SS / SSH WS
+              Xray, SSH WS &amp; SlowDNS • VLESS / VMess / SS / SSH / DNSTT
             </p>
           </div>
         </div>
@@ -1160,7 +1256,7 @@ export function PaoVpnPhonePreview() {
                     ? 'text-[#00E676]'
                     : entry.level === 'WARN'
                       ? 'text-[#FF3B30]'
-                      : entry.level === 'CORE'
+                      : entry.level === 'CORE' || entry.level === 'SLOWDNS'
                         ? 'text-[#00B8D4]'
                         : 'text-slate-400';
 
@@ -1237,7 +1333,7 @@ export function PaoVpnPhonePreview() {
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-slate-50">Select Server Node</h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks · SSH WS
+                  VLESS · VMess · Shadowsocks · SSH WS · SlowDNS
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1289,21 +1385,29 @@ export function PaoVpnPhonePreview() {
                   </div>
                   <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
                     {servers.length === 0
-                      ? 'Tap + Add above to paste vless://, vmess://, ss://, ssh:// links or tap Update in the bottom bar to sync your subscription URL.'
+                      ? 'Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL.'
                       : `No servers found for ${protocolFilter}. Switch filter to All.`}
                   </p>
                 </div>
               ) : (
                 filteredServers.map((node) => {
                   const isCurrent = selectedServer !== null && node.id === selectedServer.id;
-                  const endpointMeta = [
-                    node.host,
-                    node.proxyHost ? `Proxy: ${node.proxyHost}:${node.proxyPort ?? node.port}` : null,
-                    node.sni ? `SNI: ${node.sni}` : null,
-                    node.path ? `Path: ${node.path}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
+                  const endpointMeta =
+                    node.protocol === 'SlowDNS'
+                      ? [
+                          `DNS: ${node.dnsResolver || node.host} (${(node.dnsMode || 'udp').toUpperCase()})`,
+                          node.nameserver ? `NS: ${node.nameserver}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
+                      : [
+                          node.host,
+                          node.proxyHost ? `Proxy: ${node.proxyHost}:${node.proxyPort ?? node.port}` : null,
+                          node.sni ? `SNI: ${node.sni}` : null,
+                          node.path ? `Path: ${node.path}` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
 
                   return (
                     <div
@@ -1421,7 +1525,7 @@ export function PaoVpnPhonePreview() {
                   {editingNode ? 'Edit Server Configuration' : 'Add / Import Server'}
                 </h2>
                 <p className="text-[11px] text-slate-400 truncate">
-                  VLESS · VMess · Shadowsocks · SSH WS · .pao/.vip/.txt
+                  VLESS · VMess · Shadowsocks · SSH WS · SlowDNS · .pao/.vip
                 </p>
               </div>
               <button
@@ -1476,7 +1580,8 @@ export function PaoVpnPhonePreview() {
                     Paste <span className="font-mono text-slate-200">vless://</span>,{' '}
                     <span className="font-mono text-slate-200">vmess://</span>,{' '}
                     <span className="font-mono text-slate-200">ss://</span>,{' '}
-                    <span className="font-mono text-slate-200">ssh://</span>, or encrypted{' '}
+                    <span className="font-mono text-slate-200">ssh://</span>,{' '}
+                    <span className="font-mono text-slate-200">slowdns://</span>, or{' '}
                     <span className="font-mono text-slate-200">paolock://</span> links.
                   </p>
                   <textarea
@@ -1486,7 +1591,7 @@ export function PaoVpnPhonePreview() {
                       setUriInput(e.target.value);
                       setFormError(null);
                     }}
-                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;ssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS&#10;paolock://..."
+                    placeholder="vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80&#10;ssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS&#10;slowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS"
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none p-2.5 text-[11px] font-mono text-slate-100 placeholder:text-slate-600"
                   />
                   <div className="grid grid-cols-5 gap-2">
@@ -1596,46 +1701,157 @@ export function PaoVpnPhonePreview() {
                     className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs text-slate-100 placeholder:text-slate-600"
                   />
 
-                  <div className="grid grid-cols-3 gap-2">
-                    <input
-                      type="text"
-                      value={manualHost}
-                      onChange={(e) => setManualHost(e.target.value)}
-                      placeholder={manualProtocol === 'SSH WS' ? 'SSH Host / IP' : 'Host / IP'}
-                      className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                    />
-                    <input
-                      type="text"
-                      value={manualPort}
-                      onChange={(e) => setManualPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-                      placeholder={manualProtocol === 'SSH WS' ? 'SSH Port' : 'Port'}
-                      className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
-                    />
-                  </div>
+                  {manualProtocol !== 'SlowDNS' && (
+                    <>
+                      <div className="grid grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={manualHost}
+                          onChange={(e) => setManualHost(e.target.value)}
+                          placeholder={manualProtocol === 'SSH WS' ? 'SSH Host / IP' : 'Host / IP'}
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <input
+                          type="text"
+                          value={manualPort}
+                          onChange={(e) => setManualPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                          placeholder={manualProtocol === 'SSH WS' ? 'SSH Port' : 'Port'}
+                          className="rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
 
-                  <div>
-                    <div className="text-[10px] font-semibold text-slate-400 mb-1">
-                      {manualProtocol === 'SSH WS' ? 'Quick SSH Port' : 'Quick Port'}
-                    </div>
-                    <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
-                      {(manualProtocol === 'SSH WS' ? SSH_QUICK_PORTS : QUICK_PORTS).map((qp) => (
-                        <button
-                          key={qp}
-                          type="button"
-                          onClick={() => setManualPort(qp)}
-                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
-                            manualPort === qp
-                              ? 'bg-[#00E676] text-[#0B1015]'
-                              : 'bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00E676]/50'
-                          }`}
-                        >
-                          {qp}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          {manualProtocol === 'SSH WS' ? 'Quick SSH Port' : 'Quick Port'}
+                        </div>
+                        <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-1">
+                          {(manualProtocol === 'SSH WS' ? SSH_QUICK_PORTS : QUICK_PORTS).map((qp) => (
+                            <button
+                              key={qp}
+                              type="button"
+                              onClick={() => setManualPort(qp)}
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualPort === qp
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38] hover:border-[#00E676]/50'
+                              }`}
+                            >
+                              {qp}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
 
-                  {manualProtocol === 'SSH WS' ? (
+                  {manualProtocol === 'SlowDNS' ? (
+                    <>
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 mb-1">
+                          DNS Mode
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(
+                            [
+                              ['udp', 'UDP'],
+                              ['doh', 'DoH'],
+                              ['dot', 'DoT'],
+                            ] as const
+                          ).map(([modeKey, label]) => (
+                            <button
+                              key={modeKey}
+                              type="button"
+                              onClick={() => setManualDnsMode(modeKey)}
+                              className={`px-3 py-1 rounded-full text-[10px] font-bold font-mono whitespace-nowrap transition-colors ${
+                                manualDnsMode === modeKey
+                                  ? 'bg-[#00E676] text-[#0B1015]'
+                                  : 'bg-[#131B24] text-slate-300 border border-[#1F2B38]'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={manualDnsResolver}
+                        onChange={(e) => setManualDnsResolver(e.target.value)}
+                        placeholder={
+                          manualDnsMode === 'doh'
+                            ? 'https://1.1.1.1/dns-query'
+                            : manualDnsMode === 'dot'
+                              ? '1.1.1.1:853'
+                              : 'Custom DNS IP:Port (e.g. 1.1.1.1:53 or SIM DNS)'
+                        }
+                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualDnsMode('udp');
+                          setManualDnsResolver('1.1.1.1:53');
+                          setStatusNotice(
+                            'Android device builds read SIM/Wi-Fi DNS via ConnectivityManager.getLinkProperties()'
+                          );
+                          setFormError(null);
+                        }}
+                        className="w-full py-2 rounded-xl border border-[#00B8D4]/60 bg-[#131B24] hover:bg-[#18222D] text-[11px] font-bold text-[#00B8D4] flex items-center justify-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Auto-Detect Sim DNS</span>
+                      </button>
+
+                      <input
+                        type="text"
+                        value={manualNameserver}
+                        onChange={(e) => setManualNameserver(e.target.value)}
+                        placeholder="Nameserver (NS Domain, e.g. ns.example.com)"
+                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                      />
+
+                      <input
+                        type="text"
+                        value={manualPubKey}
+                        onChange={(e) => setManualPubKey(e.target.value)}
+                        placeholder="Public Key (DNSTT Pubkey)"
+                        className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                      />
+
+                      <div className="grid grid-cols-5 gap-2">
+                        <input
+                          type="text"
+                          value={manualSshUser}
+                          onChange={(e) => setManualSshUser(e.target.value)}
+                          placeholder="SSH User (Opt)"
+                          className="col-span-2 rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <div className="col-span-3 relative">
+                          <input
+                            type={showSshPass ? 'text' : 'password'}
+                            value={manualSshPass}
+                            onChange={(e) => setManualSshPass(e.target.value)}
+                            placeholder="SSH Pass (Opt)"
+                            className="w-full rounded-xl bg-[#131B24] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none pl-3 pr-8 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Toggle SSH Password"
+                            onClick={() => setShowSshPass((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                          >
+                            {showSshPass ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  ) : manualProtocol === 'SSH WS' ? (
                     <>
                       <div className="grid grid-cols-5 gap-2">
                         <input
@@ -2149,8 +2365,8 @@ export function PaoVpnPhonePreview() {
                   PAO V2Ray NET Telegram
                 </h3>
                 <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                  Official channel @paov2raynet shares daily VLESS, VMess &amp; Shadowsocks Xray
-                  configs with zero ads.
+                  Official channel @paov2raynet shares daily VLESS, VMess, Shadowsocks, SSH WS
+                  &amp; SlowDNS configs with zero ads.
                 </p>
                 <div className="mt-4 flex justify-end">
                   <button

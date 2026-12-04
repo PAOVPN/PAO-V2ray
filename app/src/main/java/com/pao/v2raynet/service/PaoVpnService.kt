@@ -17,6 +17,7 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
@@ -56,6 +57,7 @@ class PaoVpnService : VpnService() {
     private var detachedTunFd: Int = -1
     private var coreController: CoreController? = null
     private var sshTunnelManager: SshWsTunnelManager? = null
+    private var slowDnsTunnelManager: SlowDnsTunnelManager? = null
 
     @Volatile
     private var tproxyStarted = false
@@ -94,10 +96,10 @@ class PaoVpnService : VpnService() {
                     null
                 }
 
-                if (node == null || node.host.isBlank()) {
+                if (node == null || (node.host.isBlank() && node.nameserver.isNullOrBlank())) {
                     // Always satisfy startForeground contract before stopping on API 26+/34+
                     startForegroundCompat(
-                        buildNotification("PAO V2Ray NET", "Xray", "Stopping...")
+                        buildNotification("PAO V2Ray NET", "VPN", "Stopping...")
                     )
                     VpnRuntimeState.appendLog("WARN", "Cannot start VPN: no valid server selected")
                     stopForegroundCompat()
@@ -161,34 +163,54 @@ class PaoVpnService : VpnService() {
                     throw IllegalStateException("Libv2ray.initCoreEnv failed: ${buildThrowableSummary(t)}", t)
                 }
 
-                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core OR SSH WS + Payload)
-                if (node.protocol == VpnProtocol.SSH) {
-                    val proxyDisplay = node.proxyHost?.takeIf { it.isNotBlank() }?.let {
-                        "$it:${node.proxyPort ?: node.port}"
-                    } ?: "${node.host}:${node.port}"
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting SSH WS SOCKS5 (127.0.0.1:10808) -> ${node.host}:${node.port} via $proxyDisplay"
-                    )
-                    val sshMgr = SshWsTunnelManager(this@PaoVpnService)
-                    sshTunnelManager = sshMgr
-                    sshMgr.start(node)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "SSH WS SOCKS5 listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
-                } else {
-                    VpnRuntimeState.appendLog(
-                        "CORE",
-                        "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
-                    )
-                    startXrayCoreSocks(node, bypassLan, muxEnabled)
-                    waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
-                    VpnRuntimeState.appendLog(
-                        "OK",
-                        "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
-                    )
+                // Step 1: Start local SOCKS5 proxy on 127.0.0.1:10808 (Xray-core, SSH WS, or SlowDNS)
+                when (node.protocol) {
+                    VpnProtocol.SLOWDNS -> {
+                        val dnsDisplay = node.dnsResolver?.takeIf { it.isNotBlank() } ?: "1.1.1.1:53"
+                        val nsDisplay = node.nameserver?.takeIf { it.isNotBlank() } ?: node.host
+                        val modeDisplay = SlowDnsTunnelManager.normalizeDnsMode(node.dnsMode, dnsDisplay).uppercase()
+                        VpnRuntimeState.appendLog(
+                            "SLOWDNS",
+                            "[1/3] Starting SlowDNS ($modeDisplay $dnsDisplay, ns=$nsDisplay) -> 127.0.0.1:10808"
+                        )
+                        val slowMgr = SlowDnsTunnelManager(this@PaoVpnService)
+                        slowDnsTunnelManager = slowMgr
+                        slowMgr.start(node)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "SlowDNS SOCKS5 listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
+                    VpnProtocol.SSH -> {
+                        val proxyDisplay = node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                            "$it:${node.proxyPort ?: node.port}"
+                        } ?: "${node.host}:${node.port}"
+                        VpnRuntimeState.appendLog(
+                            "CORE",
+                            "[1/3] Starting SSH WS SOCKS5 (127.0.0.1:10808) -> ${node.host}:${node.port} via $proxyDisplay"
+                        )
+                        val sshMgr = SshWsTunnelManager(this@PaoVpnService)
+                        sshTunnelManager = sshMgr
+                        sshMgr.start(node)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "SSH WS SOCKS5 listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
+                    else -> {
+                        VpnRuntimeState.appendLog(
+                            "CORE",
+                            "[1/3] Starting Xray-core SOCKS5 (127.0.0.1:10808) -> ${node.protocol.displayName} ${node.host}:${node.port}"
+                        )
+                        startXrayCoreSocks(node, bypassLan, muxEnabled)
+                        waitForLocalSocksPort(ConfigGenerator.LOCAL_SOCKS_HOST, ConfigGenerator.LOCAL_SOCKS_PORT)
+                        VpnRuntimeState.appendLog(
+                            "OK",
+                            "Xray-core listening on ${ConfigGenerator.LOCAL_SOCKS_HOST}:${ConfigGenerator.LOCAL_SOCKS_PORT}"
+                        )
+                    }
                 }
 
                 // Step 2: Establish Android VPN TUN interface with self-exclusion loop prevention
@@ -245,7 +267,10 @@ class PaoVpnService : VpnService() {
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
                 // Poll real outbound + TUN traffic counters
-                startTrafficStatsMonitor(node.protocol.displayName, isSsh = (node.protocol == VpnProtocol.SSH))
+                startTrafficStatsMonitor(
+                    node.protocol.displayName,
+                    useCustomTunnelCounters = (node.protocol == VpnProtocol.SSH || node.protocol == VpnProtocol.SLOWDNS)
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -425,15 +450,15 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTrafficStatsMonitor(protocolName: String, isSsh: Boolean) {
+    private fun startTrafficStatsMonitor(protocolName: String, useCustomTunnelCounters: Boolean) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var sessionDown = 0L
             var sessionUp = 0L
             var prevTproxyRx = 0L
             var prevTproxyTx = 0L
-            var prevSshDown = 0L
-            var prevSshUp = 0L
+            var prevLocalDown = 0L
+            var prevLocalUp = 0L
             var prevRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
             var prevTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
             var loggedActiveFlow = false
@@ -441,15 +466,16 @@ class PaoVpnService : VpnService() {
             while (isActive && VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED) {
                 delay(1000L)
 
-                if (isSsh) {
-                    val mgr = sshTunnelManager
-                    val currDown = mgr?.getTotalDownBytes() ?: 0L
-                    val currUp = mgr?.getTotalUpBytes() ?: 0L
+                if (useCustomTunnelCounters) {
+                    val currDown = (sshTunnelManager?.getTotalDownBytes() ?: 0L) +
+                        (slowDnsTunnelManager?.getTotalDownBytes() ?: 0L)
+                    val currUp = (sshTunnelManager?.getTotalUpBytes() ?: 0L) +
+                        (slowDnsTunnelManager?.getTotalUpBytes() ?: 0L)
                     if (currDown > 0L || currUp > 0L) {
-                        val deltaDown = (currDown - prevSshDown).coerceAtLeast(0L)
-                        val deltaUp = (currUp - prevSshUp).coerceAtLeast(0L)
-                        prevSshDown = currDown
-                        prevSshUp = currUp
+                        val deltaDown = (currDown - prevLocalDown).coerceAtLeast(0L)
+                        val deltaUp = (currUp - prevLocalUp).coerceAtLeast(0L)
+                        prevLocalDown = currDown
+                        prevLocalUp = currUp
                         sessionDown = currDown
                         sessionUp = currUp
                         VpnRuntimeState.updateTraffic(sessionDown, sessionUp, deltaDown, deltaUp)
@@ -552,6 +578,13 @@ class PaoVpnService : VpnService() {
             tproxyStarted = false
         }
         closeDetachedTunFd()
+
+        try {
+            slowDnsTunnelManager?.stop()
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "SlowDNS tunnel stop warning: ${buildThrowableSummary(t)}")
+        }
+        slowDnsTunnelManager = null
 
         try {
             sshTunnelManager?.stop()

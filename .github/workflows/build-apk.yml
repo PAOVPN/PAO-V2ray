@@ -71,6 +71,36 @@ jobs:
           done
           strings "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so" | grep -E "hev/htproxy|TProxyStartService|TProxyStopService|TProxyIsRunning" || true
 
+      - name: Set up Go for DNSTT (SlowDNS)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build libdnstt.so (DNSTT SlowDNS Client)
+        run: |
+          rm -rf /tmp/dnstt
+          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          cd /tmp/dnstt/dnstt-client
+
+          build_dnstt() {
+            local ABI="$1"
+            local GOARCH="$2"
+            local GOARM_ENV="$3"
+            local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
+            mkdir -p "$OUT_DIR"
+            echo "Building libdnstt.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
+            CGO_ENABLED=0 GOOS=android GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
+              go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libdnstt.so" .
+            chmod 755 "$OUT_DIR/libdnstt.so"
+            ls -lh "$OUT_DIR/libdnstt.so"
+            file "$OUT_DIR/libdnstt.so" || true
+          }
+
+          build_dnstt "arm64-v8a" "arm64" ""
+          build_dnstt "armeabi-v7a" "arm" "7"
+          build_dnstt "x86_64" "amd64" ""
+          build_dnstt "x86" "386" ""
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

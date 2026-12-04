@@ -143,6 +143,7 @@ import coil.request.ImageRequest
 import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
 import com.pao.v2raynet.data.ServerNode
@@ -589,7 +590,7 @@ fun PaoV2RayApp() {
             textContentColor = TextSecondary,
             title = { Text("PAO V2Ray NET Telegram", fontWeight = FontWeight.Bold) },
             text = {
-                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks & SSH WS updates.")
+                Text("Join @paov2raynet on Telegram for daily VLESS, VMess, Shadowsocks, SSH WS & SlowDNS updates.")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -692,7 +693,7 @@ fun TopHeaderBar(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Xray & SSH WS • VLESS / VMess / SS / SSH",
+                    text = "Xray, SSH WS & SlowDNS • VLESS / VMess / SS / SSH / DNSTT",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -1313,7 +1314,7 @@ fun ExpandableConnectionLogBar(
                             val levelColor = when (entry.level) {
                                 "OK" -> NeonGreen
                                 "WARN" -> DisconnectedRed
-                                "CORE" -> CyanBadge
+                                "CORE", "SLOWDNS" -> CyanBadge
                                 else -> TextSecondary
                             }
                             Text(
@@ -1463,7 +1464,7 @@ fun ServerSelectionBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -1546,7 +1547,7 @@ fun ServerSelectionBottomSheet(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = if (servers.isEmpty()) {
-                                "Tap + Add above to paste vless://, vmess://, ss://, ssh:// links or tap Update in the bottom bar to sync your subscription URL."
+                                "Tap + Add above to paste vless://, vmess://, ss://, ssh://, slowdns:// links or tap Update in the bottom bar to sync your subscription URL."
                             } else {
                                 "No servers found for ${activeFilter?.displayName}. Switch filter to All."
                             },
@@ -1634,12 +1635,20 @@ fun ServerSelectionBottomSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val detailLine = buildString {
-                                        append(node.host)
-                                        node.proxyHost?.takeIf { it.isNotBlank() }?.let {
-                                            append(" • Proxy: $it:${node.proxyPort ?: node.port}")
+                                        if (node.protocol == VpnProtocol.SLOWDNS) {
+                                            append("DNS: ${node.dnsResolver ?: node.host}")
+                                            append(" (${(node.dnsMode ?: "udp").uppercase()})")
+                                            node.nameserver?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • NS: $it")
+                                            }
+                                        } else {
+                                            append(node.host)
+                                            node.proxyHost?.takeIf { it.isNotBlank() }?.let {
+                                                append(" • Proxy: $it:${node.proxyPort ?: node.port}")
+                                            }
+                                            node.sni?.let { append(" • SNI: $it") }
+                                            node.path?.let { append(" • Path: $it") }
                                         }
-                                        node.sni?.let { append(" • SNI: $it") }
-                                        node.path?.let { append(" • Path: $it") }
                                     }
                                     Text(
                                         text = detailLine,
@@ -1961,7 +1970,11 @@ fun AddImportServerBottomSheet(
         mutableStateOf(editingNode?.username ?: "")
     }
     var sshPassword by remember(editingNode) {
-        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH) editingNode.password.orEmpty() else ""
+        val initialPass = if (editingNode?.protocol == VpnProtocol.SSH || editingNode?.protocol == VpnProtocol.SLOWDNS) {
+            editingNode.password.orEmpty()
+        } else {
+            ""
+        }
         mutableStateOf(initialPass)
     }
     var showSshPassword by remember { mutableStateOf(false) }
@@ -1981,6 +1994,24 @@ fun AddImportServerBottomSheet(
             "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
         }
         mutableStateOf(TextFieldValue(initialPayload, TextRange(initialPayload.length)))
+    }
+
+    // SlowDNS (DNSTT) state
+    var slowDnsResolver by remember(editingNode) {
+        mutableStateOf(editingNode?.dnsResolver ?: "1.1.1.1:53")
+    }
+    var slowDnsMode by remember(editingNode) {
+        mutableStateOf(editingNode?.dnsMode ?: "udp")
+    }
+    var slowDnsNameserver by remember(editingNode) {
+        mutableStateOf(
+            editingNode?.nameserver
+                ?: editingNode?.takeIf { it.protocol == VpnProtocol.SLOWDNS }?.host
+                ?: ""
+        )
+    }
+    var detectedSimDnsList by remember {
+        mutableStateOf<List<String>>(emptyList())
     }
 
     val openConfigFileLauncher = rememberLauncherForActivityResult(
@@ -2061,7 +2092,7 @@ fun AddImportServerBottomSheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "VLESS • VMess • Shadowsocks • SSH WS • .pao/.vip/.txt",
+                        text = "VLESS • VMess • Shadowsocks • SSH WS • SlowDNS • .pao/.vip",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )
@@ -2136,7 +2167,7 @@ fun AddImportServerBottomSheet(
                     // ============================================================
                     0 -> {
                         Text(
-                            text = "Paste vless://, vmess://, ss://, ssh://, or encrypted paolock:// links (multiple lines supported).",
+                            text = "Paste vless://, vmess://, ss://, ssh://, slowdns://, or encrypted paolock:// links (multiple lines supported).",
                             color = TextSecondary,
                             fontSize = 12.sp
                         )
@@ -2148,7 +2179,7 @@ fun AddImportServerBottomSheet(
                             },
                             placeholder = {
                                 Text(
-                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\npaolock://...",
+                                    "vless://uuid@host:80?type=ws&security=none&host=cdn.host#VLESS-80\nssh://user:pass@host:80?proxy=cdn.host:80#SSH-WS\nslowdns://ns.example.com?dns=1.1.1.1:53&mode=udp&pubkey=KEY#SlowDNS",
                                     color = TextMuted,
                                     fontSize = 11.sp
                                 )
@@ -2330,68 +2361,243 @@ fun AddImportServerBottomSheet(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = serverHost,
-                                onValueChange = { serverHost = it },
-                                label = {
-                                    Text(
-                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Host / IP" else "Host / IP",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1.7f)
-                            )
-                            OutlinedTextField(
-                                value = serverPortText,
-                                onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                label = {
-                                    Text(
-                                        text = if (selectedProtocol == VpnProtocol.SSH) "SSH Port" else "Port (1-65535)",
-                                        color = TextSecondary,
-                                        fontSize = 11.sp
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                colors = fieldColors,
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
+                        if (selectedProtocol != VpnProtocol.SLOWDNS) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = serverHost,
+                                    onValueChange = { serverHost = it },
+                                    label = {
+                                        Text(
+                                            text = if (selectedProtocol == VpnProtocol.SSH) "SSH Host / IP" else "Host / IP",
+                                            color = TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    placeholder = { Text("cdn.example.com", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.7f)
+                                )
+                                OutlinedTextField(
+                                    value = serverPortText,
+                                    onValueChange = { serverPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = {
+                                        Text(
+                                            text = if (selectedProtocol == VpnProtocol.SSH) "SSH Port" else "Port (1-65535)",
+                                            color = TextSecondary,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (selectedProtocol == VpnProtocol.SSH) "Quick SSH Port" else "Quick Port",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val quickPorts = if (selectedProtocol == VpnProtocol.SSH) {
+                                        listOf("22", "80", "443", "8080", "8880", "2052", "2086")
+                                    } else {
+                                        listOf("80", "443", "2052", "2086", "8080", "8443", "8880")
+                                    }
+                                    quickPorts.forEach { qp ->
+                                        FilterChipButton(
+                                            label = qp,
+                                            selected = serverPortText == qp,
+                                            onClick = { serverPortText = qp }
+                                        )
+                                    }
+                                }
+                            }
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (selectedProtocol == VpnProtocol.SLOWDNS) {
                             Text(
-                                text = if (selectedProtocol == VpnProtocol.SSH) "Quick SSH Port" else "Quick Port",
+                                text = "DNS Mode",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                val quickPorts = if (selectedProtocol == VpnProtocol.SSH) {
-                                    listOf("22", "80", "443", "8080", "8880", "2052", "2086")
-                                } else {
-                                    listOf("80", "443", "2052", "2086", "8080", "8443", "8880")
-                                }
-                                quickPorts.forEach { qp ->
+                                listOf(
+                                    "udp" to "UDP",
+                                    "doh" to "DoH",
+                                    "dot" to "DoT"
+                                ).forEach { (modeKey, modeLabel) ->
                                     FilterChipButton(
-                                        label = qp,
-                                        selected = serverPortText == qp,
-                                        onClick = { serverPortText = qp }
+                                        label = modeLabel,
+                                        selected = slowDnsMode == modeKey,
+                                        onClick = { slowDnsMode = modeKey }
                                     )
                                 }
                             }
-                        }
 
-                        if (selectedProtocol == VpnProtocol.SSH) {
+                            OutlinedTextField(
+                                value = slowDnsResolver,
+                                onValueChange = { slowDnsResolver = it },
+                                label = {
+                                    Text(
+                                        text = when (slowDnsMode) {
+                                            "doh" -> "Custom DoH Resolver URL"
+                                            "dot" -> "Custom DoT Host / IP:Port"
+                                            else -> "Custom DNS IP / Resolver (:Port)"
+                                        },
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        text = when (slowDnsMode) {
+                                            "doh" -> "https://1.1.1.1/dns-query"
+                                            "dot" -> "1.1.1.1:853"
+                                            else -> "1.1.1.1:53 or Carrier SIM DNS IP"
+                                        },
+                                        color = TextMuted,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val detected = SlowDnsTunnelManager.detectActiveNetworkDns(context)
+                                        detectedSimDnsList = detected
+                                        if (detected.isNotEmpty()) {
+                                            val firstDns = detected.first()
+                                            slowDnsMode = "udp"
+                                            slowDnsResolver = if (firstDns.contains(":")) firstDns else "$firstDns:53"
+                                            statusNotice = "Detected SIM/Network DNS: ${detected.joinToString(", ")}"
+                                            formError = null
+                                        } else {
+                                            formError = "No active network DNS detected — enter any custom DNS IP manually"
+                                        }
+                                    },
+                                    border = BorderStroke(1.dp, CyanBadge.copy(alpha = 0.65f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = CyanBadge,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Auto-Detect Sim DNS",
+                                        color = CyanBadge,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+
+                            if (detectedSimDnsList.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    detectedSimDnsList.forEach { dnsIp ->
+                                        val withPort = if (dnsIp.contains(":")) dnsIp else "$dnsIp:53"
+                                        FilterChipButton(
+                                            label = withPort,
+                                            selected = slowDnsResolver == withPort || slowDnsResolver == dnsIp,
+                                            onClick = {
+                                                slowDnsMode = "udp"
+                                                slowDnsResolver = withPort
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = slowDnsNameserver,
+                                onValueChange = { slowDnsNameserver = it },
+                                label = { Text("Nameserver (NS Domain)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("ns.example.com", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            OutlinedTextField(
+                                value = publicKey,
+                                onValueChange = { publicKey = it },
+                                label = { Text("Public Key (DNSTT Pubkey)", color = TextSecondary, fontSize = 11.sp) },
+                                placeholder = { Text("Hex public key from dnstt-server", color = TextMuted, fontSize = 11.sp) },
+                                colors = fieldColors,
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = sshUsername,
+                                    onValueChange = { sshUsername = it },
+                                    label = { Text("SSH User (Opt)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("Optional", color = TextMuted, fontSize = 11.sp) },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = sshPassword,
+                                    onValueChange = { sshPassword = it },
+                                    label = { Text("SSH Pass (Opt)", color = TextSecondary, fontSize = 11.sp) },
+                                    placeholder = { Text("Optional", color = TextMuted, fontSize = 11.sp) },
+                                    visualTransformation = if (showSshPassword) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(onClick = { showSshPassword = !showSshPassword }) {
+                                            Icon(
+                                                imageVector = if (showSshPassword) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "Toggle SSH Password Visibility",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    colors = fieldColors,
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                            }
+                        } else if (selectedProtocol == VpnProtocol.SSH) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = sshUsername,
@@ -2736,6 +2942,46 @@ fun AddImportServerBottomSheet(
 
                         Button(
                             onClick = {
+                                if (selectedProtocol == VpnProtocol.SLOWDNS) {
+                                    val cleanResolver = slowDnsResolver.trim()
+                                    val cleanNs = slowDnsNameserver.trim()
+                                    val cleanPubKey = publicKey.trim()
+                                    if (cleanResolver.isBlank()) {
+                                        formError = "Please enter Custom DNS IP / Resolver"
+                                        return@Button
+                                    }
+                                    if (cleanNs.isBlank()) {
+                                        formError = "Please enter Nameserver (NS Domain)"
+                                        return@Button
+                                    }
+                                    if (cleanPubKey.isBlank()) {
+                                        formError = "Please enter DNSTT Public Key"
+                                        return@Button
+                                    }
+                                    val normalizedMode = SlowDnsTunnelManager.normalizeDnsMode(slowDnsMode, cleanResolver)
+                                    val resolvedPort = ServerRepository.extractPortFromResolver(cleanResolver, normalizedMode)
+                                    val node = ServerNode(
+                                        id = editingNode?.id ?: "custom-${System.currentTimeMillis()}",
+                                        name = serverName.trim().ifBlank { "SlowDNS $cleanNs" },
+                                        countryCode = editingNode?.countryCode ?: "sg",
+                                        countryName = editingNode?.countryName ?: "SG",
+                                        protocol = VpnProtocol.SLOWDNS,
+                                        host = cleanNs,
+                                        port = resolvedPort,
+                                        username = sshUsername.trim().ifBlank { null },
+                                        password = sshPassword.ifBlank { null },
+                                        dnsResolver = cleanResolver,
+                                        dnsMode = normalizedMode,
+                                        nameserver = cleanNs,
+                                        publicKey = cleanPubKey,
+                                        subtitle = "SlowDNS • ${normalizedMode.uppercase()} • $cleanResolver",
+                                        pingMs = editingNode?.pingMs ?: 0,
+                                        isProtected = editingNode?.isProtected ?: false,
+                                        isCustom = true
+                                    )
+                                    onSaveServers(listOf(node))
+                                    return@Button
+                                }
                                 val cleanHost = serverHost.trim()
                                 val port = serverPortText.toIntOrNull()
                                 if (cleanHost.isBlank()) {

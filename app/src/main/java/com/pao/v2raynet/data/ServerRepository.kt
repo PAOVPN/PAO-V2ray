@@ -7,6 +7,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
+import com.pao.v2raynet.core.SlowDnsTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -28,7 +29,8 @@ enum class VpnProtocol(
     VLESS("vless", "VLESS", "VLESS", "VLESS"),
     VMESS("vmess", "VMess", "VMess", "VMess"),
     SHADOWSOCKS("shadowsocks", "Shadowsocks", "SS", "Shadowsocks (SS)"),
-    SSH("ssh", "SSH WS", "SSH", "SSH WS");
+    SSH("ssh", "SSH WS", "SSH", "SSH WS"),
+    SLOWDNS("slowdns", "SlowDNS", "DNSTT", "SlowDNS");
 
     companion object {
         fun fromJsonKey(key: String?): VpnProtocol? {
@@ -38,6 +40,7 @@ enum class VpnProtocol(
                 "vmess" -> VMESS
                 "ss", "shadowsocks" -> SHADOWSOCKS
                 "ssh", "ssh-ws", "sshws", "ssh_ws", "ssh-ssl", "ssh-payload" -> SSH
+                "slowdns", "dnstt", "dns", "slow_dns", "slow-dns" -> SLOWDNS
                 else -> null
             }
         }
@@ -58,9 +61,16 @@ data class RemoteServerItem(
     val proxyHost: String? = null,
     val proxyPort: Int? = null,
     val payload: String? = null,
+    @SerializedName(value = "dnsResolver", alternate = ["dns", "dnsIp", "resolver"])
+    val dnsResolver: String? = null,
+    @SerializedName(value = "dnsMode", alternate = ["mode"])
+    val dnsMode: String? = null,
+    @SerializedName(value = "nameserver", alternate = ["ns", "nsDomain", "domain"])
+    val nameserver: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
+    @SerializedName(value = "publicKey", alternate = ["pubkey", "pbk"])
     val publicKey: String? = null,
     val transport: String? = null,
     val security: String? = null,
@@ -73,7 +83,7 @@ data class RemoteServerItem(
     val encryption: String? = null,
     val cipher: String? = null,
     val allowInsecure: Boolean = false,
-    val info: String = "Imported Config",
+    val info: String = "",
     val pingMs: Int = 0,
     val isProtected: Boolean = false
 )
@@ -100,6 +110,9 @@ data class ServerNode(
     val proxyHost: String? = null,
     val proxyPort: Int? = null,
     val payload: String? = null,
+    val dnsResolver: String? = null,
+    val dnsMode: String? = null,
+    val nameserver: String? = null,
     val sni: String? = null,
     val wsHost: String? = null,
     val path: String? = null,
@@ -291,7 +304,7 @@ class ServerRepository(context: Context) {
 
                     if (remoteBundle.servers.isEmpty()) {
                         return@withContext Result.failure(
-                            IllegalStateException("Subscription contains 0 valid VLESS/VMess/SS/SSH servers")
+                            IllegalStateException("Subscription contains 0 valid servers")
                         )
                     }
 
@@ -318,7 +331,6 @@ class ServerRepository(context: Context) {
                         val resp = gson.fromJson(obj, RemoteServerResponse::class.java)
                         val mapped = resp?.servers.orEmpty()
                             .mapIndexedNotNull { idx, item ->
-                                if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
                                 val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                                 item.toServerNode(
                                     fallbackId = "sub-${proto.jsonKey}-$idx",
@@ -341,7 +353,6 @@ class ServerRepository(context: Context) {
                     val items: List<RemoteServerItem>? = gson.fromJson(element, type)
                     val mapped = items.orEmpty()
                         .mapIndexedNotNull { idx, item ->
-                            if (item.host.isBlank() || item.port !in 1..65535) return@mapIndexedNotNull null
                             val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                             item.toServerNode(
                                 fallbackId = "sub-${proto.jsonKey}-$idx",
@@ -390,8 +401,78 @@ class ServerRepository(context: Context) {
 
         private val staticGson = Gson()
 
+        fun extractPortFromResolver(resolver: String?, mode: String): Int {
+            val clean = resolver?.trim().orEmpty()
+            if (clean.startsWith("https://", ignoreCase = true)) {
+                val withoutScheme = clean.substringAfter("://").substringBefore("/")
+                val colon = withoutScheme.lastIndexOf(':')
+                if (colon > 0) {
+                    withoutScheme.substring(colon + 1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+                return 443
+            }
+            if (clean.startsWith("http://", ignoreCase = true)) {
+                return 80
+            }
+            if (clean.startsWith("[")) {
+                val close = clean.indexOf(']')
+                if (close > 0 && close + 1 < clean.length && clean[close + 1] == ':') {
+                    clean.substring(close + 2).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+            } else {
+                val firstColon = clean.indexOf(':')
+                val lastColon = clean.lastIndexOf(':')
+                if (lastColon > 0 && firstColon == lastColon) {
+                    clean.substring(lastColon + 1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+                }
+            }
+            return when (mode.lowercase()) {
+                "doh" -> 443
+                "dot" -> 853
+                else -> 53
+            }
+        }
+
         private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
             val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
+
+            if (proto == VpnProtocol.SLOWDNS) {
+                val ns = nameserver?.trim()?.takeIf { it.isNotBlank() }
+                    ?: sni?.trim()?.takeIf { it.isNotBlank() }
+                    ?: host.trim()
+                val resolver = dnsResolver?.trim()?.takeIf { it.isNotBlank() }
+                    ?: proxyHost?.trim()?.takeIf { it.isNotBlank() }
+                    ?: host.trim()
+                if (ns.isBlank() || resolver.isBlank()) return null
+
+                val mode = SlowDnsTunnelManager.normalizeDnsMode(dnsMode, resolver)
+                val resolvedPort = extractPortFromResolver(resolver, mode)
+                val code = countryCode.ifBlank { inferCountryCode(name, ns) }.lowercase()
+                val defaultSub = "SlowDNS • ${mode.uppercase()} • $resolver"
+
+                return ServerNode(
+                    id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                    name = name.ifBlank { "SlowDNS $ns" },
+                    countryCode = code,
+                    countryName = countryName?.takeIf { it.isNotBlank() } ?: code.uppercase(),
+                    protocol = VpnProtocol.SLOWDNS,
+                    host = ns,
+                    port = resolvedPort,
+                    username = username?.trim()?.takeIf { it.isNotBlank() },
+                    password = password,
+                    dnsResolver = resolver,
+                    dnsMode = mode,
+                    nameserver = ns,
+                    publicKey = publicKey?.trim(),
+                    subtitle = info.ifBlank { defaultSub },
+                    pingMs = pingMs,
+                    isProtected = isProtected,
+                    isCustom = isCustom
+                )
+            }
+
+            if (host.isBlank() || port !in 1..65535) return null
+
             val code = countryCode.ifBlank { inferCountryCode(name, host) }.lowercase()
             val validPort = port.coerceIn(1, 65535)
             val validProxyPort = proxyPort?.takeIf { it in 1..65535 }
@@ -520,30 +601,24 @@ class ServerRepository(context: Context) {
                         if (obj.has("servers") && obj.get("servers").isJsonArray) {
                             val resp = staticGson.fromJson(obj, RemoteServerResponse::class.java)
                             resp?.servers?.forEachIndexed { idx, item ->
-                                if (item.host.isNotBlank() && item.port in 1..65535) {
-                                    item.toServerNode(
-                                        fallbackId = "$idPrefix-${System.currentTimeMillis()}-$idx",
-                                        isCustom = markAsCustom
-                                    )?.let { imported.add(it) }
-                                }
-                            }
-                        } else if (obj.has("host") && obj.has("protocol")) {
-                            val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
-                            if (item != null && item.host.isNotBlank()) {
-                                item.toServerNode("$idPrefix-${System.currentTimeMillis()}", isCustom = markAsCustom)
-                                    ?.let { imported.add(it) }
-                            }
-                        }
-                    } else if (element.isJsonArray) {
-                        val type = object : TypeToken<List<RemoteServerItem>>() {}.type
-                        val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
-                        list?.forEachIndexed { idx, item ->
-                            if (item.host.isNotBlank() && item.port in 1..65535) {
                                 item.toServerNode(
                                     fallbackId = "$idPrefix-${System.currentTimeMillis()}-$idx",
                                     isCustom = markAsCustom
                                 )?.let { imported.add(it) }
                             }
+                        } else if (obj.has("protocol")) {
+                            val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
+                            item?.toServerNode("$idPrefix-${System.currentTimeMillis()}", isCustom = markAsCustom)
+                                ?.let { imported.add(it) }
+                        }
+                    } else if (element.isJsonArray) {
+                        val type = object : TypeToken<List<RemoteServerItem>>() {}.type
+                        val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
+                        list?.forEachIndexed { idx, item ->
+                            item.toServerNode(
+                                fallbackId = "$idPrefix-${System.currentTimeMillis()}-$idx",
+                                isCustom = markAsCustom
+                            )?.let { imported.add(it) }
                         }
                     }
                     if (imported.isNotEmpty()) {
@@ -591,7 +666,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, or paolock:// config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, or paolock:// config found")
             )
         }
 
@@ -608,9 +683,11 @@ class ServerRepository(context: Context) {
                     raw.startsWith("vmess://", ignoreCase = true) -> parseVmessUri(raw)
                     raw.startsWith("ss://", ignoreCase = true) -> parseShadowsocksUri(raw)
                     raw.startsWith("ssh://", ignoreCase = true) -> parseSshUri(raw)
+                    raw.startsWith("slowdns://", ignoreCase = true) ||
+                        raw.startsWith("dnstt://", ignoreCase = true) -> parseSlowDnsUri(raw)
                     else -> Result.failure(
                         IllegalArgumentException(
-                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, or paolock://"
+                            "Unsupported scheme. Use vless://, vmess://, ss://, ssh://, slowdns://, or paolock://"
                         )
                     )
                 }
@@ -946,6 +1023,139 @@ class ServerRepository(context: Context) {
                     transport = transport,
                     security = security,
                     subtitle = sub,
+                    pingMs = 0,
+                    isProtected = false,
+                    isCustom = true
+                )
+            )
+        }
+
+        private fun parseSlowDnsUri(raw: String): Result<ServerNode> {
+            val afterScheme = raw.substringAfter("://").trim()
+            val beforeFrag = afterScheme.substringBefore("#")
+            val rawFrag = if (afterScheme.contains('#')) afterScheme.substringAfter('#') else null
+            val fallbackRemark = decodeFragment(rawFrag)
+
+            // Support Base64 JSON slowdns://<base64>
+            if (!beforeFrag.contains('?') && !beforeFrag.contains('@') && !beforeFrag.contains('.')) {
+                val decoded = runCatching { decodeBase64Flexible(beforeFrag) }.getOrNull()
+                if (!decoded.isNullOrBlank() && decoded.trim().startsWith("{")) {
+                    val obj = JsonParser.parseString(decoded).asJsonObject
+                    val ns = (obj.get("ns") ?: obj.get("nameserver") ?: obj.get("domain") ?: obj.get("host"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalArgumentException("Missing nameserver in slowdns:// JSON")
+                    val resolver = (obj.get("dns") ?: obj.get("dnsResolver") ?: obj.get("dnsIp") ?: obj.get("resolver"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "1.1.1.1:53"
+                    val pubKey = (obj.get("pubkey") ?: obj.get("publicKey") ?: obj.get("pbk"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalArgumentException("Missing pubkey in slowdns:// JSON")
+                    val mode = SlowDnsTunnelManager.normalizeDnsMode(
+                        (obj.get("mode") ?: obj.get("dnsMode"))?.asString,
+                        resolver
+                    )
+                    val user = (obj.get("user") ?: obj.get("username"))?.asString?.trim()?.takeIf { it.isNotBlank() }
+                    val pass = (obj.get("pass") ?: obj.get("password"))?.asString
+                    val remark = (obj.get("ps") ?: obj.get("name") ?: obj.get("remark"))
+                        ?.asString?.trim()?.takeIf { it.isNotBlank() }
+                        ?: fallbackRemark
+                        ?: "SlowDNS $ns"
+                    val resolvedPort = extractPortFromResolver(resolver, mode)
+                    val country = inferCountryCode(remark, ns)
+                    return Result.success(
+                        ServerNode(
+                            id = "custom-${System.currentTimeMillis()}",
+                            name = remark,
+                            countryCode = country,
+                            countryName = country.uppercase(),
+                            protocol = VpnProtocol.SLOWDNS,
+                            host = ns,
+                            port = resolvedPort,
+                            username = user,
+                            password = pass,
+                            dnsResolver = resolver,
+                            dnsMode = mode,
+                            nameserver = ns,
+                            publicKey = pubKey,
+                            subtitle = "SlowDNS • ${mode.uppercase()} • $resolver",
+                            pingMs = 0,
+                            isProtected = false,
+                            isCustom = true
+                        )
+                    )
+                }
+            }
+
+            // URL-style slowdns://[user[:pass]@]nameserver?dns=...&mode=udp|doh|dot&pubkey=...#Remark
+            val parts = splitUriParts(raw, 53)
+            val params = parts.params
+            val ns = params["ns"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["nameserver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["domain"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: parts.host.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Missing nameserver in slowdns:// URI")
+
+            var resolver = params["dns"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["dnsResolver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["resolver"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["dnsIp"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: if (!params["ns"].isNullOrBlank() && parts.host.isNotBlank()) parts.host else "1.1.1.1:53"
+
+            val dnsPortParam = params["port"]?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+            if (dnsPortParam != null && !resolver.contains(':') && !resolver.startsWith("http", ignoreCase = true)) {
+                resolver = "$resolver:$dnsPortParam"
+            }
+
+            val mode = SlowDnsTunnelManager.normalizeDnsMode(
+                params["mode"] ?: params["dnsMode"] ?: params["type"],
+                resolver
+            )
+
+            var pubKey = params["pubkey"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["publicKey"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["pbk"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["key"]?.trim()?.takeIf { it.isNotBlank() }
+
+            var username = params["user"]?.trim()?.takeIf { it.isNotBlank() }
+                ?: params["username"]?.trim()?.takeIf { it.isNotBlank() }
+            var password = params["pass"] ?: params["password"]
+
+            if (parts.userInfo.isNotBlank()) {
+                if (parts.userInfo.contains(':')) {
+                    val cred = parts.userInfo.split(':', limit = 2)
+                    if (username.isNullOrBlank()) username = cred[0].trim().takeIf { it.isNotBlank() }
+                    if (password == null) password = cred[1]
+                } else if (pubKey.isNullOrBlank() && parts.userInfo.length >= 32) {
+                    pubKey = parts.userInfo.trim()
+                } else if (username.isNullOrBlank()) {
+                    username = parts.userInfo.trim()
+                }
+            }
+
+            if (pubKey.isNullOrBlank()) {
+                throw IllegalArgumentException("Missing public key (pubkey=) in slowdns:// URI")
+            }
+
+            val resolvedPort = extractPortFromResolver(resolver, mode)
+            val remark = parts.fragment ?: "SlowDNS $ns"
+            val country = inferCountryCode(remark, ns)
+
+            return Result.success(
+                ServerNode(
+                    id = "custom-${System.currentTimeMillis()}",
+                    name = remark,
+                    countryCode = country,
+                    countryName = country.uppercase(),
+                    protocol = VpnProtocol.SLOWDNS,
+                    host = ns,
+                    port = resolvedPort,
+                    username = username,
+                    password = password,
+                    dnsResolver = resolver,
+                    dnsMode = mode,
+                    nameserver = ns,
+                    publicKey = pubKey,
+                    subtitle = "SlowDNS • ${mode.uppercase()} • $resolver",
                     pingMs = 0,
                     isProtected = false,
                     isCustom = true

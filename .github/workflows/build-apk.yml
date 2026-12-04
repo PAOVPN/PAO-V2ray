@@ -78,6 +78,14 @@ jobs:
 
       - name: Build libdnstt.so (DNSTT SlowDNS Client)
         run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK LLVM bin at: $NDK_BIN"
+
           rm -rf /tmp/dnstt
           git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
           cd /tmp/dnstt/dnstt-client
@@ -86,20 +94,21 @@ jobs:
             local ABI="$1"
             local GOARCH="$2"
             local GOARM_ENV="$3"
+            local CC_BIN="$4"
             local OUT_DIR="$GITHUB_WORKSPACE/app/src/main/jniLibs/$ABI"
             mkdir -p "$OUT_DIR"
-            echo "Building libdnstt.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV)..."
-            CGO_ENABLED=0 GOOS=android GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
+            echo "Building libdnstt.so for $ABI (GOARCH=$GOARCH GOARM=$GOARM_ENV CC=$(basename "$CC_BIN"))..."
+            CGO_ENABLED=1 CC="$CC_BIN" GOOS=android GOARCH="$GOARCH" GOARM="$GOARM_ENV" \
               go build -trimpath -ldflags="-s -w" -o "$OUT_DIR/libdnstt.so" .
             chmod 755 "$OUT_DIR/libdnstt.so"
             ls -lh "$OUT_DIR/libdnstt.so"
             file "$OUT_DIR/libdnstt.so" || true
           }
 
-          build_dnstt "arm64-v8a" "arm64" ""
-          build_dnstt "armeabi-v7a" "arm" "7"
-          build_dnstt "x86_64" "amd64" ""
-          build_dnstt "x86" "386" ""
+          build_dnstt "arm64-v8a" "arm64" "" "$NDK_BIN/aarch64-linux-android24-clang"
+          build_dnstt "armeabi-v7a" "arm" "7" "$NDK_BIN/armv7a-linux-androideabi24-clang"
+          build_dnstt "x86_64" "amd64" "" "$NDK_BIN/x86_64-linux-android24-clang"
+          build_dnstt "x86" "386" "" "$NDK_BIN/i686-linux-android24-clang"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

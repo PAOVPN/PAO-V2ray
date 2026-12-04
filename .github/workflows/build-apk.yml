@@ -79,7 +79,7 @@ jobs:
       - name: Build libdnstt.so (DNSTT SlowDNS Client)
         run: |
           rm -rf /tmp/dnstt
-          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
           cd /tmp/dnstt/dnstt-client
 
           build_dnstt() {

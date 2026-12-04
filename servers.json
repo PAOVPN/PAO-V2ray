@@ -1,6 +1,13 @@
 {
   "version": "v4",
-  "announcement": "No servers loaded • Tap Update Servers or Import VIP Config",
-  "updatedAt": "",
-  "servers": []
+  "announcement": "Google Dns Bypass StarLink Old Bypass StarLink New Bypass Dtac Game package DtacTrue Twitter package Update လုပ်ပြီးပါပြီ",
+  "updatedAt": "2026-12-05",
+  "servers": [
+    {
+      "country": "Thailand 🇹🇭",
+      "name": "TH Server 01",
+      "network": "Google DnsBypass",
+      "config": "vless://7a0b07a7-55a5-44e3-836a-251d0ff01c82@debugaccess.wetv.vip:80?path=%2Ftikvpn-sv6%2F&security=none&encryption=none&host=d27g7kjkk3cw22.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package"
+    }
+  ]
 }

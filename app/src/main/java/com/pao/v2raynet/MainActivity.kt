@@ -2017,16 +2017,16 @@ fun RomanticProposalSceneCard() {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(98.dp),
+            .height(104.dp),
         shape = RoundedCornerShape(16.dp),
         color = Color(0xFF111921),
         border = BorderStroke(
             width = 1.dp,
             brush = Brush.horizontalGradient(
                 colors = listOf(
-                    NeonGreen.copy(alpha = 0.28f),
-                    CyanBadge.copy(alpha = 0.36f),
-                    NeonGreen.copy(alpha = 0.28f)
+                    NeonGreen.copy(alpha = 0.30f),
+                    CyanBadge.copy(alpha = 0.40f),
+                    NeonGreen.copy(alpha = 0.30f)
                 )
             )
         )
@@ -2034,22 +2034,23 @@ fun RomanticProposalSceneCard() {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val groundY = h * 0.84f
+            val groundY = h * 0.85f
+            val strokePx = 6f
 
-            // Smooth cross-fade at loop edges so restart feels seamless
-            val fadeInAlpha = (t / 0.07f).coerceIn(0f, 1f)
-            val fadeOutAlpha = ((1f - t) / 0.10f).coerceIn(0f, 1f)
+            // Seamless fade only at extreme loop edges
+            val fadeInAlpha = (t / 0.05f).coerceIn(0f, 1f)
+            val fadeOutAlpha = ((1f - t) / 0.06f).coerceIn(0f, 1f)
             val sceneAlpha = (fadeInAlpha * fadeOutAlpha).coerceIn(0f, 1f)
 
-            // Walk: 0.04..0.42 | Kneel: 0.42..0.56 | Propose + Hearts: 0.50..0.90
-            val walkRaw = ((t - 0.04f) / 0.38f).coerceIn(0f, 1f)
+            // Walk: 0.04..0.44 | Kneel: 0.44..0.58 | Propose + Hearts: 0.52..0.92
+            val walkRaw = ((t - 0.04f) / 0.40f).coerceIn(0f, 1f)
             val walkProgress = smoothStep01(walkRaw)
-            val kneelRaw = ((t - 0.42f) / 0.14f).coerceIn(0f, 1f)
+            val kneelRaw = ((t - 0.44f) / 0.14f).coerceIn(0f, 1f)
             val kneelProgress = smoothStep01(kneelRaw)
-            val proposeRaw = ((t - 0.50f) / 0.38f).coerceIn(0f, 1f)
+            val proposeRaw = ((t - 0.52f) / 0.40f).coerceIn(0f, 1f)
             val isProposing = proposeRaw > 0f
 
-            // Ambient dark gradient & subtle teal/green aura behind couple
+            // Clean dark backdrop (#111921) with subtle glowing green/teal aura
             drawRect(
                 brush = Brush.verticalGradient(
                     colors = listOf(Color(0xFF111921), Color(0xFF0D141B))
@@ -2058,345 +2059,304 @@ fun RomanticProposalSceneCard() {
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        NeonGreen.copy(alpha = 0.10f + 0.08f * kneelProgress),
-                        CyanBadge.copy(alpha = 0.05f),
+                        NeonGreen.copy(alpha = 0.12f + 0.08f * kneelProgress),
+                        CyanBadge.copy(alpha = 0.06f),
                         Color.Transparent
                     ),
-                    center = Offset(w * 0.55f, h * 0.54f),
-                    radius = w * 0.38f
+                    center = Offset(w * 0.58f, h * 0.52f),
+                    radius = w * 0.36f
                 ),
-                center = Offset(w * 0.55f, h * 0.54f),
-                radius = w * 0.38f
+                center = Offset(w * 0.58f, h * 0.52f),
+                radius = w * 0.36f
             )
 
-            // Soft twinkling sky dots
+            // Subtle twinkling stars strictly within 0.16f..0.30f
             val starCoords = listOf(
-                Triple(0.10f, 0.22f, 0.0f),
-                Triple(0.24f, 0.16f, 1.3f),
-                Triple(0.38f, 0.24f, 2.5f),
-                Triple(0.54f, 0.15f, 3.8f),
-                Triple(0.78f, 0.20f, 4.9f),
-                Triple(0.90f, 0.28f, 5.7f)
+                Triple(0.10f, 0.20f, 0.0f),
+                Triple(0.32f, 0.17f, 1.4f),
+                Triple(0.56f, 0.16f, 2.8f),
+                Triple(0.84f, 0.21f, 4.1f),
+                Triple(0.92f, 0.30f, 5.2f)
             )
             starCoords.forEach { (sx, sy, phase) ->
-                val twinkle = 0.25f + 0.45f * ((sin(t * 2f * PI.toFloat() + phase) + 1f) * 0.5f)
+                val twinkle = 0.35f + 0.50f * ((sin(t * 2f * PI.toFloat() + phase) + 1f) * 0.5f)
                 drawCircle(
-                    color = CyanBadge.copy(alpha = twinkle * 0.55f),
-                    radius = h * 0.014f,
+                    color = CyanBadge.copy(alpha = twinkle * 0.65f),
+                    radius = (h * 0.014f).coerceAtLeast(2f),
                     center = Offset(w * sx, h * sy)
                 )
             }
 
-            // Glowing horizon ground line
+            // Ground line strictly at y = size.height * 0.85f
             drawLine(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
                         Color.Transparent,
-                        NeonGreen.copy(alpha = 0.45f),
-                        CyanBadge.copy(alpha = 0.55f),
-                        NeonGreen.copy(alpha = 0.45f),
+                        NeonGreen.copy(alpha = 0.55f),
+                        CyanBadge.copy(alpha = 0.70f),
+                        NeonGreen.copy(alpha = 0.55f),
                         Color.Transparent
                     )
                 ),
                 start = Offset(w * 0.08f, groundY),
                 end = Offset(w * 0.92f, groundY),
-                strokeWidth = 1.6.dp.toPx(),
+                strokeWidth = strokePx * 0.8f,
                 cap = StrokeCap.Round
             )
 
-            // Girl standing gracefully on the right (facing left)
-            val girlX = w * 0.67f
-            val girlBounce = if (isProposing) {
-                sin(proposeRaw * 3f * PI.toFloat()).coerceAtLeast(0f) * h * 0.022f
-            } else {
-                sin(t * 4f * PI.toFloat()) * h * 0.008f
-            }
-            val girlHipY = groundY - h * 0.22f - girlBounce
-            val girlShoulderY = girlHipY - h * 0.18f
-            val girlHeadY = girlShoulderY - h * 0.105f
-            val skinColor = Color(0xFFF6D5B8).copy(alpha = sceneAlpha)
-            val hairDark = Color(0xFF1E293B).copy(alpha = sceneAlpha)
-            val dressTeal = Color(0xFF14B8A6).copy(alpha = sceneAlpha)
-            val dressMint = Color(0xFF2DD4BF).copy(alpha = sceneAlpha)
+            val brightWhite = Color.White.copy(alpha = sceneAlpha)
+            val brightPink = Color(0xFFFF66A3).copy(alpha = sceneAlpha)
+            val softPink = Color(0xFFFFB3D1).copy(alpha = sceneAlpha)
+            val boyTeal = Color(0xFF00E676).copy(alpha = sceneAlpha)
+            val boyMint = Color(0xFF2DD4BF).copy(alpha = sceneAlpha)
+            val heartRed = Color(0xFFFF2E55).copy(alpha = sceneAlpha)
+            val goldColor = Color(0xFFFFD700).copy(alpha = sceneAlpha)
 
-            // Girl ground shadow
-            drawOval(
-                color = NeonGreen.copy(alpha = 0.14f * sceneAlpha),
-                topLeft = Offset(girlX - h * 0.11f, groundY - h * 0.02f),
-                size = Size(h * 0.22f, h * 0.04f)
+            // =================================================================
+            // GIRL standing at x = size.width * 0.70f, head at 0.25f, feet at 0.85f
+            // =================================================================
+            val girlX = w * 0.70f
+            val girlHeadY = h * 0.25f
+            val headR = h * 0.082f
+            val girlShoulderY = h * 0.35f
+            val girlSkirtBottomY = h * 0.67f
+
+            // Girl ponytail / hair accent (inside 0.17f..0.40f)
+            drawCircle(
+                color = brightPink,
+                radius = headR * 0.62f,
+                center = Offset(girlX + headR * 0.88f, girlHeadY + headR * 0.15f)
             )
-
-            // Girl legs & shoes
-            val legStroke = 2.6.dp.toPx()
+            // Girl legs touching groundY (0.85f)
             drawLine(
-                color = skinColor,
-                start = Offset(girlX - h * 0.03f, girlHipY + h * 0.04f),
-                end = Offset(girlX - h * 0.035f, groundY - h * 0.015f),
-                strokeWidth = legStroke,
+                color = brightWhite,
+                start = Offset(girlX - headR * 0.42f, girlSkirtBottomY),
+                end = Offset(girlX - headR * 0.48f, groundY),
+                strokeWidth = strokePx,
                 cap = StrokeCap.Round
             )
             drawLine(
-                color = skinColor,
-                start = Offset(girlX + h * 0.03f, girlHipY + h * 0.04f),
-                end = Offset(girlX + h * 0.035f, groundY - h * 0.015f),
-                strokeWidth = legStroke,
+                color = brightWhite,
+                start = Offset(girlX + headR * 0.42f, girlSkirtBottomY),
+                end = Offset(girlX + headR * 0.48f, groundY),
+                strokeWidth = strokePx,
                 cap = StrokeCap.Round
             )
-            drawCircle(color = dressTeal, radius = h * 0.022f, center = Offset(girlX - h * 0.04f, groundY - h * 0.012f))
-            drawCircle(color = dressTeal, radius = h * 0.022f, center = Offset(girlX + h * 0.03f, groundY - h * 0.012f))
+            drawCircle(color = brightPink, radius = strokePx * 0.85f, center = Offset(girlX - headR * 0.58f, groundY))
+            drawCircle(color = brightPink, radius = strokePx * 0.85f, center = Offset(girlX + headR * 0.38f, groundY))
 
-            // Girl A-line dress
+            // Girl bright pink A-line dress + white highlight stroke
             val dressPath = Path().apply {
-                moveTo(girlX - h * 0.045f, girlShoulderY + h * 0.01f)
-                lineTo(girlX + h * 0.045f, girlShoulderY + h * 0.01f)
-                lineTo(girlX + h * 0.115f, girlHipY + h * 0.08f)
-                lineTo(girlX - h * 0.115f, girlHipY + h * 0.08f)
+                moveTo(girlX - headR * 0.55f, girlShoulderY)
+                lineTo(girlX + headR * 0.55f, girlShoulderY)
+                lineTo(girlX + headR * 1.35f, girlSkirtBottomY)
+                lineTo(girlX - headR * 1.35f, girlSkirtBottomY)
                 close()
             }
             drawPath(
                 path = dressPath,
-                brush = Brush.verticalGradient(listOf(dressMint, dressTeal))
+                brush = Brush.verticalGradient(listOf(softPink, brightPink))
+            )
+            drawPath(
+                path = dressPath,
+                color = brightWhite.copy(alpha = 0.85f * sceneAlpha),
+                style = Stroke(width = strokePx * 0.55f)
             )
 
-            // Girl hair back + head + hair clip
+            // Girl head (centered at y = 0.25f)
             drawCircle(
-                color = hairDark,
-                radius = h * 0.095f,
-                center = Offset(girlX + h * 0.02f, girlHeadY + h * 0.01f)
-            )
-            drawOval(
-                color = hairDark,
-                topLeft = Offset(girlX - h * 0.02f, girlHeadY - h * 0.02f),
-                size = Size(h * 0.135f, h * 0.20f)
-            )
-            drawCircle(
-                color = skinColor,
-                radius = h * 0.078f,
+                color = brightWhite,
+                radius = headR,
                 center = Offset(girlX, girlHeadY)
             )
-            // Hair bangs + teal ribbon clip
-            drawArc(
-                color = hairDark,
-                startAngle = 190f,
-                sweepAngle = 175f,
-                useCenter = true,
-                topLeft = Offset(girlX - h * 0.082f, girlHeadY - h * 0.085f),
-                size = Size(h * 0.165f, h * 0.14f)
+            drawCircle(
+                color = brightPink,
+                radius = headR,
+                center = Offset(girlX, girlHeadY),
+                style = Stroke(width = strokePx * 0.55f)
+            )
+            // Cute pink hair bow + eye facing left
+            drawCircle(
+                color = brightPink,
+                radius = headR * 0.28f,
+                center = Offset(girlX + headR * 0.55f, girlHeadY - headR * 0.65f)
             )
             drawCircle(
-                color = NeonGreen.copy(alpha = sceneAlpha),
-                radius = h * 0.020f,
-                center = Offset(girlX + h * 0.045f, girlHeadY - h * 0.055f)
+                color = Color(0xFF111921).copy(alpha = sceneAlpha),
+                radius = headR * 0.17f,
+                center = Offset(girlX - headR * 0.42f, girlHeadY - headR * 0.05f)
             )
-            // Cute eye facing left + happy blush when proposed
-            drawCircle(
-                color = Color(0xFF0F172A).copy(alpha = sceneAlpha),
-                radius = h * 0.013f,
-                center = Offset(girlX - h * 0.036f, girlHeadY - h * 0.005f)
-            )
-            if (kneelProgress > 0.3f) {
+            if (kneelProgress > 0.25f) {
                 drawCircle(
-                    color = Color(0xFFFF6B8B).copy(alpha = 0.55f * kneelProgress * sceneAlpha),
-                    radius = h * 0.020f,
-                    center = Offset(girlX - h * 0.022f, girlHeadY + h * 0.026f)
+                    color = heartRed.copy(alpha = 0.60f * kneelProgress * sceneAlpha),
+                    radius = headR * 0.25f,
+                    center = Offset(girlX - headR * 0.28f, girlHeadY + headR * 0.34f)
                 )
             }
 
-            // Girl arm (raises gently toward heart/mouth during proposal)
-            val girlHandX = lerpFloat(girlX - h * 0.055f, girlX - h * 0.068f, kneelProgress)
-            val girlHandY = lerpFloat(girlHipY + h * 0.01f, girlShoulderY + h * 0.005f, kneelProgress)
+            // Girl arm reaching happily toward heart/ring when he kneels
+            val girlHandX = lerpFloat(girlX - headR * 0.65f, girlX - headR * 1.15f, kneelProgress)
+            val girlHandY = lerpFloat(h * 0.55f, h * 0.46f, kneelProgress)
             drawLine(
-                color = skinColor,
-                start = Offset(girlX - h * 0.025f, girlShoulderY + h * 0.025f),
+                color = brightWhite,
+                start = Offset(girlX - headR * 0.35f, girlShoulderY + h * 0.03f),
                 end = Offset(girlHandX, girlHandY),
-                strokeWidth = 2.4.dp.toPx(),
+                strokeWidth = strokePx,
                 cap = StrokeCap.Round
             )
 
-            // Boy walking from left -> kneeling to propose
-            val boyX = lerpFloat(w * 0.18f, w * 0.44f, walkProgress)
+            // =================================================================
+            // BOY walking 0.20f -> 0.52f (0.25f..0.85f), then kneeling to propose
+            // =================================================================
+            val boyX = lerpFloat(w * 0.20f, w * 0.52f, walkProgress)
             val walkActive = if (walkRaw in 0.01f..0.98f) (1f - kneelProgress) else 0f
-            val strideAngle = sin(walkRaw * 4f * 2f * PI.toFloat())
-            val walkBob = cos(walkRaw * 8f * PI.toFloat()).coerceAtLeast(0f) * h * 0.018f * walkActive
+            val strideX = sin(walkRaw * 8f * PI.toFloat()) * (h * 0.11f) * walkActive
 
-            val boyStandHipY = groundY - h * 0.23f - walkBob
-            val boyKneelHipY = groundY - h * 0.115f
-            val boyHipY = lerpFloat(boyStandHipY, boyKneelHipY, kneelProgress)
-            val boyShoulderX = boyX + kneelProgress * (h * 0.03f)
-            val boyShoulderY = boyHipY - h * 0.185f
-            val boyHeadX = boyShoulderX + kneelProgress * (h * 0.015f)
-            val boyHeadY = boyShoulderY - h * 0.105f
+            val boyHeadY = lerpFloat(h * 0.25f, h * 0.39f, kneelProgress)
+            val boyShoulderY = lerpFloat(h * 0.35f, h * 0.49f, kneelProgress)
+            val boyHipY = lerpFloat(h * 0.60f, h * 0.72f, kneelProgress)
 
-            val jacketGreen = Color(0xFF00C853).copy(alpha = sceneAlpha)
-            val jacketBright = Color(0xFF00E676).copy(alpha = sceneAlpha)
-            val pantsColor = Color(0xFF334155).copy(alpha = sceneAlpha)
-            val shoeColor = Color(0xFFE2E8F0).copy(alpha = sceneAlpha)
+            // Back leg (bends down to groundY = 0.85f when kneeling)
+            val backKneeX = lerpFloat(boyX - strideX * 0.5f, boyX - h * 0.02f, kneelProgress)
+            val backKneeY = lerpFloat((boyHipY + groundY) * 0.5f, groundY - strokePx * 0.5f, kneelProgress)
+            val backFootX = lerpFloat(boyX - strideX, boyX - h * 0.14f, kneelProgress)
+            drawLine(brightWhite, Offset(boyX, boyHipY), Offset(backKneeX, backKneeY), strokeWidth = strokePx, cap = StrokeCap.Round)
+            drawLine(brightWhite, Offset(backKneeX, backKneeY), Offset(backFootX, groundY), strokeWidth = strokePx, cap = StrokeCap.Round)
+            drawCircle(boyTeal, radius = strokePx * 0.85f, center = Offset(backFootX, groundY))
 
-            // Boy ground shadow
-            drawOval(
-                color = NeonGreen.copy(alpha = 0.14f * sceneAlpha),
-                topLeft = Offset(boyX - h * 0.12f, groundY - h * 0.02f),
-                size = Size(h * 0.24f, h * 0.04f)
+            // Front leg (steps forward at 90 degrees with foot on groundY = 0.85f)
+            val frontKneeX = lerpFloat(boyX + strideX * 0.5f, boyX + h * 0.12f, kneelProgress)
+            val frontKneeY = lerpFloat((boyHipY + groundY) * 0.5f, boyHipY, kneelProgress)
+            val frontFootX = lerpFloat(boyX + strideX, boyX + h * 0.12f, kneelProgress)
+            drawLine(brightWhite, Offset(boyX, boyHipY), Offset(frontKneeX, frontKneeY), strokeWidth = strokePx, cap = StrokeCap.Round)
+            drawLine(brightWhite, Offset(frontKneeX, frontKneeY), Offset(frontFootX, groundY), strokeWidth = strokePx, cap = StrokeCap.Round)
+            drawCircle(boyTeal, radius = strokePx * 0.85f, center = Offset(frontFootX, groundY))
+
+            // Boy torso (bright teal/green filled jacket + white outline)
+            val boyTorsoPath = Path().apply {
+                moveTo(boyX - headR * 0.60f, boyShoulderY)
+                lineTo(boyX + headR * 0.60f, boyShoulderY)
+                lineTo(boyX + headR * 0.52f, boyHipY)
+                lineTo(boyX - headR * 0.52f, boyHipY)
+                close()
+            }
+            drawPath(
+                path = boyTorsoPath,
+                brush = Brush.verticalGradient(listOf(boyTeal, boyMint))
+            )
+            drawPath(
+                path = boyTorsoPath,
+                color = brightWhite.copy(alpha = 0.85f * sceneAlpha),
+                style = Stroke(width = strokePx * 0.5f)
             )
 
-            // Boy legs (walk stride -> kneel on one knee)
-            val walkStrideX = strideAngle * h * 0.075f * walkActive
-            // Back leg (kneels down to ground)
-            val backKneeX = lerpFloat(boyX - walkStrideX * 0.5f, boyX - h * 0.02f, kneelProgress)
-            val backKneeY = lerpFloat((boyHipY + groundY) * 0.5f, groundY - h * 0.018f, kneelProgress)
-            val backFootX = lerpFloat(boyX - walkStrideX, boyX - h * 0.135f, kneelProgress)
-            val backFootY = groundY - h * 0.014f
-            drawLine(pantsColor, Offset(boyX, boyHipY), Offset(backKneeX, backKneeY), strokeWidth = 3.2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(pantsColor, Offset(backKneeX, backKneeY), Offset(backFootX, backFootY), strokeWidth = 3.0.dp.toPx(), cap = StrokeCap.Round)
-            drawCircle(shoeColor, radius = h * 0.022f, center = Offset(backFootX, backFootY))
+            // Boy head (0.25f when standing -> 0.39f when kneeling)
+            drawCircle(
+                color = brightWhite,
+                radius = headR,
+                center = Offset(boyX, boyHeadY)
+            )
+            drawCircle(
+                color = boyTeal,
+                radius = headR,
+                center = Offset(boyX, boyHeadY),
+                style = Stroke(width = strokePx * 0.55f)
+            )
+            // Boy eye facing right
+            drawCircle(
+                color = Color(0xFF111921).copy(alpha = sceneAlpha),
+                radius = headR * 0.17f,
+                center = Offset(boyX + headR * 0.42f, boyHeadY - headR * 0.05f)
+            )
 
-            // Front leg (steps forward at 90 deg)
-            val frontKneeX = lerpFloat(boyX + walkStrideX * 0.5f, boyX + h * 0.105f, kneelProgress)
-            val frontKneeY = lerpFloat((boyHipY + groundY) * 0.5f, boyHipY - h * 0.01f, kneelProgress)
-            val frontFootX = lerpFloat(boyX + walkStrideX, boyX + h * 0.115f, kneelProgress)
-            val frontFootY = groundY - h * 0.014f
-            drawLine(pantsColor, Offset(boyX, boyHipY), Offset(frontKneeX, frontKneeY), strokeWidth = 3.2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(pantsColor, Offset(frontKneeX, frontKneeY), Offset(frontFootX, frontFootY), strokeWidth = 3.0.dp.toPx(), cap = StrokeCap.Round)
-            drawCircle(shoeColor, radius = h * 0.022f, center = Offset(frontFootX, frontFootY))
-
-            // Boy torso (emerald hoodie jacket)
+            // Boy front arm extending to hold glowing heart / gold ring box at y = 0.50f
+            val propX = lerpFloat(boyX - strideX * 0.4f + h * 0.04f, (boyX + girlX) * 0.50f, kneelProgress)
+            val propY = lerpFloat(h * 0.55f, h * 0.50f, kneelProgress)
             drawLine(
-                brush = Brush.verticalGradient(listOf(jacketBright, jacketGreen)),
-                start = Offset(boyShoulderX, boyShoulderY + h * 0.01f),
-                end = Offset(boyX, boyHipY + h * 0.01f),
-                strokeWidth = 9.5.dp.toPx(),
+                color = brightWhite,
+                start = Offset(boyX + headR * 0.35f, boyShoulderY + h * 0.025f),
+                end = Offset(propX, propY),
+                strokeWidth = strokePx,
                 cap = StrokeCap.Round
             )
 
-            // Boy head + hair tuft + eye facing right
-            drawCircle(
-                color = skinColor,
-                radius = h * 0.078f,
-                center = Offset(boyHeadX, boyHeadY)
-            )
-            drawArc(
-                color = hairDark,
-                startAngle = 175f,
-                sweepAngle = 185f,
-                useCenter = true,
-                topLeft = Offset(boyHeadX - h * 0.084f, boyHeadY - h * 0.088f),
-                size = Size(h * 0.168f, h * 0.13f)
-            )
-            // Cute front hair swoop
-            drawCircle(
-                color = hairDark,
-                radius = h * 0.032f,
-                center = Offset(boyHeadX + h * 0.042f, boyHeadY - h * 0.062f)
-            )
-            drawCircle(
-                color = Color(0xFF0F172A).copy(alpha = sceneAlpha),
-                radius = h * 0.013f,
-                center = Offset(boyHeadX + h * 0.036f, boyHeadY - h * 0.004f)
-            )
-
-            // Boy arm holding out glowing ring box
-            val armSwingX = -strideAngle * h * 0.06f * walkActive
-            val boyHandX = lerpFloat(boyShoulderX + armSwingX + h * 0.035f, boyShoulderX + h * 0.21f, kneelProgress)
-            val boyHandY = lerpFloat(boyHipY + h * 0.015f, boyShoulderY + h * 0.025f, kneelProgress)
-            drawLine(
-                color = jacketBright,
-                start = Offset(boyShoulderX + h * 0.02f, boyShoulderY + h * 0.025f),
-                end = Offset(boyHandX, boyHandY),
-                strokeWidth = 3.0.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(
-                color = skinColor,
-                radius = h * 0.020f,
-                center = Offset(boyHandX, boyHandY)
-            )
-
-            // Glowing Ring Box + Diamond Sparkle when kneeling / proposing
-            val boxAlpha = ((kneelProgress - 0.20f) / 0.80f).coerceIn(0f, 1f) * sceneAlpha
+            // =================================================================
+            // GLOWING GOLD RING BOX + BRIGHT RED HEART at y = size.height * 0.50f
+            // =================================================================
+            val boxAlpha = ((kneelProgress - 0.15f) / 0.85f).coerceIn(0f, 1f) * sceneAlpha
             if (boxAlpha > 0.01f) {
-                val boxCenter = Offset(boyHandX + h * 0.03f, boyHandY - h * 0.025f)
-                val pulse = 0.75f + 0.25f * sin(t * 10f * PI.toFloat())
-                // Glowing emerald/cyan halo around ring box
+                val pulse = 0.80f + 0.20f * sin(t * 10f * PI.toFloat())
+                // Gold + red glow centered at (propX, h * 0.50f)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            NeonGreen.copy(alpha = 0.45f * boxAlpha * pulse),
-                            CyanBadge.copy(alpha = 0.22f * boxAlpha),
+                            goldColor.copy(alpha = 0.55f * boxAlpha * pulse),
+                            heartRed.copy(alpha = 0.30f * boxAlpha),
                             Color.Transparent
                         ),
-                        center = boxCenter,
-                        radius = h * 0.14f
+                        center = Offset(propX, h * 0.50f),
+                        radius = h * 0.16f
                     ),
-                    center = boxCenter,
-                    radius = h * 0.14f
+                    center = Offset(propX, h * 0.50f),
+                    radius = h * 0.16f
                 )
-                // Ring box base
-                val bw = h * 0.072f
-                val bh = h * 0.048f
+
+                // Gold ring box at y = 0.50f
+                val bw = h * 0.09f
+                val bh = h * 0.065f
                 drawRoundRect(
-                    color = Color(0xFF0F172A).copy(alpha = boxAlpha),
-                    topLeft = Offset(boxCenter.x - bw * 0.5f, boxCenter.y - bh * 0.35f),
+                    color = Color(0xFF92400E).copy(alpha = boxAlpha),
+                    topLeft = Offset(propX - bw * 0.5f, h * 0.50f - bh * 0.4f),
                     size = Size(bw, bh),
-                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                    cornerRadius = CornerRadius(3f, 3f)
                 )
                 drawRoundRect(
-                    color = NeonGreen.copy(alpha = 0.7f * boxAlpha),
-                    topLeft = Offset(boxCenter.x - bw * 0.5f, boxCenter.y - bh * 0.35f),
+                    color = goldColor.copy(alpha = boxAlpha),
+                    topLeft = Offset(propX - bw * 0.5f, h * 0.50f - bh * 0.4f),
                     size = Size(bw, bh),
-                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
-                    style = Stroke(width = 1.dp.toPx())
+                    cornerRadius = CornerRadius(3f, 3f),
+                    style = Stroke(width = strokePx * 0.55f)
                 )
-                // Open ring box lid tilted back
+                // Open gold lid + sparkling diamond ring
                 drawLine(
-                    color = Color(0xFF1E293B).copy(alpha = boxAlpha),
-                    start = Offset(boxCenter.x - bw * 0.45f, boxCenter.y - bh * 0.35f),
-                    end = Offset(boxCenter.x - bw * 0.65f, boxCenter.y - bh * 0.95f),
-                    strokeWidth = 2.4.dp.toPx(),
+                    color = goldColor.copy(alpha = boxAlpha),
+                    start = Offset(propX - bw * 0.45f, h * 0.50f - bh * 0.4f),
+                    end = Offset(propX - bw * 0.65f, h * 0.50f - bh * 1.15f),
+                    strokeWidth = strokePx * 0.65f,
                     cap = StrokeCap.Round
                 )
-                // Glowing ring & diamond sparkle
-                val sparkleCenter = Offset(boxCenter.x, boxCenter.y - bh * 0.55f)
                 drawCircle(
-                    color = Color(0xFFA7F3D0).copy(alpha = boxAlpha),
-                    radius = h * 0.022f * (0.85f + 0.25f * pulse),
-                    center = sparkleCenter
+                    color = brightWhite.copy(alpha = boxAlpha),
+                    radius = h * 0.025f * pulse,
+                    center = Offset(propX, h * 0.50f - bh * 0.55f)
                 )
-                drawLine(
-                    color = Color.White.copy(alpha = 0.9f * boxAlpha * pulse),
-                    start = Offset(sparkleCenter.x - h * 0.042f, sparkleCenter.y),
-                    end = Offset(sparkleCenter.x + h * 0.042f, sparkleCenter.y),
-                    strokeWidth = 1.1.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = Color.White.copy(alpha = 0.9f * boxAlpha * pulse),
-                    start = Offset(sparkleCenter.x, sparkleCenter.y - h * 0.042f),
-                    end = Offset(sparkleCenter.x, sparkleCenter.y + h * 0.042f),
-                    strokeWidth = 1.1.dp.toPx(),
-                    cap = StrokeCap.Round
+
+                // Bright glowing red heart just above the gold ring box
+                drawCuteHeart(
+                    center = Offset(propX, h * 0.40f),
+                    radius = h * 0.052f * (0.88f + 0.15f * pulse),
+                    color = heartRed.copy(alpha = boxAlpha)
                 )
             }
 
-            // Floating Hearts rising smoothly during proposal
+            // Floating Hearts strictly clamped between 0.17f and 0.45f of size.height
             if (isProposing) {
                 val heartSpecs = listOf(
-                    HeartParticleSpec(xOffset = -0.06f, delay = 0.00f, sizeFactor = 0.055f, color = Color(0xFFFF5C8A)),
-                    HeartParticleSpec(xOffset = 0.04f, delay = 0.14f, sizeFactor = 0.046f, color = Color(0xFFFF85A1)),
-                    HeartParticleSpec(xOffset = 0.00f, delay = 0.28f, sizeFactor = 0.062f, color = NeonGreen),
-                    HeartParticleSpec(xOffset = -0.03f, delay = 0.44f, sizeFactor = 0.044f, color = Color(0xFFFF5C8A)),
-                    HeartParticleSpec(xOffset = 0.07f, delay = 0.58f, sizeFactor = 0.050f, color = CyanBadge)
+                    HeartParticleSpec(xOffset = -0.05f, delay = 0.00f, sizeFactor = 0.045f, color = Color(0xFFFF2E55)),
+                    HeartParticleSpec(xOffset = 0.04f, delay = 0.16f, sizeFactor = 0.038f, color = Color(0xFFFF66A3)),
+                    HeartParticleSpec(xOffset = 0.00f, delay = 0.32f, sizeFactor = 0.048f, color = Color(0xFFFFD700)),
+                    HeartParticleSpec(xOffset = -0.03f, delay = 0.50f, sizeFactor = 0.036f, color = Color(0xFFFF2E55))
                 )
-                val originX = (boyHandX + girlX) * 0.5f
-                val originY = girlHeadY - h * 0.02f
+                val baseX = (boyX + girlX) * 0.52f
                 heartSpecs.forEachIndexed { idx, spec ->
-                    val localProgress = ((proposeRaw - spec.delay) / (1f - spec.delay)).coerceIn(0f, 1f)
-                    if (localProgress > 0f && localProgress < 1f) {
-                        val hAlpha = sin(localProgress * PI.toFloat()).coerceIn(0f, 1f) * sceneAlpha
-                        val riseY = originY - localProgress * (h * 0.40f)
-                        val swayX = originX + w * spec.xOffset + sin(localProgress * 2.5f * PI.toFloat() + idx) * (h * 0.05f)
+                    val lp = ((proposeRaw - spec.delay) / (1f - spec.delay)).coerceIn(0f, 1f)
+                    if (lp > 0f && lp < 1f) {
+                        val hAlpha = sin(lp * PI.toFloat()).coerceIn(0f, 1f) * sceneAlpha
+                        val riseY = lerpFloat(h * 0.40f, h * 0.19f, lp)
+                        val swayX = baseX + w * spec.xOffset + sin(lp * 2.5f * PI.toFloat() + idx) * (h * 0.05f)
                         drawCuteHeart(
                             center = Offset(swayX, riseY),
-                            radius = h * spec.sizeFactor * (0.75f + 0.35f * sin(localProgress * PI.toFloat())),
+                            radius = h * spec.sizeFactor,
                             color = spec.color.copy(alpha = hAlpha)
                         )
                     }

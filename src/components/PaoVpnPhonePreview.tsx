@@ -220,16 +220,18 @@ function RomanticProposalSceneCard() {
       ctx.clearRect(0, 0, w, h);
 
       const t = ((now - startTime) % CYCLE_MS) / CYCLE_MS;
-      const groundY = h * 0.84;
-      const fadeInAlpha = Math.min(1, t / 0.07);
-      const fadeOutAlpha = Math.min(1, (1 - t) / 0.1);
+      const groundY = h * 0.85;
+      const strokeW = 2.6;
+
+      const fadeInAlpha = Math.min(1, t / 0.05);
+      const fadeOutAlpha = Math.min(1, (1 - t) / 0.06);
       const sceneAlpha = Math.max(0, Math.min(1, fadeInAlpha * fadeOutAlpha));
 
-      const walkRaw = Math.max(0, Math.min(1, (t - 0.04) / 0.38));
+      const walkRaw = Math.max(0, Math.min(1, (t - 0.04) / 0.4));
       const walkProgress = smoothStep01(walkRaw);
-      const kneelRaw = Math.max(0, Math.min(1, (t - 0.42) / 0.14));
+      const kneelRaw = Math.max(0, Math.min(1, (t - 0.44) / 0.14));
       const kneelProgress = smoothStep01(kneelRaw);
-      const proposeRaw = Math.max(0, Math.min(1, (t - 0.5) / 0.38));
+      const proposeRaw = Math.max(0, Math.min(1, (t - 0.52) / 0.4));
       const isProposing = proposeRaw > 0;
 
       // Backdrop & ambient green/teal aura
@@ -239,39 +241,38 @@ function RomanticProposalSceneCard() {
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
-      const aura = ctx.createRadialGradient(w * 0.55, h * 0.54, 0, w * 0.55, h * 0.54, w * 0.38);
-      aura.addColorStop(0, `rgba(0, 230, 118, ${0.1 + 0.08 * kneelProgress})`);
-      aura.addColorStop(0.55, 'rgba(0, 184, 212, 0.05)');
+      const aura = ctx.createRadialGradient(w * 0.58, h * 0.52, 0, w * 0.58, h * 0.52, w * 0.36);
+      aura.addColorStop(0, `rgba(0, 230, 118, ${0.12 + 0.08 * kneelProgress})`);
+      aura.addColorStop(0.55, 'rgba(0, 184, 212, 0.06)');
       aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = aura;
       ctx.fillRect(0, 0, w, h);
 
-      // Twinkling sky dots
+      // Stars strictly within 0.16..0.30
       const stars: Array<[number, number, number]> = [
-        [0.1, 0.22, 0.0],
-        [0.24, 0.16, 1.3],
-        [0.38, 0.24, 2.5],
-        [0.54, 0.15, 3.8],
-        [0.78, 0.2, 4.9],
-        [0.9, 0.28, 5.7],
+        [0.1, 0.2, 0.0],
+        [0.32, 0.17, 1.4],
+        [0.56, 0.16, 2.8],
+        [0.84, 0.21, 4.1],
+        [0.92, 0.3, 5.2],
       ];
       stars.forEach(([sx, sy, ph]) => {
-        const tw = 0.25 + 0.45 * ((Math.sin(t * 2 * Math.PI + ph) + 1) * 0.5);
-        ctx.fillStyle = `rgba(0, 184, 212, ${tw * 0.55})`;
+        const tw = 0.35 + 0.5 * ((Math.sin(t * 2 * Math.PI + ph) + 1) * 0.5);
+        ctx.fillStyle = `rgba(0, 184, 212, ${tw * 0.65})`;
         ctx.beginPath();
-        ctx.arc(w * sx, h * sy, h * 0.015, 0, Math.PI * 2);
+        ctx.arc(w * sx, h * sy, Math.max(1.5, h * 0.015), 0, Math.PI * 2);
         ctx.fill();
       });
 
-      // Horizon line
+      // Ground line at 0.85
       const lineGrad = ctx.createLinearGradient(w * 0.08, groundY, w * 0.92, groundY);
       lineGrad.addColorStop(0, 'rgba(0,230,118,0)');
-      lineGrad.addColorStop(0.25, 'rgba(0,230,118,0.45)');
-      lineGrad.addColorStop(0.5, 'rgba(0,184,212,0.55)');
-      lineGrad.addColorStop(0.75, 'rgba(0,230,118,0.45)');
+      lineGrad.addColorStop(0.25, 'rgba(0,230,118,0.55)');
+      lineGrad.addColorStop(0.5, 'rgba(0,184,212,0.70)');
+      lineGrad.addColorStop(0.75, 'rgba(0,230,118,0.55)');
       lineGrad.addColorStop(1, 'rgba(0,230,118,0)');
       ctx.strokeStyle = lineGrad;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 2.2;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(w * 0.08, groundY);
@@ -281,259 +282,219 @@ function RomanticProposalSceneCard() {
       ctx.save();
       ctx.globalAlpha = sceneAlpha;
 
-      // Girl on right facing left
-      const girlX = w * 0.67;
-      const girlBounce = isProposing
-        ? Math.max(0, Math.sin(proposeRaw * 3 * Math.PI)) * h * 0.022
-        : Math.sin(t * 4 * Math.PI) * h * 0.008;
-      const girlHipY = groundY - h * 0.22 - girlBounce;
-      const girlShoulderY = girlHipY - h * 0.18;
-      const girlHeadY = girlShoulderY - h * 0.105;
+      // GIRL at x = 0.70, head at 0.25, feet at 0.85
+      const girlX = w * 0.7;
+      const girlHeadY = h * 0.25;
+      const headR = h * 0.082;
+      const girlShoulderY = h * 0.35;
+      const girlSkirtBottomY = h * 0.67;
 
-      ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
+      // Hair ponytail
+      ctx.fillStyle = '#FF66A3';
       ctx.beginPath();
-      ctx.ellipse(girlX, groundY, h * 0.11, h * 0.02, 0, 0, Math.PI * 2);
+      ctx.arc(girlX + headR * 0.88, girlHeadY + headR * 0.15, headR * 0.62, 0, Math.PI * 2);
       ctx.fill();
 
-      // Girl legs
-      ctx.strokeStyle = '#F6D5B8';
-      ctx.lineWidth = 2.5;
+      // Legs
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = strokeW;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(girlX - h * 0.03, girlHipY + h * 0.04);
-      ctx.lineTo(girlX - h * 0.035, groundY - h * 0.015);
-      ctx.moveTo(girlX + h * 0.03, girlHipY + h * 0.04);
-      ctx.lineTo(girlX + h * 0.035, groundY - h * 0.015);
+      ctx.moveTo(girlX - headR * 0.42, girlSkirtBottomY);
+      ctx.lineTo(girlX - headR * 0.48, groundY);
+      ctx.moveTo(girlX + headR * 0.42, girlSkirtBottomY);
+      ctx.lineTo(girlX + headR * 0.48, groundY);
       ctx.stroke();
 
-      ctx.fillStyle = '#14B8A6';
+      ctx.fillStyle = '#FF66A3';
       ctx.beginPath();
-      ctx.arc(girlX - h * 0.04, groundY - h * 0.012, h * 0.022, 0, Math.PI * 2);
-      ctx.arc(girlX + h * 0.03, groundY - h * 0.012, h * 0.022, 0, Math.PI * 2);
+      ctx.arc(girlX - headR * 0.58, groundY, strokeW * 0.95, 0, Math.PI * 2);
+      ctx.arc(girlX + headR * 0.38, groundY, strokeW * 0.95, 0, Math.PI * 2);
       ctx.fill();
 
-      // Girl dress
-      const dressGrad = ctx.createLinearGradient(girlX, girlShoulderY, girlX, girlHipY + h * 0.08);
-      dressGrad.addColorStop(0, '#2DD4BF');
-      dressGrad.addColorStop(1, '#14B8A6');
+      // Dress
+      const dressGrad = ctx.createLinearGradient(girlX, girlShoulderY, girlX, girlSkirtBottomY);
+      dressGrad.addColorStop(0, '#FFB3D1');
+      dressGrad.addColorStop(1, '#FF66A3');
       ctx.fillStyle = dressGrad;
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.lineWidth = strokeW * 0.55;
       ctx.beginPath();
-      ctx.moveTo(girlX - h * 0.045, girlShoulderY + h * 0.01);
-      ctx.lineTo(girlX + h * 0.045, girlShoulderY + h * 0.01);
-      ctx.lineTo(girlX + h * 0.115, girlHipY + h * 0.08);
-      ctx.lineTo(girlX - h * 0.115, girlHipY + h * 0.08);
+      ctx.moveTo(girlX - headR * 0.55, girlShoulderY);
+      ctx.lineTo(girlX + headR * 0.55, girlShoulderY);
+      ctx.lineTo(girlX + headR * 1.35, girlSkirtBottomY);
+      ctx.lineTo(girlX - headR * 1.35, girlSkirtBottomY);
       ctx.closePath();
       ctx.fill();
+      ctx.stroke();
 
-      // Girl hair & head
-      ctx.fillStyle = '#1E293B';
+      // Head
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#FF66A3';
+      ctx.lineWidth = strokeW * 0.55;
       ctx.beginPath();
-      ctx.arc(girlX + h * 0.02, girlHeadY + h * 0.01, h * 0.095, 0, Math.PI * 2);
+      ctx.arc(girlX, girlHeadY, headR, 0, Math.PI * 2);
       ctx.fill();
-      ctx.beginPath();
-      ctx.ellipse(girlX + h * 0.045, girlHeadY + h * 0.08, h * 0.068, h * 0.1, 0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.stroke();
 
-      ctx.fillStyle = '#F6D5B8';
+      ctx.fillStyle = '#FF66A3';
       ctx.beginPath();
-      ctx.arc(girlX, girlHeadY, h * 0.078, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#1E293B';
-      ctx.beginPath();
-      ctx.arc(girlX, girlHeadY - h * 0.015, h * 0.082, Math.PI, Math.PI * 2);
+      ctx.arc(girlX + headR * 0.55, girlHeadY - headR * 0.65, headR * 0.28, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#00E676';
+      ctx.fillStyle = '#111921';
       ctx.beginPath();
-      ctx.arc(girlX + h * 0.045, girlHeadY - h * 0.055, h * 0.02, 0, Math.PI * 2);
+      ctx.arc(girlX - headR * 0.42, girlHeadY - headR * 0.05, headR * 0.17, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.arc(girlX - h * 0.036, girlHeadY - h * 0.005, h * 0.013, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (kneelProgress > 0.3) {
-        ctx.fillStyle = `rgba(255, 107, 139, ${0.55 * kneelProgress})`;
+      if (kneelProgress > 0.25) {
+        ctx.fillStyle = `rgba(255, 46, 85, ${0.6 * kneelProgress})`;
         ctx.beginPath();
-        ctx.arc(girlX - h * 0.022, girlHeadY + h * 0.026, h * 0.02, 0, Math.PI * 2);
+        ctx.arc(girlX - headR * 0.28, girlHeadY + headR * 0.34, headR * 0.25, 0, Math.PI * 2);
         ctx.fill();
       }
 
       // Girl arm
-      const girlHandX = lerpNum(girlX - h * 0.055, girlX - h * 0.068, kneelProgress);
-      const girlHandY = lerpNum(girlHipY + h * 0.01, girlShoulderY + h * 0.005, kneelProgress);
-      ctx.strokeStyle = '#F6D5B8';
-      ctx.lineWidth = 2.4;
+      const girlHandX = lerpNum(girlX - headR * 0.65, girlX - headR * 1.15, kneelProgress);
+      const girlHandY = lerpNum(h * 0.55, h * 0.46, kneelProgress);
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
-      ctx.moveTo(girlX - h * 0.025, girlShoulderY + h * 0.025);
+      ctx.moveTo(girlX - headR * 0.35, girlShoulderY + h * 0.03);
       ctx.lineTo(girlHandX, girlHandY);
       ctx.stroke();
 
-      // Boy walking & kneeling
-      const boyX = lerpNum(w * 0.18, w * 0.44, walkProgress);
+      // BOY walking 0.20 -> 0.52 (0.25..0.85), then kneeling
+      const boyX = lerpNum(w * 0.2, w * 0.52, walkProgress);
       const walkActive = walkRaw >= 0.01 && walkRaw <= 0.98 ? 1 - kneelProgress : 0;
-      const strideAngle = Math.sin(walkRaw * 8 * Math.PI);
-      const walkBob = Math.max(0, Math.cos(walkRaw * 8 * Math.PI)) * h * 0.018 * walkActive;
+      const strideX = Math.sin(walkRaw * 8 * Math.PI) * (h * 0.11) * walkActive;
 
-      const boyStandHipY = groundY - h * 0.23 - walkBob;
-      const boyKneelHipY = groundY - h * 0.115;
-      const boyHipY = lerpNum(boyStandHipY, boyKneelHipY, kneelProgress);
-      const boyShoulderX = boyX + kneelProgress * (h * 0.03);
-      const boyShoulderY = boyHipY - h * 0.185;
-      const boyHeadX = boyShoulderX + kneelProgress * (h * 0.015);
-      const boyHeadY = boyShoulderY - h * 0.105;
+      const boyHeadY = lerpNum(h * 0.25, h * 0.39, kneelProgress);
+      const boyShoulderY = lerpNum(h * 0.35, h * 0.49, kneelProgress);
+      const boyHipY = lerpNum(h * 0.6, h * 0.72, kneelProgress);
 
-      ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
-      ctx.beginPath();
-      ctx.ellipse(boyX, groundY, h * 0.12, h * 0.02, 0, 0, Math.PI * 2);
-      ctx.fill();
+      const backKneeX = lerpNum(boyX - strideX * 0.5, boyX - h * 0.02, kneelProgress);
+      const backKneeY = lerpNum((boyHipY + groundY) * 0.5, groundY - strokeW * 0.5, kneelProgress);
+      const backFootX = lerpNum(boyX - strideX, boyX - h * 0.14, kneelProgress);
 
-      const walkStrideX = strideAngle * h * 0.075 * walkActive;
-      const backKneeX = lerpNum(boyX - walkStrideX * 0.5, boyX - h * 0.02, kneelProgress);
-      const backKneeY = lerpNum((boyHipY + groundY) * 0.5, groundY - h * 0.018, kneelProgress);
-      const backFootX = lerpNum(boyX - walkStrideX, boyX - h * 0.135, kneelProgress);
-      const backFootY = groundY - h * 0.014;
-
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
       ctx.moveTo(boyX, boyHipY);
       ctx.lineTo(backKneeX, backKneeY);
-      ctx.lineTo(backFootX, backFootY);
+      ctx.lineTo(backFootX, groundY);
       ctx.stroke();
 
-      const frontKneeX = lerpNum(boyX + walkStrideX * 0.5, boyX + h * 0.105, kneelProgress);
-      const frontKneeY = lerpNum((boyHipY + groundY) * 0.5, boyHipY - h * 0.01, kneelProgress);
-      const frontFootX = lerpNum(boyX + walkStrideX, boyX + h * 0.115, kneelProgress);
-      const frontFootY = groundY - h * 0.014;
+      const frontKneeX = lerpNum(boyX + strideX * 0.5, boyX + h * 0.12, kneelProgress);
+      const frontKneeY = lerpNum((boyHipY + groundY) * 0.5, boyHipY, kneelProgress);
+      const frontFootX = lerpNum(boyX + strideX, boyX + h * 0.12, kneelProgress);
       ctx.beginPath();
       ctx.moveTo(boyX, boyHipY);
       ctx.lineTo(frontKneeX, frontKneeY);
-      ctx.lineTo(frontFootX, frontFootY);
+      ctx.lineTo(frontFootX, groundY);
       ctx.stroke();
 
-      ctx.fillStyle = '#E2E8F0';
+      ctx.fillStyle = '#00E676';
       ctx.beginPath();
-      ctx.arc(backFootX, backFootY, h * 0.022, 0, Math.PI * 2);
-      ctx.arc(frontFootX, frontFootY, h * 0.022, 0, Math.PI * 2);
+      ctx.arc(backFootX, groundY, strokeW * 0.95, 0, Math.PI * 2);
+      ctx.arc(frontFootX, groundY, strokeW * 0.95, 0, Math.PI * 2);
       ctx.fill();
 
-      // Boy hoodie torso
-      const jacketGrad = ctx.createLinearGradient(boyShoulderX, boyShoulderY, boyX, boyHipY);
+      // Boy torso
+      const jacketGrad = ctx.createLinearGradient(boyX, boyShoulderY, boyX, boyHipY);
       jacketGrad.addColorStop(0, '#00E676');
-      jacketGrad.addColorStop(1, '#00C853');
-      ctx.strokeStyle = jacketGrad;
-      ctx.lineWidth = 9.5;
+      jacketGrad.addColorStop(1, '#2DD4BF');
+      ctx.fillStyle = jacketGrad;
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.lineWidth = strokeW * 0.5;
       ctx.beginPath();
-      ctx.moveTo(boyShoulderX, boyShoulderY + h * 0.01);
-      ctx.lineTo(boyX, boyHipY + h * 0.01);
+      ctx.moveTo(boyX - headR * 0.6, boyShoulderY);
+      ctx.lineTo(boyX + headR * 0.6, boyShoulderY);
+      ctx.lineTo(boyX + headR * 0.52, boyHipY);
+      ctx.lineTo(boyX - headR * 0.52, boyHipY);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
 
       // Boy head
-      ctx.fillStyle = '#F6D5B8';
-      ctx.beginPath();
-      ctx.arc(boyHeadX, boyHeadY, h * 0.078, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#1E293B';
-      ctx.beginPath();
-      ctx.arc(boyHeadX, boyHeadY - h * 0.018, h * 0.084, Math.PI, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(boyHeadX + h * 0.042, boyHeadY - h * 0.062, h * 0.032, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#0F172A';
-      ctx.beginPath();
-      ctx.arc(boyHeadX + h * 0.036, boyHeadY - h * 0.004, h * 0.013, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Boy arm & ring box
-      const armSwingX = -strideAngle * h * 0.06 * walkActive;
-      const boyHandX = lerpNum(boyShoulderX + armSwingX + h * 0.035, boyShoulderX + h * 0.21, kneelProgress);
-      const boyHandY = lerpNum(boyHipY + h * 0.015, boyShoulderY + h * 0.025, kneelProgress);
+      ctx.fillStyle = '#FFFFFF';
       ctx.strokeStyle = '#00E676';
-      ctx.lineWidth = 3.0;
+      ctx.lineWidth = strokeW * 0.55;
       ctx.beginPath();
-      ctx.moveTo(boyShoulderX + h * 0.02, boyShoulderY + h * 0.025);
-      ctx.lineTo(boyHandX, boyHandY);
+      ctx.arc(boyX, boyHeadY, headR, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = '#F6D5B8';
+      ctx.fillStyle = '#111921';
       ctx.beginPath();
-      ctx.arc(boyHandX, boyHandY, h * 0.02, 0, Math.PI * 2);
+      ctx.arc(boyX + headR * 0.42, boyHeadY - headR * 0.05, headR * 0.17, 0, Math.PI * 2);
       ctx.fill();
 
-      const boxAlpha = Math.max(0, Math.min(1, (kneelProgress - 0.2) / 0.8));
+      // Boy arm extending to y = 0.50
+      const propX = lerpNum(boyX - strideX * 0.4 + h * 0.04, (boyX + girlX) * 0.5, kneelProgress);
+      const propY = lerpNum(h * 0.55, h * 0.5, kneelProgress);
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = strokeW;
+      ctx.beginPath();
+      ctx.moveTo(boyX + headR * 0.35, boyShoulderY + h * 0.025);
+      ctx.lineTo(propX, propY);
+      ctx.stroke();
+
+      // Glowing Gold Ring Box + Red Heart at y = 0.50
+      const boxAlpha = Math.max(0, Math.min(1, (kneelProgress - 0.15) / 0.85));
       if (boxAlpha > 0.01) {
-        const bx = boyHandX + h * 0.03;
-        const by = boyHandY - h * 0.025;
-        const pulse = 0.75 + 0.25 * Math.sin(t * 10 * Math.PI);
-        const boxGlow = ctx.createRadialGradient(bx, by, 0, bx, by, h * 0.14);
-        boxGlow.addColorStop(0, `rgba(0, 230, 118, ${0.45 * boxAlpha * pulse})`);
-        boxGlow.addColorStop(0.55, `rgba(0, 184, 212, ${0.22 * boxAlpha})`);
+        const pulse = 0.8 + 0.2 * Math.sin(t * 10 * Math.PI);
+        const boxGlow = ctx.createRadialGradient(propX, h * 0.5, 0, propX, h * 0.5, h * 0.16);
+        boxGlow.addColorStop(0, `rgba(255, 215, 0, ${0.55 * boxAlpha * pulse})`);
+        boxGlow.addColorStop(0.55, `rgba(255, 46, 85, ${0.3 * boxAlpha})`);
         boxGlow.addColorStop(1, 'rgba(0,0,0,0)');
         ctx.fillStyle = boxGlow;
         ctx.beginPath();
-        ctx.arc(bx, by, h * 0.14, 0, Math.PI * 2);
+        ctx.arc(propX, h * 0.5, h * 0.16, 0, Math.PI * 2);
         ctx.fill();
 
-        const bw = h * 0.072;
-        const bh = h * 0.048;
+        const bw = h * 0.09;
+        const bh = h * 0.065;
         ctx.save();
         ctx.globalAlpha = sceneAlpha * boxAlpha;
-        ctx.fillStyle = '#0F172A';
-        ctx.strokeStyle = 'rgba(0, 230, 118, 0.7)';
-        ctx.lineWidth = 1;
+        ctx.fillStyle = '#92400E';
+        ctx.strokeStyle = '#FFD700';
+        ctx.lineWidth = strokeW * 0.55;
         ctx.beginPath();
-        ctx.roundRect(bx - bw * 0.5, by - bh * 0.35, bw, bh, 3);
+        ctx.roundRect(propX - bw * 0.5, h * 0.5 - bh * 0.4, bw, bh, 3);
         ctx.fill();
         ctx.stroke();
 
-        ctx.strokeStyle = '#1E293B';
-        ctx.lineWidth = 2.4;
         ctx.beginPath();
-        ctx.moveTo(bx - bw * 0.45, by - bh * 0.35);
-        ctx.lineTo(bx - bw * 0.65, by - bh * 0.95);
+        ctx.moveTo(propX - bw * 0.45, h * 0.5 - bh * 0.4);
+        ctx.lineTo(propX - bw * 0.65, h * 0.5 - bh * 1.15);
         ctx.stroke();
 
-        const sx = bx;
-        const sy = by - bh * 0.55;
-        ctx.fillStyle = '#A7F3D0';
+        ctx.fillStyle = '#FFFFFF';
         ctx.beginPath();
-        ctx.arc(sx, sy, h * 0.022 * (0.85 + 0.25 * pulse), 0, Math.PI * 2);
+        ctx.arc(propX, h * 0.5 - bh * 0.55, h * 0.025 * pulse, 0, Math.PI * 2);
         ctx.fill();
-
-        ctx.strokeStyle = `rgba(255, 255, 255, ${0.9 * pulse})`;
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        ctx.moveTo(sx - h * 0.042, sy);
-        ctx.lineTo(sx + h * 0.042, sy);
-        ctx.moveTo(sx, sy - h * 0.042);
-        ctx.lineTo(sx, sy + h * 0.042);
-        ctx.stroke();
         ctx.restore();
+
+        drawHeart(propX, h * 0.4, h * 0.052 * (0.88 + 0.15 * pulse), '#FF2E55', sceneAlpha * boxAlpha);
       }
 
-      // Floating Hearts
+      // Floating Hearts strictly clamped within 0.19..0.40
       if (isProposing) {
         const specs: Array<[number, number, number, string]> = [
-          [-0.06, 0.0, 0.055, '#FF5C8A'],
-          [0.04, 0.14, 0.046, '#FF85A1'],
-          [0.0, 0.28, 0.062, '#00E676'],
-          [-0.03, 0.44, 0.044, '#FF5C8A'],
-          [0.07, 0.58, 0.05, '#00B8D4'],
+          [-0.05, 0.0, 0.045, '#FF2E55'],
+          [0.04, 0.16, 0.038, '#FF66A3'],
+          [0.0, 0.32, 0.048, '#FFD700'],
+          [-0.03, 0.5, 0.036, '#FF2E55'],
         ];
-        const originX = (boyHandX + girlX) * 0.5;
-        const originY = girlHeadY - h * 0.02;
+        const baseX = (boyX + girlX) * 0.52;
         specs.forEach(([xOff, delay, sizeFactor, color], idx) => {
           const lp = Math.max(0, Math.min(1, (proposeRaw - delay) / (1 - delay)));
           if (lp > 0 && lp < 1) {
             const hAlpha = Math.sin(lp * Math.PI) * sceneAlpha;
-            const riseY = originY - lp * (h * 0.4);
-            const swayX = originX + w * xOff + Math.sin(lp * 2.5 * Math.PI + idx) * (h * 0.05);
-            drawHeart(swayX, riseY, h * sizeFactor * (0.75 + 0.35 * Math.sin(lp * Math.PI)), color, hAlpha);
+            const riseY = lerpNum(h * 0.4, h * 0.19, lp);
+            const swayX = baseX + w * xOff + Math.sin(lp * 2.5 * Math.PI + idx) * (h * 0.05);
+            drawHeart(swayX, riseY, h * sizeFactor, color, hAlpha);
           }
         });
       }
@@ -547,7 +508,7 @@ function RomanticProposalSceneCard() {
   }, []);
 
   return (
-    <div className="mt-2.5 w-full h-[94px] rounded-2xl bg-[#111921] border border-[#00E676]/30 overflow-hidden shadow-inner">
+    <div className="mt-2.5 w-full h-[104px] rounded-2xl bg-[#111921] border border-[#00E676]/30 overflow-hidden shadow-inner">
       <canvas ref={canvasRef} className="w-full h-full block" />
     </div>
   );

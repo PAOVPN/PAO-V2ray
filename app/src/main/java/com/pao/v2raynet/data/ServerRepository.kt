@@ -9,6 +9,7 @@ import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import com.pao.v2raynet.core.DeviceIdManager
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -195,10 +196,10 @@ class ServerRepository(context: Context) {
         .followRedirects(true)
         .build()
 
-    fun getServerUpdateUrl(): String = DEFAULT_GITHUB_RAW_URL
+    fun getServerUpdateUrl(): String = resolveDefaultUpdateUrl()
 
     fun setServerUpdateUrl(@Suppress("UNUSED_PARAMETER") url: String) {
-        prefs.edit().putString(KEY_UPDATE_URL, DEFAULT_GITHUB_RAW_URL).apply()
+        prefs.edit().putString(KEY_UPDATE_URL, resolveDefaultUpdateUrl()).apply()
     }
 
     fun getSelectedServerId(): String? = prefs.getString(KEY_SELECTED_SERVER_ID, null)
@@ -324,7 +325,7 @@ class ServerRepository(context: Context) {
      */
     suspend fun fetchOnlineServers(customUrl: String? = null): Result<CachedServerBundle> =
         withContext(Dispatchers.IO) {
-            val targetUrl = customUrl?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_RAW_URL
+            val targetUrl = customUrl?.trim()?.takeIf { it.isNotBlank() } ?: resolveDefaultUpdateUrl()
 
             try {
                 val request = Request.Builder()
@@ -481,11 +482,8 @@ class ServerRepository(context: Context) {
         private const val PAOLOCK_PREFIX = "paolock://"
         private const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
-        private const val LOCK_SECRET_SEED = "PAO-V2RAY-NET-LOCK-V1-2026"
 
-        // Default subscription URL placeholder — replace with your own raw JSON, URI list, or Base64 subscription link
-        const val DEFAULT_GITHUB_RAW_URL =
-            "https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json"
+        fun resolveDefaultUpdateUrl(): String = SecurityGuard.resolveUpdateEndpoint()
         const val DEFAULT_VERSION = "v4"
         const val DEFAULT_ANNOUNCEMENT =
             "No servers loaded • Tap Update Servers or Import VIP Config"
@@ -815,9 +813,13 @@ class ServerRepository(context: Context) {
         }
 
         private fun lockKeySpec(): SecretKeySpec {
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest(LOCK_SECRET_SEED.toByteArray(Charsets.UTF_8))
-            return SecretKeySpec(digest, "AES")
+            val seedBytes = SecurityGuard.resolveAesSeedBytes()
+            return try {
+                val digest = MessageDigest.getInstance("SHA-256").digest(seedBytes)
+                SecretKeySpec(digest, "AES")
+            } finally {
+                seedBytes.fill(0)
+            }
         }
 
         fun exportLockedConfig(node: ServerNode): String {

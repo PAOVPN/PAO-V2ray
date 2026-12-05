@@ -17,6 +17,7 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
@@ -86,6 +87,20 @@ class PaoVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val securityAudit = SecurityGuard.audit(this)
+                if (securityAudit.isVpnBlocked) {
+                    startForegroundCompat(
+                        buildNotification("PAO V2Ray NET", "Security", "Connection Blocked")
+                    )
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "Security protection blocked VPN start: ${securityAudit.primaryReason()}"
+                    )
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
                 val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
                 val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)

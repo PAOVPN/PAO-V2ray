@@ -163,6 +163,8 @@ import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.SecurityAuditReport
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
@@ -178,6 +180,7 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.system.exitProcess
 
 private val BgDeep = Color(0xFF0B1015)
 private val DrawerBg = Color(0xFF0D1520)
@@ -288,6 +291,39 @@ fun PaoV2RayApp() {
     var muxEnabled by remember { mutableStateOf(false) }
     var wakeLockEnabled by remember { mutableStateOf(true) }
 
+    var securityReport by remember { mutableStateOf(SecurityGuard.audit(context)) }
+    var showSnifferWarningDialog by remember {
+        mutableStateOf(securityReport.detectedSniffers.isNotEmpty())
+    }
+
+    LaunchedEffect(Unit) {
+        val initialAudit = SecurityGuard.audit(context)
+        securityReport = initialAudit
+        if (initialAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Security lockout: ${initialAudit.primaryReason()}")
+            if (tunnelState != TunnelState.DISCONNECTED) {
+                context.startService(
+                    Intent(context, PaoVpnService::class.java).apply {
+                        action = PaoVpnService.ACTION_STOP
+                    }
+                )
+            }
+        } else if (initialAudit.detectedSniffers.isNotEmpty()) {
+            showSnifferWarningDialog = true
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Sniffer detected on startup: ${initialAudit.detectedSniffers.joinToString { it.packageName }}"
+            )
+            if (tunnelState != TunnelState.DISCONNECTED) {
+                context.startService(
+                    Intent(context, PaoVpnService::class.java).apply {
+                        action = PaoVpnService.ACTION_STOP
+                    }
+                )
+            }
+        }
+    }
+
     LaunchedEffect(tunnelState) {
         if (tunnelState == TunnelState.DISCONNECTED) {
             isDisconnecting = false
@@ -338,6 +374,20 @@ fun PaoV2RayApp() {
     }
 
     fun startVpnService() {
+        val currentAudit = SecurityGuard.audit(context)
+        securityReport = currentAudit
+        if (currentAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Blocked VPN start: ${currentAudit.primaryReason()}")
+            return
+        }
+        if (currentAudit.detectedSniffers.isNotEmpty()) {
+            showSnifferWarningDialog = true
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Blocked VPN start due to sniffer: ${currentAudit.detectedSniffers.joinToString { it.packageName }}"
+            )
+            return
+        }
         val target = selectedServer
         if (target == null) {
             VpnRuntimeState.appendLog("WARN", "No server selected. Import a VIP Config or tap Update Servers.")
@@ -398,12 +448,18 @@ fun PaoV2RayApp() {
     }
 
     fun performOnlineServerUpdate(silentOnFailure: Boolean = false) {
+        val currentAudit = SecurityGuard.audit(context)
+        securityReport = currentAudit
+        if (currentAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Server sync blocked: ${currentAudit.primaryReason()}")
+            return
+        }
         if (isUpdatingServers) return
-        val urlToFetch = ServerRepository.DEFAULT_GITHUB_RAW_URL
+        val urlToFetch = ServerRepository.resolveDefaultUpdateUrl()
         scope.launch {
             isUpdatingServers = true
             updateStatusMessage = "Fetching GitHub server list..."
-            VpnRuntimeState.appendLog("INFO", "Fetching subscription: $urlToFetch")
+            VpnRuntimeState.appendLog("INFO", "Fetching subscription update...")
 
             val result = repository.fetchOnlineServers(urlToFetch)
             result.onSuccess { bundle ->
@@ -442,6 +498,20 @@ fun PaoV2RayApp() {
     fun toggleVpnConnection() {
         when (tunnelState) {
             TunnelState.DISCONNECTED -> {
+                val currentAudit = SecurityGuard.audit(context)
+                securityReport = currentAudit
+                if (currentAudit.isExecutionBlocked) {
+                    VpnRuntimeState.appendLog("WARN", "VPN blocked: ${currentAudit.primaryReason()}")
+                    return
+                }
+                if (currentAudit.detectedSniffers.isNotEmpty()) {
+                    showSnifferWarningDialog = true
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "VPN blocked — packet sniffer detected: ${currentAudit.detectedSniffers.joinToString { it.packageName }}"
+                    )
+                    return
+                }
                 val target = selectedServer
                 if (target == null) {
                     VpnRuntimeState.appendLog("WARN", "Server list is empty. Import a VIP Config or tap Update Servers.")
@@ -465,6 +535,17 @@ fun PaoV2RayApp() {
                 stopVpnService()
             }
         }
+    }
+
+    if (securityReport.isExecutionBlocked) {
+        SecurityExecutionLockoutScreen(
+            report = securityReport,
+            onExitApp = {
+                (context as? Activity)?.finishAffinity()
+                exitProcess(0)
+            }
+        )
+        return
     }
 
     ModalNavigationDrawer(
@@ -637,6 +718,30 @@ fun PaoV2RayApp() {
                 Spacer(modifier = Modifier.height(20.dp))
             }
         }
+    }
+
+    if (showSnifferWarningDialog && securityReport.detectedSniffers.isNotEmpty()) {
+        SnifferWarningDialog(
+            report = securityReport,
+            onRescan = {
+                val refreshed = SecurityGuard.audit(context)
+                securityReport = refreshed
+                if (refreshed.detectedSniffers.isEmpty() && !refreshed.isExecutionBlocked) {
+                    showSnifferWarningDialog = false
+                    Toast.makeText(context, "Security scan passed", Toast.LENGTH_SHORT).show()
+                } else if (refreshed.detectedSniffers.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "Sniffer still installed: ${refreshed.detectedSniffers.first().label}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onExitApp = {
+                (context as? Activity)?.finishAffinity()
+                exitProcess(0)
+            }
+        )
     }
 
     if (showCustomServerDialog && isAdminMode) {
@@ -4434,6 +4539,209 @@ private fun formatByteCount(bytes: Long): String {
     val exp = (ln(bytes.toDouble()) / ln(unit)).toInt().coerceAtMost(3)
     val pre = "KMGT"[exp - 1]
     return String.format(Locale.US, "%.1f %sB", bytes / unit.pow(exp.toDouble()), pre)
+}
+
+@Composable
+fun SecurityExecutionLockoutScreen(
+    report: SecurityAuditReport,
+    onExitApp: () -> Unit
+) {
+    val allReasons = (report.tamperReasons + report.rootReasons).distinct()
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = BgDeep
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                color = CardSurface,
+                border = BorderStroke(1.5.dp, DisconnectedRed.copy(alpha = 0.75f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(DisconnectedRed.copy(alpha = 0.16f))
+                            .border(1.5.dp, DisconnectedRed, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = "Security Blocked",
+                            tint = DisconnectedRed,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = "Security Alert • Access Blocked",
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = "PAO V2Ray NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
+                        color = TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        textAlign = TextAlign.Center
+                    )
+
+                    if (allReasons.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = BgDeep,
+                            border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.35f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                allReasons.forEach { reason ->
+                                    Text(
+                                        text = "• $reason",
+                                        color = DisconnectedRed,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Button(
+                        onClick = onExitApp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DisconnectedRed,
+                            contentColor = TextPrimary
+                        )
+                    ) {
+                        Text("Exit App", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SnifferWarningDialog(
+    report: SecurityAuditReport,
+    onRescan: () -> Unit,
+    onExitApp: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = CardSurface,
+        shape = RoundedCornerShape(20.dp),
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(DisconnectedRed.copy(alpha = 0.16f))
+                    .border(1.2.dp, DisconnectedRed, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = "Security Warning",
+                    tint = DisconnectedRed,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        },
+        title = {
+            Text(
+                text = "Packet Sniffer Detected",
+                color = TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Network capture or traffic sniffing tools are installed on this device. VPN connection is blocked to protect server and VIP configs.",
+                    color = TextSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        report.detectedSniffers.forEach { tool ->
+                            Text(
+                                text = "• ${tool.label} (${tool.packageName})",
+                                color = DisconnectedRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Uninstall the detected tool(s) above and tap Re-scan to continue.",
+                    color = TextSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onRescan,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonGreen,
+                    contentColor = BgDeep
+                )
+            ) {
+                Text("Re-scan", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onExitApp,
+                border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.6f))
+            ) {
+                Text("Exit App", color = DisconnectedRed, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Preview(showBackground = true, backgroundColor = 0xFF0B1015)

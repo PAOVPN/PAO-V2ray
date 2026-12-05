@@ -45,6 +45,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -222,6 +223,412 @@ object DeviceIdManager {
             out[i] = hex.substring(idx, idx + 2).toInt(16).toByte()
         }
         return out
+    }
+}
+`;
+
+export const SECURITY_GUARD_KT = `package com.pao.v2raynet.core
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Debug
+import com.pao.v2raynet.BuildConfig
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.Locale
+
+data class DetectedTool(
+    val packageName: String,
+    val label: String
+)
+
+data class SecurityAuditReport(
+    val isRooted: Boolean,
+    val isTampered: Boolean,
+    val rootReasons: List<String>,
+    val tamperReasons: List<String>,
+    val detectedSniffers: List<DetectedTool>,
+    val signatureSha256: String
+) {
+    val isExecutionBlocked: Boolean
+        get() = isRooted || isTampered
+
+    val isVpnBlocked: Boolean
+        get() = isExecutionBlocked || detectedSniffers.isNotEmpty()
+
+    fun primaryReason(): String {
+        if (tamperReasons.isNotEmpty()) return tamperReasons.first()
+        if (rootReasons.isNotEmpty()) return rootReasons.first()
+        if (detectedSniffers.isNotEmpty()) {
+            val first = detectedSniffers.first()
+            return "Packet sniffer detected: \${first.label} (\${first.packageName})"
+        }
+        return "Security check passed"
+    }
+}
+
+/**
+ * Runtime integrity, anti-sniffing, anti-root, and obfuscated secret protection.
+ */
+object SecurityGuard {
+
+    private class ObfuscatedSpec(
+        val seed: Int,
+        val payload: IntArray,
+        val label: String
+    )
+
+    // Optional release signing certificate SHA-256 (lowercase hex, no colons) for strict keystore pinning.
+    // Leave empty to accept any valid non-tampered developer release signing certificate.
+    private const val PINNED_RELEASE_SIGNER_SHA256 = ""
+
+    // Split XOR-obfuscated AES key seed chunks
+    private val aesKeySeedChunks: Array<Pair<Int, IntArray>> = arrayOf(
+        0x5A to intArrayOf(0x0A, 0x26, 0x3B, 0xAC, 0xD8, 0xA9, 0xFA, 0xF4, 0x9B),
+        0xA3 to intArrayOf(0x8E, 0xFE, 0xF8, 0x9E, 0xFA, 0xA8, 0xBE, 0xBD, 0x40),
+        0x37 to intArrayOf(0x1A, 0x12, 0x60, 0x73, 0x59, 0x48, 0xB7, 0xA4)
+    )
+
+    // Split XOR-obfuscated GitHub raw update URL chunks
+    private val updateEndpointChunks: Array<Pair<Int, IntArray>> = arrayOf(
+        0x6B to intArrayOf(
+            0x03, 0x0C, 0xF1, 0xE2, 0xEC, 0x96, 0x96, 0xE9, 0xA1, 0x81,
+            0x9A, 0xD4, 0x60, 0x7D, 0x55, 0x46, 0x4E
+        ),
+        0xC4 to intArrayOf(
+            0xA6, 0xA4, 0xAD, 0x8E, 0x8A, 0x66, 0x7D, 0x71, 0x58, 0x5C,
+            0x28, 0x27, 0x4E, 0x0E, 0x15, 0xEA, 0xBB
+        ),
+        0x2E to intArrayOf(
+            0x7E, 0x7A, 0x07, 0x03, 0x32, 0x21, 0x53, 0xD9, 0xD7, 0xEC,
+            0x9D, 0xEB, 0xF8, 0xA5, 0x85, 0x88, 0xD1
+        ),
+        0x91 to intArrayOf(
+            0xFC, 0xFF, 0xC2, 0xD6, 0xEA, 0xA1, 0xBA, 0x9E, 0x8F, 0x63,
+            0x61, 0x53, 0x03, 0x50, 0x34, 0x3B, 0x0F
+        )
+    )
+
+    // Split XOR-obfuscated expected application package ID
+    private val expectedPackageChunks: Array<Pair<Int, IntArray>> = arrayOf(
+        0x4D to intArrayOf(0x2E, 0x35, 0x0A, 0x5A, 0xF1, 0xEF, 0xF4, 0x86),
+        0xB7 to intArrayOf(0xC1, 0xF6, 0xA3, 0xBF, 0x92, 0x96, 0x60, 0x66)
+    )
+
+    // XOR-obfuscated packet capture / HTTP sniffer / MITM package signatures
+    private val snifferSpecs: List<ObfuscatedSpec> = listOf(
+        ObfuscatedSpec(0x31, intArrayOf(0x52, 0x51, 0x26, 0x76, 0x02, 0x07, 0x10, 0xFF, 0xF1, 0xCF, 0x9D, 0xA8, 0xB9, 0xAE, 0x97, 0x97, 0x60, 0x60, 0x7A, 0x5A, 0x4C), "HttpCanary"),
+        ObfuscatedSpec(0x42, intArrayOf(0x21, 0x20, 0x31, 0x47, 0x11, 0xF6, 0xFF, 0xEE, 0xC2, 0xDE, 0xEA, 0xB9, 0xAA, 0x9F, 0x88, 0x66, 0x73, 0x71, 0x4D, 0x4B, 0x3F, 0x7D, 0x10, 0x1F, 0x1F, 0xEA, 0xFD, 0xD4, 0xC3), "HttpCanary Pro"),
+        ObfuscatedSpec(0x53, intArrayOf(0x30, 0x0F, 0x00, 0x54, 0xF4, 0xFA, 0xC8, 0xC8, 0xDD, 0xAD, 0xA7, 0xCC, 0x87, 0x88, 0x7D, 0x66, 0x40, 0x51, 0x53, 0x2B, 0x25, 0x1D), "HttpCanary Sniffer"),
+        ObfuscatedSpec(0x64, intArrayOf(0x05, 0x01, 0x0E, 0xA5, 0xFF, 0xD7, 0xD7, 0xC6, 0xBF, 0xB1, 0x8F, 0x81, 0x74, 0x7E, 0x34, 0x54, 0x47, 0x2D, 0x2D, 0x3A, 0x18, 0x01, 0xF7, 0xFD, 0xF9), "Packet Capture"),
+        ObfuscatedSpec(0x75, intArrayOf(0x16, 0xED, 0xE2, 0xB2, 0xC4, 0xDF, 0xAD, 0xB8, 0xA8, 0x83, 0xD9, 0x6A, 0x74, 0x6A, 0x5C, 0x57, 0x37, 0x39, 0x3C, 0x0D, 0x09, 0xF2, 0xE6, 0xD2, 0xC8), "Network Capture"),
+        ObfuscatedSpec(0x86, intArrayOf(0xE5, 0xFC, 0xCD, 0x83, 0xD7, 0xAE, 0xBA, 0x89, 0x9B, 0x92, 0x26, 0x7B, 0x47, 0x5B, 0x4B, 0x26, 0x24, 0x08, 0x13, 0x1C, 0xFA, 0xE3, 0xD1, 0xC3, 0xDB, 0xE5, 0xA8, 0x97, 0x9D), "Network Capture Pro"),
+        ObfuscatedSpec(0x97, intArrayOf(0xF4, 0xCB, 0xDC, 0x90, 0xAE, 0xBF, 0x8A, 0x80, 0x90, 0x7A, 0x78, 0x48, 0x57, 0x32, 0x28, 0x23, 0x15, 0x19, 0xAF, 0xFE, 0xF8, 0xC9, 0xC5, 0xB0, 0xAA, 0xB1, 0x86, 0x82, 0x66), "PCAP Remote"),
+        ObfuscatedSpec(0xA8, intArrayOf(0xCB, 0xDA, 0xAF, 0xE1, 0xB9, 0x84, 0x97, 0x6D, 0x65, 0x78, 0x46, 0x52, 0x22, 0x7F, 0x2C, 0x0E, 0x15, 0xEA, 0xE6, 0xFA, 0xF3, 0xDA, 0xA7, 0xA3, 0x94, 0x98, 0x88, 0x62), "PCAPdroid"),
+        ObfuscatedSpec(0xB9, intArrayOf(0xD6, 0xB4, 0xB4, 0xCE, 0x9D, 0x88, 0x68, 0x6C, 0x58, 0x4A, 0x49, 0x27, 0x3C, 0x06), "ProxyDroid"),
+        ObfuscatedSpec(0xCA, intArrayOf(0xA9, 0xB8, 0x89, 0xDF, 0x9B, 0x7D, 0x77, 0x5F, 0x5B, 0x11, 0x25, 0x37, 0x0C, 0x16, 0xE3, 0xF9, 0xF5, 0xD5), "HTTP Injector"),
+        ObfuscatedSpec(0xDB, intArrayOf(0xB8, 0x87, 0x98, 0x2C, 0x6A, 0x6A, 0x46, 0x4C, 0x2A, 0x7E, 0x34, 0x04, 0x1D, 0xE1, 0xF2, 0xEA, 0xC4, 0xCA, 0xEB, 0xBE, 0xB6, 0x98, 0x9C), "HTTP Injector Lite"),
+        ObfuscatedSpec(0xEC, intArrayOf(0x8F, 0x96, 0x6B, 0x3D, 0x52, 0x48, 0x4B, 0x26, 0x36, 0x0D, 0x0B, 0x55, 0xE9, 0xFB, 0xC6, 0xDD, 0xD3, 0xA0, 0xB2), "Reqable"),
+        ObfuscatedSpec(0x1D, intArrayOf(0x77, 0x5A, 0x19, 0x27, 0x3E, 0x70, 0x1F, 0x19, 0xEA, 0xE1, 0xF0, 0xCA, 0xCD, 0xB1, 0xB2, 0x92, 0x88, 0xD4, 0x66, 0x7A, 0x45, 0x5C, 0x54, 0x21, 0x31, 0x4C, 0x1F, 0x1D, 0xEA, 0xFD, 0xC6, 0xC4, 0xDE, 0xAB, 0xA7, 0x90, 0x84, 0x8C, 0x6E), "tPacketCapture"),
+        ObfuscatedSpec(0x2E, intArrayOf(0x4D, 0x54, 0x25, 0x7B, 0x1A, 0x04, 0x4B, 0xBB, 0xB8, 0xC0, 0xD8, 0xDC, 0xB8, 0xBB, 0x81, 0x82), "Charles Proxy"),
+        ObfuscatedSpec(0x3F, intArrayOf(0x5C, 0x23, 0x34, 0x48, 0x07, 0xE5, 0xE1, 0xFF, 0xD5, 0xDD, 0xAA, 0xE0, 0xBD, 0x81, 0x91, 0x66, 0x63, 0x79, 0x5B), "Fiddler"),
+        ObfuscatedSpec(0x4A, intArrayOf(0x29, 0x38, 0x09, 0x5F, 0x0E, 0xEA, 0xFB, 0xCE, 0xD3, 0xD8, 0xA9, 0xAA, 0xC8, 0x80, 0x6E, 0x64, 0x7C, 0x41, 0x51, 0x33), "Packet Sniffer")
+    )
+
+    private val rootBinaryPaths = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/system/sd/xbin/su",
+        "/system/bin/failsafe/su",
+        "/data/local/xbin/su",
+        "/data/local/bin/su",
+        "/data/local/su",
+        "/su/bin/su",
+        "/vendor/bin/su",
+        "/apex/com.android.runtime/bin/su",
+        "/system/app/Superuser.apk",
+        "/sbin/magisk",
+        "/system/bin/magisk"
+    )
+
+    private val rootManagerPackages = listOf(
+        "com.topjohnwu.magisk" to "Magisk",
+        "io.github.vvb2060.magisk" to "Magisk Alpha",
+        "eu.chainfire.supersu" to "SuperSU",
+        "com.koushikdutta.superuser" to "Superuser",
+        "com.noshufou.android.su" to "Superuser",
+        "me.phh.superuser" to "PHH Superuser"
+    )
+
+    private val hookFrameworkPackages = listOf(
+        "de.robv.android.xposed.installer" to "Xposed Installer",
+        "org.lsposed.manager" to "LSPosed Manager"
+    )
+
+    private fun decodeChunks(chunks: Array<Pair<Int, IntArray>>): ByteArray {
+        var totalLen = 0
+        for (chunk in chunks) {
+            totalLen += chunk.second.size
+        }
+        val out = ByteArray(totalLen)
+        var offset = 0
+        for ((seed, data) in chunks) {
+            for (i in data.indices) {
+                val mask = (seed + i * 13) and 0xFF
+                out[offset++] = (data[i] xor mask).toByte()
+            }
+        }
+        return out
+    }
+
+    private fun decodeSingle(seed: Int, data: IntArray): String {
+        val out = ByteArray(data.size)
+        for (i in data.indices) {
+            val mask = (seed + i * 13) and 0xFF
+            out[i] = (data[i] xor mask).toByte()
+        }
+        return String(out, Charsets.UTF_8)
+    }
+
+    /** Reconstructs the AES key seed bytes in memory; caller should zero the returned array after use. */
+    fun resolveAesSeedBytes(): ByteArray = decodeChunks(aesKeySeedChunks)
+
+    /** Reconstructs the GitHub subscription update URL without exposing a single plaintext literal. */
+    fun resolveUpdateEndpoint(): String {
+        val bytes = decodeChunks(updateEndpointChunks)
+        return try {
+            String(bytes, Charsets.UTF_8)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun resolveExpectedBasePackageId(): String {
+        val bytes = decodeChunks(expectedPackageChunks)
+        return try {
+            String(bytes, Charsets.UTF_8)
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    fun detectSniffingTools(context: Context): List<DetectedTool> {
+        val pm = context.packageManager
+        val found = LinkedHashMap<String, DetectedTool>()
+
+        for (spec in snifferSpecs) {
+            val pkg = decodeSingle(spec.seed, spec.payload)
+            if (isPackageInstalled(pm, pkg)) {
+                val label = resolveInstalledAppLabel(pm, pkg) ?: spec.label
+                found[pkg] = DetectedTool(packageName = pkg, label = label)
+            }
+        }
+
+        // Secondary scan across getInstalledPackages when visibility permits
+        runCatching {
+            val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledPackages(0)
+            }
+            val targetMap = snifferSpecs.associateBy { decodeSingle(it.seed, it.payload) }
+            for (info in installed) {
+                val spec = targetMap[info.packageName]
+                if (spec != null && !found.containsKey(info.packageName)) {
+                    val label = info.applicationInfo?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+                        ?: spec.label
+                    found[info.packageName] = DetectedTool(
+                        packageName = info.packageName,
+                        label = label
+                    )
+                }
+            }
+        }
+
+        return found.values.toList()
+    }
+
+    fun audit(context: Context): SecurityAuditReport {
+        val appContext = context.applicationContext ?: context
+        val pm = appContext.packageManager
+        val sniffers = detectSniffingTools(appContext)
+        val rootReasons = mutableListOf<String>()
+        val tamperReasons = mutableListOf<String>()
+
+        // 1. Root checks: build tags (test-keys), su binaries in standard paths & PATH, root managers
+        val tags = Build.TAGS
+        if (!tags.isNullOrBlank() && tags.contains("test-keys", ignoreCase = true)) {
+            rootReasons.add("Unofficial OS build tags detected (test-keys)")
+        }
+
+        val foundSuPath = rootBinaryPaths.firstOrNull { path ->
+            runCatching { File(path).exists() }.getOrDefault(false)
+        }
+        if (foundSuPath != null) {
+            rootReasons.add("Root binary detected ($foundSuPath)")
+        } else {
+            val envPath = System.getenv("PATH").orEmpty()
+            val pathSu = envPath.split(':').firstOrNull { dir ->
+                dir.isNotBlank() && runCatching { File(dir, "su").exists() }.getOrDefault(false)
+            }
+            if (pathSu != null) {
+                rootReasons.add("Root su binary detected in system PATH")
+            }
+        }
+
+        for ((pkg, label) in rootManagerPackages) {
+            if (isPackageInstalled(pm, pkg)) {
+                rootReasons.add("Root management app installed ($label)")
+            }
+        }
+
+        // 2. Signature & package/runtime integrity checks
+        val expectedBasePkg = resolveExpectedBasePackageId()
+        val actualPkg = appContext.packageName
+        val validPackage = actualPkg == expectedBasePkg ||
+            (BuildConfig.DEBUG && actualPkg == "$expectedBasePkg.debug")
+        if (!validPackage) {
+            tamperReasons.add("Package ID mismatch (repackaged APK)")
+        }
+
+        val certSha256 = readSigningCertificateSha256(appContext)
+        if (certSha256.isBlank()) {
+            tamperReasons.add("Missing or invalid APK signing certificate")
+        } else if (
+            PINNED_RELEASE_SIGNER_SHA256.isNotBlank() &&
+            !BuildConfig.DEBUG &&
+            !certSha256.equals(PINNED_RELEASE_SIGNER_SHA256, ignoreCase = true)
+        ) {
+            tamperReasons.add("APK signature verification failed (re-signed build)")
+        }
+
+        if (!BuildConfig.DEBUG) {
+            val flags = appContext.applicationInfo.flags
+            if ((flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                tamperReasons.add("Tampered debuggable manifest flag detected")
+            }
+            if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+                tamperReasons.add("Active debugger attached")
+            }
+            if (readTracerPid() > 0) {
+                tamperReasons.add("Process instrumentation / ptrace attach detected")
+            }
+            if (detectHookLibrariesInMaps()) {
+                tamperReasons.add("Runtime hooking framework detected in memory")
+            }
+        }
+
+        for ((pkg, label) in hookFrameworkPackages) {
+            if (isPackageInstalled(pm, pkg)) {
+                tamperReasons.add("Hooking framework installed ($label)")
+            }
+        }
+
+        return SecurityAuditReport(
+            isRooted = rootReasons.isNotEmpty(),
+            isTampered = tamperReasons.isNotEmpty(),
+            rootReasons = rootReasons.distinct(),
+            tamperReasons = tamperReasons.distinct(),
+            detectedSniffers = sniffers,
+            signatureSha256 = certSha256
+        )
+    }
+
+    private fun isPackageInstalled(pm: PackageManager, packageName: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(packageName, 0)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun resolveInstalledAppLabel(pm: PackageManager, packageName: String): String? {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+            pm.getApplicationLabel(info).toString().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    private fun readSigningCertificateSha256(context: Context): String {
+        return try {
+            val pm = context.packageManager
+            val pkg = context.packageName
+            val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(
+                        pkg,
+                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                }
+                val signingInfo = info.signingInfo
+                val signers = if (signingInfo?.hasMultipleSigners() == true) {
+                    signingInfo.apkContentsSigners
+                } else {
+                    signingInfo?.signingCertificateHistory
+                }
+                signers?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+                @Suppress("DEPRECATION")
+                info.signatures?.firstOrNull()?.toByteArray()
+            }
+
+            if (certBytes == null || certBytes.isEmpty()) return ""
+            val certFactory = CertificateFactory.getInstance("X.509")
+            val cert = certFactory.generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
+                ?: return ""
+            val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+            digest.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun readTracerPid(): Int {
+        return runCatching {
+            File("/proc/self/status").useLines { lines ->
+                lines.firstOrNull { it.startsWith("TracerPid:") }
+                    ?.substringAfter("TracerPid:")
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?: 0
+            }
+        }.getOrDefault(0)
+    }
+
+    private fun detectHookLibrariesInMaps(): Boolean {
+        return runCatching {
+            val markers = listOf("frida", "xposed", "lsposed", "substrate")
+            File("/proc/self/maps").useLines { lines ->
+                lines.any { line ->
+                    val lower = line.lowercase(Locale.US)
+                    markers.any { lower.contains(it) }
+                }
+            }
+        }.getOrDefault(false)
     }
 }
 `;
@@ -2887,6 +3294,7 @@ import com.pao.v2raynet.MainActivity
 import com.pao.v2raynet.R
 import com.pao.v2raynet.core.ConfigGenerator
 import com.pao.v2raynet.core.CrashReporter
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.SshWsTunnelManager
 import com.pao.v2raynet.core.TunnelState
@@ -2956,6 +3364,20 @@ class PaoVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val securityAudit = SecurityGuard.audit(this)
+                if (securityAudit.isVpnBlocked) {
+                    startForegroundCompat(
+                        buildNotification("PAO V2Ray NET", "Security", "Connection Blocked")
+                    )
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "Security protection blocked VPN start: \${securityAudit.primaryReason()}"
+                    )
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
                 val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
                 val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
                 val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)
@@ -3592,6 +4014,7 @@ import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import com.pao.v2raynet.core.DeviceIdManager
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -3778,10 +4201,10 @@ class ServerRepository(context: Context) {
         .followRedirects(true)
         .build()
 
-    fun getServerUpdateUrl(): String = DEFAULT_GITHUB_RAW_URL
+    fun getServerUpdateUrl(): String = resolveDefaultUpdateUrl()
 
     fun setServerUpdateUrl(@Suppress("UNUSED_PARAMETER") url: String) {
-        prefs.edit().putString(KEY_UPDATE_URL, DEFAULT_GITHUB_RAW_URL).apply()
+        prefs.edit().putString(KEY_UPDATE_URL, resolveDefaultUpdateUrl()).apply()
     }
 
     fun getSelectedServerId(): String? = prefs.getString(KEY_SELECTED_SERVER_ID, null)
@@ -3907,7 +4330,7 @@ class ServerRepository(context: Context) {
      */
     suspend fun fetchOnlineServers(customUrl: String? = null): Result<CachedServerBundle> =
         withContext(Dispatchers.IO) {
-            val targetUrl = customUrl?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_RAW_URL
+            val targetUrl = customUrl?.trim()?.takeIf { it.isNotBlank() } ?: resolveDefaultUpdateUrl()
 
             try {
                 val request = Request.Builder()
@@ -4064,11 +4487,8 @@ class ServerRepository(context: Context) {
         private const val PAOLOCK_PREFIX = "paolock://"
         private const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
-        private const val LOCK_SECRET_SEED = "PAO-V2RAY-NET-LOCK-V1-2026"
 
-        // Default subscription URL placeholder — replace with your own raw JSON, URI list, or Base64 subscription link
-        const val DEFAULT_GITHUB_RAW_URL =
-            "https://raw.githubusercontent.com/PAOVPN/PAO-V2ray/main/servers.json"
+        fun resolveDefaultUpdateUrl(): String = SecurityGuard.resolveUpdateEndpoint()
         const val DEFAULT_VERSION = "v4"
         const val DEFAULT_ANNOUNCEMENT =
             "No servers loaded • Tap Update Servers or Import VIP Config"
@@ -4398,9 +4818,13 @@ class ServerRepository(context: Context) {
         }
 
         private fun lockKeySpec(): SecretKeySpec {
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest(LOCK_SECRET_SEED.toByteArray(Charsets.UTF_8))
-            return SecretKeySpec(digest, "AES")
+            val seedBytes = SecurityGuard.resolveAesSeedBytes()
+            return try {
+                val digest = MessageDigest.getInstance("SHA-256").digest(seedBytes)
+                SecretKeySpec(digest, "AES")
+            } finally {
+                seedBytes.fill(0)
+            }
         }
 
         fun exportLockedConfig(node: ServerNode): String {
@@ -5796,6 +6220,8 @@ import com.google.gson.Gson
 import com.pao.v2raynet.core.CrashReporter
 import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.LogEntry
+import com.pao.v2raynet.core.SecurityAuditReport
+import com.pao.v2raynet.core.SecurityGuard
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import com.pao.v2raynet.core.TunnelState
 import com.pao.v2raynet.core.VpnRuntimeState
@@ -5811,6 +6237,7 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.system.exitProcess
 
 private val BgDeep = Color(0xFF0B1015)
 private val DrawerBg = Color(0xFF0D1520)
@@ -5921,6 +6348,39 @@ fun PaoV2RayApp() {
     var muxEnabled by remember { mutableStateOf(false) }
     var wakeLockEnabled by remember { mutableStateOf(true) }
 
+    var securityReport by remember { mutableStateOf(SecurityGuard.audit(context)) }
+    var showSnifferWarningDialog by remember {
+        mutableStateOf(securityReport.detectedSniffers.isNotEmpty())
+    }
+
+    LaunchedEffect(Unit) {
+        val initialAudit = SecurityGuard.audit(context)
+        securityReport = initialAudit
+        if (initialAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Security lockout: \${initialAudit.primaryReason()}")
+            if (tunnelState != TunnelState.DISCONNECTED) {
+                context.startService(
+                    Intent(context, PaoVpnService::class.java).apply {
+                        action = PaoVpnService.ACTION_STOP
+                    }
+                )
+            }
+        } else if (initialAudit.detectedSniffers.isNotEmpty()) {
+            showSnifferWarningDialog = true
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Sniffer detected on startup: \${initialAudit.detectedSniffers.joinToString { it.packageName }}"
+            )
+            if (tunnelState != TunnelState.DISCONNECTED) {
+                context.startService(
+                    Intent(context, PaoVpnService::class.java).apply {
+                        action = PaoVpnService.ACTION_STOP
+                    }
+                )
+            }
+        }
+    }
+
     LaunchedEffect(tunnelState) {
         if (tunnelState == TunnelState.DISCONNECTED) {
             isDisconnecting = false
@@ -5971,6 +6431,20 @@ fun PaoV2RayApp() {
     }
 
     fun startVpnService() {
+        val currentAudit = SecurityGuard.audit(context)
+        securityReport = currentAudit
+        if (currentAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Blocked VPN start: \${currentAudit.primaryReason()}")
+            return
+        }
+        if (currentAudit.detectedSniffers.isNotEmpty()) {
+            showSnifferWarningDialog = true
+            VpnRuntimeState.appendLog(
+                "WARN",
+                "Blocked VPN start due to sniffer: \${currentAudit.detectedSniffers.joinToString { it.packageName }}"
+            )
+            return
+        }
         val target = selectedServer
         if (target == null) {
             VpnRuntimeState.appendLog("WARN", "No server selected. Import a VIP Config or tap Update Servers.")
@@ -6031,12 +6505,18 @@ fun PaoV2RayApp() {
     }
 
     fun performOnlineServerUpdate(silentOnFailure: Boolean = false) {
+        val currentAudit = SecurityGuard.audit(context)
+        securityReport = currentAudit
+        if (currentAudit.isExecutionBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Server sync blocked: \${currentAudit.primaryReason()}")
+            return
+        }
         if (isUpdatingServers) return
-        val urlToFetch = ServerRepository.DEFAULT_GITHUB_RAW_URL
+        val urlToFetch = ServerRepository.resolveDefaultUpdateUrl()
         scope.launch {
             isUpdatingServers = true
             updateStatusMessage = "Fetching GitHub server list..."
-            VpnRuntimeState.appendLog("INFO", "Fetching subscription: $urlToFetch")
+            VpnRuntimeState.appendLog("INFO", "Fetching subscription update...")
 
             val result = repository.fetchOnlineServers(urlToFetch)
             result.onSuccess { bundle ->
@@ -6075,6 +6555,20 @@ fun PaoV2RayApp() {
     fun toggleVpnConnection() {
         when (tunnelState) {
             TunnelState.DISCONNECTED -> {
+                val currentAudit = SecurityGuard.audit(context)
+                securityReport = currentAudit
+                if (currentAudit.isExecutionBlocked) {
+                    VpnRuntimeState.appendLog("WARN", "VPN blocked: \${currentAudit.primaryReason()}")
+                    return
+                }
+                if (currentAudit.detectedSniffers.isNotEmpty()) {
+                    showSnifferWarningDialog = true
+                    VpnRuntimeState.appendLog(
+                        "WARN",
+                        "VPN blocked — packet sniffer detected: \${currentAudit.detectedSniffers.joinToString { it.packageName }}"
+                    )
+                    return
+                }
                 val target = selectedServer
                 if (target == null) {
                     VpnRuntimeState.appendLog("WARN", "Server list is empty. Import a VIP Config or tap Update Servers.")
@@ -6098,6 +6592,17 @@ fun PaoV2RayApp() {
                 stopVpnService()
             }
         }
+    }
+
+    if (securityReport.isExecutionBlocked) {
+        SecurityExecutionLockoutScreen(
+            report = securityReport,
+            onExitApp = {
+                (context as? Activity)?.finishAffinity()
+                exitProcess(0)
+            }
+        )
+        return
     }
 
     ModalNavigationDrawer(
@@ -6270,6 +6775,30 @@ fun PaoV2RayApp() {
                 Spacer(modifier = Modifier.height(20.dp))
             }
         }
+    }
+
+    if (showSnifferWarningDialog && securityReport.detectedSniffers.isNotEmpty()) {
+        SnifferWarningDialog(
+            report = securityReport,
+            onRescan = {
+                val refreshed = SecurityGuard.audit(context)
+                securityReport = refreshed
+                if (refreshed.detectedSniffers.isEmpty() && !refreshed.isExecutionBlocked) {
+                    showSnifferWarningDialog = false
+                    Toast.makeText(context, "Security scan passed", Toast.LENGTH_SHORT).show()
+                } else if (refreshed.detectedSniffers.isNotEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "Sniffer still installed: \${refreshed.detectedSniffers.first().label}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onExitApp = {
+                (context as? Activity)?.finishAffinity()
+                exitProcess(0)
+            }
+        )
     }
 
     if (showCustomServerDialog && isAdminMode) {
@@ -10069,6 +10598,209 @@ private fun formatByteCount(bytes: Long): String {
     return String.format(Locale.US, "%.1f %sB", bytes / unit.pow(exp.toDouble()), pre)
 }
 
+@Composable
+fun SecurityExecutionLockoutScreen(
+    report: SecurityAuditReport,
+    onExitApp: () -> Unit
+) {
+    val allReasons = (report.tamperReasons + report.rootReasons).distinct()
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = BgDeep
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                color = CardSurface,
+                border = BorderStroke(1.5.dp, DisconnectedRed.copy(alpha = 0.75f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(DisconnectedRed.copy(alpha = 0.16f))
+                            .border(1.5.dp, DisconnectedRed, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = "Security Blocked",
+                            tint = DisconnectedRed,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = "Security Alert • Access Blocked",
+                        color = TextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = "PAO V2Ray NET cannot run in a rooted, instrumented, or tampered environment to protect server endpoints and encrypted VIP configs.",
+                        color = TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        textAlign = TextAlign.Center
+                    )
+
+                    if (allReasons.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = BgDeep,
+                            border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.35f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                allReasons.forEach { reason ->
+                                    Text(
+                                        text = "• $reason",
+                                        color = DisconnectedRed,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    Button(
+                        onClick = onExitApp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DisconnectedRed,
+                            contentColor = TextPrimary
+                        )
+                    ) {
+                        Text("Exit App", fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SnifferWarningDialog(
+    report: SecurityAuditReport,
+    onRescan: () -> Unit,
+    onExitApp: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = CardSurface,
+        shape = RoundedCornerShape(20.dp),
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(DisconnectedRed.copy(alpha = 0.16f))
+                    .border(1.2.dp, DisconnectedRed, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = "Security Warning",
+                    tint = DisconnectedRed,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        },
+        title = {
+            Text(
+                text = "Packet Sniffer Detected",
+                color = TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Network capture or traffic sniffing tools are installed on this device. VPN connection is blocked to protect server and VIP configs.",
+                    color = TextSecondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = BgDeep,
+                    border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        report.detectedSniffers.forEach { tool ->
+                            Text(
+                                text = "• \${tool.label} (\${tool.packageName})",
+                                color = DisconnectedRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Uninstall the detected tool(s) above and tap Re-scan to continue.",
+                    color = TextSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onRescan,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NeonGreen,
+                    contentColor = BgDeep
+                )
+            ) {
+                Text("Re-scan", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onExitApp,
+                border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.6f))
+            ) {
+                Text("Exit App", color = DisconnectedRed, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
 @Preview(showBackground = true, backgroundColor = 0xFF0B1015)
 @Composable
 fun PaoV2RayPreview() {
@@ -10087,6 +10819,34 @@ export const ANDROID_MANIFEST_XML = `<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Required for Android 11+ (API 30+) anti-sniffing & security package detection -->
+    <queries>
+        <package android:name="com.guoshi.httpcanary" />
+        <package android:name="com.guoshi.httpcanary.premium" />
+        <package android:name="com.sniffer.httpcanary" />
+        <package android:name="app.greyshirts.sslcapture" />
+        <package android:name="com.minhui.networkcapture" />
+        <package android:name="com.minhui.networkcapture.pro" />
+        <package android:name="com.egorovandreyrm.pcapremote" />
+        <package android:name="com.emanuelef.remote_capture" />
+        <package android:name="org.proxydroid" />
+        <package android:name="com.evozi.injector" />
+        <package android:name="com.evozi.injector.lite" />
+        <package android:name="com.reqable.android" />
+        <package android:name="jp.co.taosoftware.android.packetcapture" />
+        <package android:name="com.xk72.charles" />
+        <package android:name="com.telerik.fiddler" />
+        <package android:name="com.packages.sniffer" />
+        <package android:name="com.topjohnwu.magisk" />
+        <package android:name="io.github.vvb2060.magisk" />
+        <package android:name="eu.chainfire.supersu" />
+        <package android:name="com.koushikdutta.superuser" />
+        <package android:name="com.noshufou.android.su" />
+        <package android:name="me.phh.superuser" />
+        <package android:name="de.robv.android.xposed.installer" />
+        <package android:name="org.lsposed.manager" />
+    </queries>
 
     <application
         android:name=".PaoApplication"
@@ -10140,11 +10900,24 @@ export const THEMES_XML = `<?xml version="1.0" encoding="utf-8"?>
 </resources>
 `;
 
-export const PROGUARD_RULES = `# Keep Gson, Libv2ray & hev-socks5-tunnel JNI symbols intact for release builds
--keepattributes Signature
--keepattributes *Annotation*
--keep class com.pao.v2raynet.data.** { *; }
--keep class com.pao.v2raynet.core.** { *; }
+export const PROGUARD_RULES = `# Enable aggressive R8 obfuscation & shrinking for release builds
+-repackageclasses 'o'
+-allowaccessmodification
+-overloadaggressively
+-keepattributes Signature,*Annotation*,EnclosingMethod,InnerClasses
+
+# Keep only Gson model classes & enums needed for JSON / VIP config serialization
+-keep class com.pao.v2raynet.data.VpnProtocol { *; }
+-keepclassmembers class com.pao.v2raynet.data.VpnProtocol { *; }
+-keep class com.pao.v2raynet.data.RemoteServerItem { *; }
+-keep class com.pao.v2raynet.data.RemoteServerResponse { *; }
+-keep class com.pao.v2raynet.data.ServerNode { *; }
+-keep class com.pao.v2raynet.data.VipConfigEnvelope { *; }
+-keep class com.pao.v2raynet.data.VipImportResult { *; }
+-keep class com.pao.v2raynet.data.VipCountdownStatus { *; }
+-keep class com.pao.v2raynet.data.CachedServerBundle { *; }
+
+# Keep Libv2ray & hev-socks5-tunnel JNI symbols intact
 -keep class libv2ray.** { *; }
 -keepclassmembers class libv2ray.** { *; }
 -keep class hev.htproxy.** { *; }
@@ -10157,6 +10930,14 @@ export const PROGUARD_RULES = `# Keep Gson, Libv2ray & hev-socks5-tunnel JNI sym
 -dontwarn org.ietf.jgss.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# Strip verbose debug logs in release builds
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}
 `;
 
 export const PROJECT_BUILD_GRADLE = `// Top-level build file where you can add configuration options common to all sub-projects/modules.
@@ -10576,6 +11357,14 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     summary:
       'Deterministic hardware-bound Device ID (PAO-XXXX-XXXX) generator, clipboard copy helper, and constant-time SHA-256 admin verification.',
     content: DEVICE_ID_MANAGER_KT,
+  },
+  {
+    path: 'app/src/main/java/com/pao/v2raynet/core/SecurityGuard.kt',
+    name: 'SecurityGuard.kt',
+    group: 'VPN Engine Core',
+    language: 'kotlin',
+    summary: 'Anti-sniffing package scanner, anti-root/signature tamper protection, and obfuscated AES seed & update URL reconstruction.',
+    content: SECURITY_GUARD_KT,
   },
   {
     path: 'app/src/main/java/com/pao/v2raynet/core/CrashReporter.kt',

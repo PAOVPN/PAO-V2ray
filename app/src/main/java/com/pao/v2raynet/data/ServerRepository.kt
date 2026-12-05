@@ -181,6 +181,11 @@ data class CachedServerBundle(
     val updatedAt: String
 )
 
+data class AutoSyncResult(
+    val updated: Boolean,
+    val bundle: CachedServerBundle
+)
+
 class ServerRepository(context: Context) {
 
     private val prefs: SharedPreferences =
@@ -219,6 +224,21 @@ class ServerRepository(context: Context) {
 
     fun setLastSyncedLabel(label: String) {
         prefs.edit().putString(KEY_LAST_SYNCED_LABEL, label.trim()).apply()
+    }
+
+    fun getLastSyncedRemoteVersion(): String =
+        prefs.getString(KEY_SYNCED_REMOTE_VERSION, "")?.trim().orEmpty()
+
+    fun isWakeLockEnabled(): Boolean = prefs.getBoolean(KEY_WAKE_LOCK_ENABLED, true)
+
+    fun setWakeLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WAKE_LOCK_ENABLED, enabled).apply()
+    }
+
+    fun isAutoReconnectEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_RECONNECT_ENABLED, true)
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_RECONNECT_ENABLED, enabled).apply()
     }
 
     fun getCustomServers(): List<ServerNode> {
@@ -365,9 +385,88 @@ class ServerRepository(context: Context) {
                         updatedAt = effectiveUpdatedAt
                     )
                     setLastSyncedLabel(effectiveUpdatedAt)
-                    prefs.edit().putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle)).apply()
+                    prefs.edit()
+                        .putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle))
+                        .putString(KEY_SYNCED_REMOTE_VERSION, storedBundle.version)
+                        .apply()
                     Result.success(
                         storedBundle.copy(servers = getCustomServers() + storedBundle.servers)
+                    )
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    /**
+     * Silently checks remote servers.json on launch and applies the update only if the remote
+     * `version` field changed (or if no remote servers have been synced yet).
+     */
+    suspend fun autoSyncIfVersionChanged(): Result<AutoSyncResult> =
+        withContext(Dispatchers.IO) {
+            val targetUrl = resolveDefaultUpdateUrl()
+            try {
+                val request = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", "PAO-V2Ray-NET/1.0")
+                    .header("Accept", "*/*")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            IllegalStateException("HTTP ${response.code}: ${response.message}")
+                        )
+                    }
+
+                    val body = response.body?.string().orEmpty().trim()
+                    if (body.isBlank()) {
+                        return@withContext Result.failure(IllegalStateException("Subscription response is empty"))
+                    }
+
+                    val remoteBundle = parseSubscriptionPayload(body)
+                        .getOrElse { err ->
+                            return@withContext Result.failure(err)
+                        }
+
+                    if (remoteBundle.servers.isEmpty()) {
+                        return@withContext Result.success(
+                            AutoSyncResult(updated = false, bundle = loadCachedBundle())
+                        )
+                    }
+
+                    val remoteVersion = remoteBundle.version.ifBlank { DEFAULT_VERSION }.trim()
+                    val previousVersion = getLastSyncedRemoteVersion()
+                    val hasCachedRemote = getRemoteServersOnly().isNotEmpty()
+
+                    val shouldApply = !hasCachedRemote ||
+                        previousVersion.isBlank() ||
+                        !remoteVersion.equals(previousVersion, ignoreCase = true)
+
+                    if (!shouldApply) {
+                        return@withContext Result.success(
+                            AutoSyncResult(updated = false, bundle = loadCachedBundle())
+                        )
+                    }
+
+                    val nowStamp = formatSyncTimestamp()
+                    val effectiveUpdatedAt = remoteBundle.updatedAt.ifBlank { nowStamp }
+                    val storedBundle = remoteBundle.copy(
+                        version = remoteVersion,
+                        updatedAt = effectiveUpdatedAt
+                    )
+                    setLastSyncedLabel(effectiveUpdatedAt)
+                    prefs.edit()
+                        .putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle))
+                        .putString(KEY_SYNCED_REMOTE_VERSION, remoteVersion)
+                        .apply()
+
+                    Result.success(
+                        AutoSyncResult(
+                            updated = true,
+                            bundle = storedBundle.copy(servers = getCustomServers() + storedBundle.servers)
+                        )
                     )
                 }
             } catch (e: Exception) {
@@ -479,6 +578,9 @@ class ServerRepository(context: Context) {
         private const val KEY_UPDATE_URL = "server_update_url"
         private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
         private const val KEY_LAST_SYNCED_LABEL = "last_synced_label"
+        private const val KEY_SYNCED_REMOTE_VERSION = "synced_remote_version"
+        private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
+        private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
         private const val PAOLOCK_PREFIX = "paolock://"
         private const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"

@@ -1915,6 +1915,7 @@ class SshWsTunnelManager(private val vpnService: VpnService) {
 
     fun getTotalDownBytes(): Long = totalDownBytes.get()
     fun getTotalUpBytes(): Long = totalUpBytes.get()
+    fun isAlive(): Boolean = running.get() && (session?.isConnected == true)
 
     fun start(node: ServerNode) {
         stop()
@@ -2479,6 +2480,7 @@ class SlowDnsTunnelManager(private val vpnService: VpnService) {
 
     fun getTotalDownBytes(): Long = totalDownBytes.get()
     fun getTotalUpBytes(): Long = totalUpBytes.get()
+    fun isAlive(): Boolean = running.get() && (dnsttProcess?.isAlive == true)
 
     fun start(node: ServerNode) {
         stop()
@@ -3287,6 +3289,7 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
@@ -3342,6 +3345,23 @@ class PaoVpnService : VpnService() {
 
     private var connectJob: Job? = null
     private var statsJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    private var tunnelWakeLock: PowerManager.WakeLock? = null
+
+    private var activeNode: ServerNode? = null
+    private var activeBypassLan: Boolean = true
+    private var activeMuxEnabled: Boolean = false
+    private var activeWakeLockEnabled: Boolean = true
+    private var activeAutoReconnectEnabled: Boolean = true
+
+    @Volatile
+    private var userRequestedStop: Boolean = false
+
+    @Volatile
+    private var wasSessionConnected: Boolean = false
+
+    private var reconnectAttempts: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -3358,6 +3378,10 @@ class PaoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                userRequestedStop = true
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
                 connectJob?.cancel()
                 connectJob = null
                 stopAllTunnels(userInitiated = true)
@@ -3381,6 +3405,8 @@ class PaoVpnService : VpnService() {
                 val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
                 val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
                 val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)
+                val wakeLockEnabled = intent.getBooleanExtra(EXTRA_WAKE_LOCK, true)
+                val autoReconnectEnabled = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true)
 
                 val node = try {
                     gson.fromJson(nodeJson, ServerNode::class.java)
@@ -3399,10 +3425,22 @@ class PaoVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                userRequestedStop = false
+                wasSessionConnected = false
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
+
+                activeNode = node
+                activeBypassLan = bypassLan
+                activeMuxEnabled = muxEnabled
+                activeWakeLockEnabled = wakeLockEnabled
+                activeAutoReconnectEnabled = autoReconnectEnabled
+
                 startForegroundCompat(
                     buildNotification(node.name, node.protocol.displayName, "Connecting...")
                 )
-                launchTunnelPipeline(node, bypassLan, muxEnabled)
+                launchTunnelPipeline(node, bypassLan, muxEnabled, isReconnect = false)
             }
         }
         return START_STICKY
@@ -3435,15 +3473,52 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun acquireWakeLock() {
+        if (!activeWakeLockEnabled) return
+        try {
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+            if (tunnelWakeLock == null) {
+                tunnelWakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "PAOV2RayNet::VpnTunnelWakeLock"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (tunnelWakeLock?.isHeld != true) {
+                tunnelWakeLock?.acquire(24 * 60 * 60 * 1000L)
+                VpnRuntimeState.appendLog("INFO", "Partial WakeLock acquired for screen-off stability")
+            }
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "WakeLock acquire warning: \${t.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (tunnelWakeLock?.isHeld == true) {
+                tunnelWakeLock?.release()
+            }
+        } catch (_: Throwable) {
+            // Ignore
+        } finally {
+            tunnelWakeLock = null
+        }
+    }
+
     private fun launchTunnelPipeline(
         node: ServerNode,
         bypassLan: Boolean,
-        muxEnabled: Boolean
+        muxEnabled: Boolean,
+        isReconnect: Boolean = false
     ) {
         connectJob?.cancel()
-        stopAllTunnels(userInitiated = false)
-        VpnRuntimeState.resetTraffic()
+        stopAllTunnels(userInitiated = false, keepWakeLock = isReconnect)
+        if (!isReconnect) {
+            VpnRuntimeState.resetTraffic()
+        }
         VpnRuntimeState.setState(TunnelState.CONNECTING)
+        acquireWakeLock()
 
         connectJob = serviceScope.launch {
             try {
@@ -3551,6 +3626,8 @@ class PaoVpnService : VpnService() {
                 }
                 tproxyStarted = true
 
+                wasSessionConnected = true
+                reconnectAttempts = 0
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
@@ -3558,16 +3635,53 @@ class PaoVpnService : VpnService() {
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
-                // Poll real outbound + TUN traffic counters
+                // Poll real outbound + TUN traffic counters and monitor tunnel health
                 startTrafficStatsMonitor(
-                    node.protocol.displayName,
+                    protocol = node.protocol,
+                    protocolName = node.protocol.displayName,
                     useCustomTunnelCounters = (node.protocol == VpnProtocol.SSH || node.protocol == VpnProtocol.SLOWDNS)
                 )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 VpnRuntimeState.appendLog("WARN", "Tunnel start failed: \${buildThrowableSummary(t)}")
-                stopAllTunnels(userInitiated = false)
+                if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
+                    scheduleAutoReconnect("Tunnel error: \${t.javaClass.simpleName}")
+                } else {
+                    stopAllTunnels(userInitiated = false)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect(reason: String) {
+        if (userRequestedStop || !activeAutoReconnectEnabled) return
+        val node = activeNode ?: return
+        if (reconnectJob?.isActive == true) return
+        val securityAudit = SecurityGuard.audit(this)
+        if (securityAudit.isVpnBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Auto-reconnect skipped: \${securityAudit.primaryReason()}")
+            stopAllTunnels(userInitiated = false)
+            return
+        }
+        val attempt = reconnectAttempts + 1
+        if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            VpnRuntimeState.appendLog("WARN", "Auto-reconnect stopped after $MAX_RECONNECT_ATTEMPTS attempts")
+            stopAllTunnels(userInitiated = false)
+            return
+        }
+        reconnectAttempts = attempt
+        val backoffMs = (attempt * 2500L).coerceAtMost(10000L)
+        VpnRuntimeState.setState(TunnelState.CONNECTING)
+        updateNotification(node.name, node.protocol.displayName, "Reconnecting ($attempt/$MAX_RECONNECT_ATTEMPTS)...")
+        VpnRuntimeState.appendLog(
+            "WARN",
+            "Connection dropped ($reason). Auto-reconnecting in \${backoffMs / 1000}s (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)..."
+        )
+        reconnectJob = serviceScope.launch {
+            delay(backoffMs)
+            if (!userRequestedStop && activeAutoReconnectEnabled) {
+                launchTunnelPipeline(node, activeBypassLan, activeMuxEnabled, isReconnect = true)
             }
         }
     }
@@ -3598,6 +3712,15 @@ class PaoVpnService : VpnService() {
                 override fun shutdown(): Long {
                     return try {
                         VpnRuntimeState.appendLog("WARN", "AndroidLibXrayLite core shut down")
+                        if (!userRequestedStop && wasSessionConnected &&
+                            VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED
+                        ) {
+                            if (activeAutoReconnectEnabled) {
+                                scheduleAutoReconnect("Core stopped")
+                            } else {
+                                stopAllTunnels(userInitiated = false)
+                            }
+                        }
                         0L
                     } catch (_: Throwable) {
                         0L
@@ -3742,7 +3865,11 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTrafficStatsMonitor(protocolName: String, useCustomTunnelCounters: Boolean) {
+    private fun startTrafficStatsMonitor(
+        protocol: VpnProtocol,
+        protocolName: String,
+        useCustomTunnelCounters: Boolean
+    ) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var sessionDown = 0L
@@ -3759,6 +3886,20 @@ class PaoVpnService : VpnService() {
                 delay(1000L)
 
                 if (useCustomTunnelCounters) {
+                    val dropped = when (protocol) {
+                        VpnProtocol.SSH -> sshTunnelManager?.isAlive() == false
+                        VpnProtocol.SLOWDNS -> slowDnsTunnelManager?.isAlive() == false
+                        else -> false
+                    }
+                    if (dropped && !userRequestedStop) {
+                        if (activeAutoReconnectEnabled) {
+                            scheduleAutoReconnect("$protocolName socket dropped")
+                        } else {
+                            VpnRuntimeState.appendLog("WARN", "$protocolName tunnel disconnected")
+                            stopAllTunnels(userInitiated = false)
+                        }
+                        break
+                    }
                     val currDown = (sshTunnelManager?.getTotalDownBytes() ?: 0L) +
                         (slowDnsTunnelManager?.getTotalDownBytes() ?: 0L)
                     val currUp = (sshTunnelManager?.getTotalUpBytes() ?: 0L) +
@@ -3859,7 +4000,7 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private fun stopAllTunnels(userInitiated: Boolean) {
+    private fun stopAllTunnels(userInitiated: Boolean, keepWakeLock: Boolean = false) {
         statsJob?.cancel()
         statsJob = null
 
@@ -3899,6 +4040,10 @@ class PaoVpnService : VpnService() {
         }
         vpnInterface = null
 
+        if (!keepWakeLock) {
+            releaseWakeLock()
+        }
+
         VpnRuntimeState.setState(TunnelState.DISCONNECTED)
         if (userInitiated) {
             VpnRuntimeState.appendLog("WARN", "VPN tunnel stopped by user")
@@ -3931,6 +4076,9 @@ class PaoVpnService : VpnService() {
 
     override fun onRevoke() {
         VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        userRequestedStop = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectJob?.cancel()
         connectJob = null
         stopAllTunnels(userInitiated = true)
@@ -3938,9 +4086,13 @@ class PaoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        userRequestedStop = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectJob?.cancel()
         connectJob = null
         stopAllTunnels(userInitiated = true)
+        releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -3997,6 +4149,9 @@ class PaoVpnService : VpnService() {
         const val EXTRA_SERVER_JSON = "extra_server_json"
         const val EXTRA_BYPASS_LAN = "extra_bypass_lan"
         const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
+        const val EXTRA_WAKE_LOCK = "extra_wake_lock"
+        const val EXTRA_AUTO_RECONNECT = "extra_auto_reconnect"
+        private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val CHANNEL_ID = "pao_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 1001
     }
@@ -4186,6 +4341,11 @@ data class CachedServerBundle(
     val updatedAt: String
 )
 
+data class AutoSyncResult(
+    val updated: Boolean,
+    val bundle: CachedServerBundle
+)
+
 class ServerRepository(context: Context) {
 
     private val prefs: SharedPreferences =
@@ -4224,6 +4384,21 @@ class ServerRepository(context: Context) {
 
     fun setLastSyncedLabel(label: String) {
         prefs.edit().putString(KEY_LAST_SYNCED_LABEL, label.trim()).apply()
+    }
+
+    fun getLastSyncedRemoteVersion(): String =
+        prefs.getString(KEY_SYNCED_REMOTE_VERSION, "")?.trim().orEmpty()
+
+    fun isWakeLockEnabled(): Boolean = prefs.getBoolean(KEY_WAKE_LOCK_ENABLED, true)
+
+    fun setWakeLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WAKE_LOCK_ENABLED, enabled).apply()
+    }
+
+    fun isAutoReconnectEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_RECONNECT_ENABLED, true)
+
+    fun setAutoReconnectEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_RECONNECT_ENABLED, enabled).apply()
     }
 
     fun getCustomServers(): List<ServerNode> {
@@ -4370,9 +4545,88 @@ class ServerRepository(context: Context) {
                         updatedAt = effectiveUpdatedAt
                     )
                     setLastSyncedLabel(effectiveUpdatedAt)
-                    prefs.edit().putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle)).apply()
+                    prefs.edit()
+                        .putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle))
+                        .putString(KEY_SYNCED_REMOTE_VERSION, storedBundle.version)
+                        .apply()
                     Result.success(
                         storedBundle.copy(servers = getCustomServers() + storedBundle.servers)
+                    )
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    /**
+     * Silently checks remote servers.json on launch and applies the update only if the remote
+     * \`version\` field changed (or if no remote servers have been synced yet).
+     */
+    suspend fun autoSyncIfVersionChanged(): Result<AutoSyncResult> =
+        withContext(Dispatchers.IO) {
+            val targetUrl = resolveDefaultUpdateUrl()
+            try {
+                val request = Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", "PAO-V2Ray-NET/1.0")
+                    .header("Accept", "*/*")
+                    .header("Cache-Control", "no-cache")
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(
+                            IllegalStateException("HTTP \${response.code}: \${response.message}")
+                        )
+                    }
+
+                    val body = response.body?.string().orEmpty().trim()
+                    if (body.isBlank()) {
+                        return@withContext Result.failure(IllegalStateException("Subscription response is empty"))
+                    }
+
+                    val remoteBundle = parseSubscriptionPayload(body)
+                        .getOrElse { err ->
+                            return@withContext Result.failure(err)
+                        }
+
+                    if (remoteBundle.servers.isEmpty()) {
+                        return@withContext Result.success(
+                            AutoSyncResult(updated = false, bundle = loadCachedBundle())
+                        )
+                    }
+
+                    val remoteVersion = remoteBundle.version.ifBlank { DEFAULT_VERSION }.trim()
+                    val previousVersion = getLastSyncedRemoteVersion()
+                    val hasCachedRemote = getRemoteServersOnly().isNotEmpty()
+
+                    val shouldApply = !hasCachedRemote ||
+                        previousVersion.isBlank() ||
+                        !remoteVersion.equals(previousVersion, ignoreCase = true)
+
+                    if (!shouldApply) {
+                        return@withContext Result.success(
+                            AutoSyncResult(updated = false, bundle = loadCachedBundle())
+                        )
+                    }
+
+                    val nowStamp = formatSyncTimestamp()
+                    val effectiveUpdatedAt = remoteBundle.updatedAt.ifBlank { nowStamp }
+                    val storedBundle = remoteBundle.copy(
+                        version = remoteVersion,
+                        updatedAt = effectiveUpdatedAt
+                    )
+                    setLastSyncedLabel(effectiveUpdatedAt)
+                    prefs.edit()
+                        .putString(KEY_SUBSCRIPTION_BUNDLE, gson.toJson(storedBundle))
+                        .putString(KEY_SYNCED_REMOTE_VERSION, remoteVersion)
+                        .apply()
+
+                    Result.success(
+                        AutoSyncResult(
+                            updated = true,
+                            bundle = storedBundle.copy(servers = getCustomServers() + storedBundle.servers)
+                        )
                     )
                 }
             } catch (e: Exception) {
@@ -4484,6 +4738,9 @@ class ServerRepository(context: Context) {
         private const val KEY_UPDATE_URL = "server_update_url"
         private const val KEY_SELECTED_SERVER_ID = "selected_server_id"
         private const val KEY_LAST_SYNCED_LABEL = "last_synced_label"
+        private const val KEY_SYNCED_REMOTE_VERSION = "synced_remote_version"
+        private const val KEY_WAKE_LOCK_ENABLED = "wake_lock_enabled"
+        private const val KEY_AUTO_RECONNECT_ENABLED = "auto_reconnect_enabled"
         private const val PAOLOCK_PREFIX = "paolock://"
         private const val PAOVIP_PREFIX = "PAOVIP1:"
         private const val PAOVIP_URI_PREFIX = "paovip://"
@@ -6346,7 +6603,9 @@ fun PaoV2RayApp() {
 
     var bypassLan by remember { mutableStateOf(true) }
     var muxEnabled by remember { mutableStateOf(false) }
-    var wakeLockEnabled by remember { mutableStateOf(true) }
+    var wakeLockEnabled by remember { mutableStateOf(repository.isWakeLockEnabled()) }
+    var autoReconnectEnabled by remember { mutableStateOf(repository.isAutoReconnectEnabled()) }
+    var expiredVipDialogServer by remember { mutableStateOf<ServerNode?>(null) }
 
     var securityReport by remember { mutableStateOf(SecurityGuard.audit(context)) }
     var showSnifferWarningDialog by remember {
@@ -6365,6 +6624,7 @@ fun PaoV2RayApp() {
                     }
                 )
             }
+            return@LaunchedEffect
         } else if (initialAudit.detectedSniffers.isNotEmpty()) {
             showSnifferWarningDialog = true
             VpnRuntimeState.appendLog(
@@ -6376,6 +6636,29 @@ fun PaoV2RayApp() {
                     Intent(context, PaoVpnService::class.java).apply {
                         action = PaoVpnService.ACTION_STOP
                     }
+                )
+            }
+        }
+
+        // Silently check remote servers.json on launch and auto-update only if remote version changed
+        repository.autoSyncIfVersionChanged().onSuccess { syncRes ->
+            if (syncRes.updated) {
+                val bundle = syncRes.bundle
+                servers = bundle.servers
+                announcementVersion = bundle.version.ifBlank { ServerRepository.DEFAULT_VERSION }
+                announcementText = bundle.announcement
+                val syncedStamp = bundle.updatedAt.ifBlank { ServerRepository.formatSyncTimestamp() }
+                lastSyncedLabel = syncedStamp
+                val currentId = selectedServer?.id
+                val nextSelected = bundle.servers.firstOrNull { it.id == currentId }
+                    ?: bundle.servers.firstOrNull()
+                selectedServer = nextSelected
+                repository.setSelectedServerId(nextSelected?.id)
+                updateStatusMessage = "Auto-synced $syncedStamp (\${bundle.servers.size} servers)"
+                Toast.makeText(context, "New servers updated!", Toast.LENGTH_SHORT).show()
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Auto-synced servers (\${bundle.version}): \${bundle.servers.size} node(s)"
                 )
             }
         }
@@ -6453,8 +6736,8 @@ fun PaoV2RayApp() {
         }
         val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
         if (expiry != null && ServerRepository.isDateExpired(expiry)) {
-            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
-            Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
+            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+            expiredVipDialogServer = target
             return
         }
         isDisconnecting = false
@@ -6464,6 +6747,8 @@ fun PaoV2RayApp() {
                 putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(target))
                 putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
                 putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
+                putExtra(PaoVpnService.EXTRA_WAKE_LOCK, wakeLockEnabled)
+                putExtra(PaoVpnService.EXTRA_AUTO_RECONNECT, autoReconnectEnabled)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -6577,8 +6862,8 @@ fun PaoV2RayApp() {
                 }
                 val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
                 if (expiry != null && ServerRepository.isDateExpired(expiry)) {
-                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
-                    Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
+                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                    expiredVipDialogServer = target
                     return
                 }
                 val prepareIntent = VpnService.prepare(context)
@@ -6611,6 +6896,16 @@ fun PaoV2RayApp() {
             PaoNavigationDrawerSheet(
                 isAdminMode = isAdminMode,
                 deviceId = deviceId,
+                autoReconnectEnabled = autoReconnectEnabled,
+                onAutoReconnectChange = { enabled ->
+                    autoReconnectEnabled = enabled
+                    repository.setAutoReconnectEnabled(enabled)
+                    Toast.makeText(
+                        context,
+                        if (enabled) "Auto-Reconnect enabled" else "Auto-Reconnect disabled",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
                 onSecretLogoTap = { registerSecretAdminTap() },
                 onSecretVersionTap = { registerSecretAdminTap() },
                 onImportVip = {
@@ -6777,6 +7072,18 @@ fun PaoV2RayApp() {
         }
     }
 
+    if (expiredVipDialogServer != null) {
+        VipExpiredDialog(
+            serverName = expiredVipDialogServer?.name.orEmpty(),
+            expiredDate = expiredVipDialogServer?.expiresAt.orEmpty(),
+            onOpenTelegram = {
+                expiredVipDialogServer = null
+                openExternalUrl("https://t.me/HiInternets")
+            },
+            onDismiss = { expiredVipDialogServer = null }
+        )
+    }
+
     if (showSnifferWarningDialog && securityReport.detectedSniffers.isNotEmpty()) {
         SnifferWarningDialog(
             report = securityReport,
@@ -6912,7 +7219,10 @@ fun PaoV2RayApp() {
             onUpdateNow = { performOnlineServerUpdate() },
             onBypassLanChange = { bypassLan = it },
             onMuxChange = { muxEnabled = it },
-            onWakeLockChange = { wakeLockEnabled = it },
+            onWakeLockChange = { enabled ->
+                wakeLockEnabled = enabled
+                repository.setWakeLockEnabled(enabled)
+            },
             onDismiss = { showSettingsDialog = false }
         )
     }
@@ -6933,6 +7243,8 @@ fun PaoV2RayApp() {
 fun PaoNavigationDrawerSheet(
     isAdminMode: Boolean,
     deviceId: String,
+    autoReconnectEnabled: Boolean,
+    onAutoReconnectChange: (Boolean) -> Unit,
     onSecretLogoTap: () -> Unit,
     onSecretVersionTap: () -> Unit,
     onImportVip: () -> Unit,
@@ -7102,13 +7414,20 @@ fun PaoNavigationDrawerSheet(
                     iconTint = CyanBadge,
                     onClick = onCheckUpdates
                 )
+                DrawerToggleRow(
+                    icon = Icons.Rounded.Refresh,
+                    title = "Auto-Reconnect",
+                    iconTint = accent,
+                    checked = autoReconnectEnabled,
+                    onCheckedChange = onAutoReconnectChange
+                )
 
                 Spacer(modifier = Modifier.height(10.dp))
                 DrawerSectionLabel("COMMUNITY & SUPPORT")
 
                 DrawerActionRow(
                     icon = Icons.AutoMirrored.Rounded.Send,
-                    title = "Telegram",
+                    title = "Join Telegram",
                     iconTint = Color(0xFF29B6F6),
                     badgeText = "@HiInternets",
                     badgeColor = TextSecondary,
@@ -7222,6 +7541,66 @@ private fun DrawerActionRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerToggleRow(
+    icon: ImageVector,
+    title: String,
+    iconTint: Color,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onCheckedChange(!checked) },
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(iconTint.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = BgDeep,
+                    checkedTrackColor = iconTint,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = BgDeep
+                )
+            )
         }
     }
 }
@@ -10796,6 +11175,88 @@ fun SnifferWarningDialog(
                 border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.6f))
             ) {
                 Text("Exit App", color = DisconnectedRed, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+fun VipExpiredDialog(
+    serverName: String,
+    expiredDate: String,
+    onOpenTelegram: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        shape = RoundedCornerShape(20.dp),
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(DisconnectedRed.copy(alpha = 0.16f))
+                    .border(1.2.dp, DisconnectedRed, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = "VIP Config Expired",
+                    tint = DisconnectedRed,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        },
+        title = {
+            Text(
+                text = "VIP Config Expired",
+                color = TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (serverName.isNotBlank()) {
+                        "Your VIP config ($serverName) has expired\${if (expiredDate.isNotBlank()) " on $expiredDate" else ""}."
+                    } else {
+                        "This VIP config has expired."
+                    },
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Text(
+                    text = "Join our Telegram channel or message support to renew your VIP access.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onOpenTelegram,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF29B6F6),
+                    contentColor = BgDeep
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Telegram Support", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
             }
         }
     )

@@ -10,6 +10,7 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.system.Os
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
@@ -65,6 +66,23 @@ class PaoVpnService : VpnService() {
 
     private var connectJob: Job? = null
     private var statsJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    private var tunnelWakeLock: PowerManager.WakeLock? = null
+
+    private var activeNode: ServerNode? = null
+    private var activeBypassLan: Boolean = true
+    private var activeMuxEnabled: Boolean = false
+    private var activeWakeLockEnabled: Boolean = true
+    private var activeAutoReconnectEnabled: Boolean = true
+
+    @Volatile
+    private var userRequestedStop: Boolean = false
+
+    @Volatile
+    private var wasSessionConnected: Boolean = false
+
+    private var reconnectAttempts: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -81,6 +99,10 @@ class PaoVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                userRequestedStop = true
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
                 connectJob?.cancel()
                 connectJob = null
                 stopAllTunnels(userInitiated = true)
@@ -104,6 +126,8 @@ class PaoVpnService : VpnService() {
                 val nodeJson = intent.getStringExtra(EXTRA_SERVER_JSON)
                 val bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true)
                 val muxEnabled = intent.getBooleanExtra(EXTRA_MUX_ENABLED, false)
+                val wakeLockEnabled = intent.getBooleanExtra(EXTRA_WAKE_LOCK, true)
+                val autoReconnectEnabled = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true)
 
                 val node = try {
                     gson.fromJson(nodeJson, ServerNode::class.java)
@@ -122,10 +146,22 @@ class PaoVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                userRequestedStop = false
+                wasSessionConnected = false
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
+
+                activeNode = node
+                activeBypassLan = bypassLan
+                activeMuxEnabled = muxEnabled
+                activeWakeLockEnabled = wakeLockEnabled
+                activeAutoReconnectEnabled = autoReconnectEnabled
+
                 startForegroundCompat(
                     buildNotification(node.name, node.protocol.displayName, "Connecting...")
                 )
-                launchTunnelPipeline(node, bypassLan, muxEnabled)
+                launchTunnelPipeline(node, bypassLan, muxEnabled, isReconnect = false)
             }
         }
         return START_STICKY
@@ -158,15 +194,52 @@ class PaoVpnService : VpnService() {
         }
     }
 
+    private fun acquireWakeLock() {
+        if (!activeWakeLockEnabled) return
+        try {
+            val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return
+            if (tunnelWakeLock == null) {
+                tunnelWakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "PAOV2RayNet::VpnTunnelWakeLock"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (tunnelWakeLock?.isHeld != true) {
+                tunnelWakeLock?.acquire(24 * 60 * 60 * 1000L)
+                VpnRuntimeState.appendLog("INFO", "Partial WakeLock acquired for screen-off stability")
+            }
+        } catch (t: Throwable) {
+            VpnRuntimeState.appendLog("WARN", "WakeLock acquire warning: ${t.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (tunnelWakeLock?.isHeld == true) {
+                tunnelWakeLock?.release()
+            }
+        } catch (_: Throwable) {
+            // Ignore
+        } finally {
+            tunnelWakeLock = null
+        }
+    }
+
     private fun launchTunnelPipeline(
         node: ServerNode,
         bypassLan: Boolean,
-        muxEnabled: Boolean
+        muxEnabled: Boolean,
+        isReconnect: Boolean = false
     ) {
         connectJob?.cancel()
-        stopAllTunnels(userInitiated = false)
-        VpnRuntimeState.resetTraffic()
+        stopAllTunnels(userInitiated = false, keepWakeLock = isReconnect)
+        if (!isReconnect) {
+            VpnRuntimeState.resetTraffic()
+        }
         VpnRuntimeState.setState(TunnelState.CONNECTING)
+        acquireWakeLock()
 
         connectJob = serviceScope.launch {
             try {
@@ -274,6 +347,8 @@ class PaoVpnService : VpnService() {
                 }
                 tproxyStarted = true
 
+                wasSessionConnected = true
+                reconnectAttempts = 0
                 VpnRuntimeState.setState(TunnelState.CONNECTED)
                 VpnRuntimeState.appendLog(
                     "OK",
@@ -281,16 +356,53 @@ class PaoVpnService : VpnService() {
                 )
                 updateNotification(node.name, node.protocol.displayName, "Connected")
 
-                // Poll real outbound + TUN traffic counters
+                // Poll real outbound + TUN traffic counters and monitor tunnel health
                 startTrafficStatsMonitor(
-                    node.protocol.displayName,
+                    protocol = node.protocol,
+                    protocolName = node.protocol.displayName,
                     useCustomTunnelCounters = (node.protocol == VpnProtocol.SSH || node.protocol == VpnProtocol.SLOWDNS)
                 )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 VpnRuntimeState.appendLog("WARN", "Tunnel start failed: ${buildThrowableSummary(t)}")
-                stopAllTunnels(userInitiated = false)
+                if (activeAutoReconnectEnabled && wasSessionConnected && !userRequestedStop) {
+                    scheduleAutoReconnect("Tunnel error: ${t.javaClass.simpleName}")
+                } else {
+                    stopAllTunnels(userInitiated = false)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect(reason: String) {
+        if (userRequestedStop || !activeAutoReconnectEnabled) return
+        val node = activeNode ?: return
+        if (reconnectJob?.isActive == true) return
+        val securityAudit = SecurityGuard.audit(this)
+        if (securityAudit.isVpnBlocked) {
+            VpnRuntimeState.appendLog("WARN", "Auto-reconnect skipped: ${securityAudit.primaryReason()}")
+            stopAllTunnels(userInitiated = false)
+            return
+        }
+        val attempt = reconnectAttempts + 1
+        if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            VpnRuntimeState.appendLog("WARN", "Auto-reconnect stopped after $MAX_RECONNECT_ATTEMPTS attempts")
+            stopAllTunnels(userInitiated = false)
+            return
+        }
+        reconnectAttempts = attempt
+        val backoffMs = (attempt * 2500L).coerceAtMost(10000L)
+        VpnRuntimeState.setState(TunnelState.CONNECTING)
+        updateNotification(node.name, node.protocol.displayName, "Reconnecting ($attempt/$MAX_RECONNECT_ATTEMPTS)...")
+        VpnRuntimeState.appendLog(
+            "WARN",
+            "Connection dropped ($reason). Auto-reconnecting in ${backoffMs / 1000}s (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)..."
+        )
+        reconnectJob = serviceScope.launch {
+            delay(backoffMs)
+            if (!userRequestedStop && activeAutoReconnectEnabled) {
+                launchTunnelPipeline(node, activeBypassLan, activeMuxEnabled, isReconnect = true)
             }
         }
     }
@@ -321,6 +433,15 @@ class PaoVpnService : VpnService() {
                 override fun shutdown(): Long {
                     return try {
                         VpnRuntimeState.appendLog("WARN", "AndroidLibXrayLite core shut down")
+                        if (!userRequestedStop && wasSessionConnected &&
+                            VpnRuntimeState.tunnelState.value == TunnelState.CONNECTED
+                        ) {
+                            if (activeAutoReconnectEnabled) {
+                                scheduleAutoReconnect("Core stopped")
+                            } else {
+                                stopAllTunnels(userInitiated = false)
+                            }
+                        }
                         0L
                     } catch (_: Throwable) {
                         0L
@@ -465,7 +586,11 @@ class PaoVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTrafficStatsMonitor(protocolName: String, useCustomTunnelCounters: Boolean) {
+    private fun startTrafficStatsMonitor(
+        protocol: VpnProtocol,
+        protocolName: String,
+        useCustomTunnelCounters: Boolean
+    ) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var sessionDown = 0L
@@ -482,6 +607,20 @@ class PaoVpnService : VpnService() {
                 delay(1000L)
 
                 if (useCustomTunnelCounters) {
+                    val dropped = when (protocol) {
+                        VpnProtocol.SSH -> sshTunnelManager?.isAlive() == false
+                        VpnProtocol.SLOWDNS -> slowDnsTunnelManager?.isAlive() == false
+                        else -> false
+                    }
+                    if (dropped && !userRequestedStop) {
+                        if (activeAutoReconnectEnabled) {
+                            scheduleAutoReconnect("$protocolName socket dropped")
+                        } else {
+                            VpnRuntimeState.appendLog("WARN", "$protocolName tunnel disconnected")
+                            stopAllTunnels(userInitiated = false)
+                        }
+                        break
+                    }
                     val currDown = (sshTunnelManager?.getTotalDownBytes() ?: 0L) +
                         (slowDnsTunnelManager?.getTotalDownBytes() ?: 0L)
                     val currUp = (sshTunnelManager?.getTotalUpBytes() ?: 0L) +
@@ -582,7 +721,7 @@ class PaoVpnService : VpnService() {
         }
     }
 
-    private fun stopAllTunnels(userInitiated: Boolean) {
+    private fun stopAllTunnels(userInitiated: Boolean, keepWakeLock: Boolean = false) {
         statsJob?.cancel()
         statsJob = null
 
@@ -622,6 +761,10 @@ class PaoVpnService : VpnService() {
         }
         vpnInterface = null
 
+        if (!keepWakeLock) {
+            releaseWakeLock()
+        }
+
         VpnRuntimeState.setState(TunnelState.DISCONNECTED)
         if (userInitiated) {
             VpnRuntimeState.appendLog("WARN", "VPN tunnel stopped by user")
@@ -654,6 +797,9 @@ class PaoVpnService : VpnService() {
 
     override fun onRevoke() {
         VpnRuntimeState.appendLog("WARN", "VPN permission revoked by system")
+        userRequestedStop = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectJob?.cancel()
         connectJob = null
         stopAllTunnels(userInitiated = true)
@@ -661,9 +807,13 @@ class PaoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        userRequestedStop = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectJob?.cancel()
         connectJob = null
         stopAllTunnels(userInitiated = true)
+        releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -720,6 +870,9 @@ class PaoVpnService : VpnService() {
         const val EXTRA_SERVER_JSON = "extra_server_json"
         const val EXTRA_BYPASS_LAN = "extra_bypass_lan"
         const val EXTRA_MUX_ENABLED = "extra_mux_enabled"
+        const val EXTRA_WAKE_LOCK = "extra_wake_lock"
+        const val EXTRA_AUTO_RECONNECT = "extra_auto_reconnect"
+        private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val CHANNEL_ID = "pao_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 1001
     }

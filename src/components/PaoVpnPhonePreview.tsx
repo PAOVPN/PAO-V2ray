@@ -72,13 +72,15 @@ type ActiveModal =
   | 'admin_unlock'
   | 'import_vip'
   | 'export_vip'
-  | 'dev_logs';
+  | 'dev_logs'
+  | 'expired_vip';
 
 type CustomSheetTab = 'link_file' | 'manual';
 
 const STORAGE_KEY_BUNDLE = 'pao_v2ray_sub_bundle_v5';
 const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v3';
 const STORAGE_KEY_SELECTED = 'pao_v2ray_selected_id_v1';
+const STORAGE_KEY_AUTO_RECONNECT = 'pao_v2ray_auto_reconnect_v1';
 
 const QUICK_PORTS = ['80', '443', '2052', '2086', '8080', '8443', '8880'];
 const SSH_QUICK_PORTS = ['22', '80', '443', '8080', '8880', '2052', '2086'];
@@ -287,6 +289,15 @@ export function PaoVpnPhonePreview() {
   const [bypassLan, setBypassLan] = useState(true);
   const [muxEnabled, setMuxEnabled] = useState(false);
   const [wakeLock, setWakeLock] = useState(true);
+  const [autoReconnect, setAutoReconnect] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY_AUTO_RECONNECT);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [expiredVipServer, setExpiredVipServer] = useState<ServerNode | null>(null);
 
   const timersRef = useRef<number[]>([]);
   const toastTimerRef = useRef<number | null>(null);
@@ -587,6 +598,76 @@ export function PaoVpnPhonePreview() {
     }
   };
 
+  // Silent Auto-Sync on launch when remote version changes
+  useEffect(() => {
+    let cancelled = false;
+    const checkVersionOnLaunch = async () => {
+      try {
+        const res = await fetch(DEFAULT_UPDATE_URL, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const rawText = await res.text();
+        const parsed = await parseSubscriptionPayloadAsync(rawText, deviceId);
+        if (!parsed.ok || parsed.servers.length === 0 || cancelled) return;
+
+        let prevVersion = '';
+        let hasCached = false;
+        try {
+          const cachedRaw = window.localStorage.getItem(STORAGE_KEY_BUNDLE);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw) as CachedRemoteBundle;
+            prevVersion = (cached.version || '').trim();
+            hasCached = Array.isArray(cached.servers) && cached.servers.length > 0;
+          }
+        } catch {
+          // Ignore
+        }
+
+        const nextVer = (parsed.version || '').trim();
+        if (hasCached && prevVersion && nextVer.toLowerCase() === prevVersion.toLowerCase()) {
+          return;
+        }
+
+        const syncedStamp = parsed.updatedAt || formatSyncTimestamp();
+        const bundle: CachedRemoteBundle = {
+          version: nextVer || 'v1',
+          announcement: parsed.announcement,
+          updatedAt: syncedStamp,
+          servers: parsed.servers,
+        };
+        try {
+          window.localStorage.setItem(STORAGE_KEY_BUNDLE, JSON.stringify(bundle));
+        } catch {
+          // Ignore
+        }
+        if (cancelled) return;
+        setRemoteServers(bundle.servers);
+        setAnnouncementVersion(bundle.version);
+        setAnnouncementText(bundle.announcement);
+        setAnnouncementDraft(bundle.announcement);
+        setLastSyncedLabel(syncedStamp);
+        setSelectedServer((curr) => {
+          const merged = [...customServers, ...bundle.servers];
+          const next = (curr && merged.find((s) => s.id === curr.id)) ?? merged[0] ?? null;
+          try {
+            if (next) window.localStorage.setItem(STORAGE_KEY_SELECTED, next.id);
+          } catch {
+            // Ignore
+          }
+          return next;
+        });
+        showToast('New servers updated!');
+        appendLog('OK', `Auto-synced servers (${bundle.version}): ${bundle.servers.length} nodes`);
+      } catch {
+        // Silent in background
+      }
+    };
+    void checkVersionOnLaunch();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const openCustomServerModal = (tab: CustomSheetTab, nodeToEdit?: ServerNode) => {
     setFormError(null);
     setStatusNotice(null);
@@ -783,7 +864,8 @@ export function PaoVpnPhonePreview() {
       }
       if (selectedServer.expiresAt && isDateExpired(selectedServer.expiresAt)) {
         appendLog('WARN', `VIP Config expired on ${selectedServer.expiresAt}`);
-        showToast(`VIP Config expired on ${selectedServer.expiresAt}`);
+        setExpiredVipServer(selectedServer);
+        setActiveModal('expired_vip');
         return;
       }
       clearPendingTimers();
@@ -3073,6 +3155,38 @@ export function PaoVpnPhonePreview() {
                   </div>
                   <span className="text-xs font-semibold text-slate-100">Check Updates</span>
                 </button>
+                <div className="w-full px-2 py-2 rounded-xl flex items-center justify-between gap-2 hover:bg-[#131B24] transition-colors">
+                  <div className="flex items-center gap-3">
+                    <div className="w-8 h-8 rounded-lg bg-[#00E676]/12 text-[#00E676] flex items-center justify-center">
+                      <RefreshCw className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-100">Auto-Reconnect</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoReconnect}
+                    onClick={() => {
+                      const next = !autoReconnect;
+                      setAutoReconnect(next);
+                      try {
+                        window.localStorage.setItem(STORAGE_KEY_AUTO_RECONNECT, String(next));
+                      } catch {
+                        // Ignore
+                      }
+                      showToast(next ? 'Auto-Reconnect enabled' : 'Auto-Reconnect disabled');
+                    }}
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors ${
+                      autoReconnect ? 'bg-[#00E676]' : 'bg-[#0B1015] border border-[#1F2B38]'
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full transition-transform ${
+                        autoReconnect ? 'translate-x-5 bg-[#0B1015]' : 'translate-x-0 bg-slate-400'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-1">
@@ -3090,7 +3204,7 @@ export function PaoVpnPhonePreview() {
                     <div className="w-8 h-8 rounded-lg bg-[#29B6F6]/12 text-[#29B6F6] flex items-center justify-center">
                       <Send className="w-4 h-4" />
                     </div>
-                    <span className="text-xs font-semibold text-slate-100">Telegram</span>
+                    <span className="text-xs font-semibold text-slate-100">Join Telegram</span>
                   </div>
                   <span className="text-[10px] font-mono text-slate-400">@HiInternets</span>
                 </a>
@@ -3124,6 +3238,55 @@ export function PaoVpnPhonePreview() {
             </button>
           </div>
           <div className="flex-1 bg-black/65 backdrop-blur-[1px]" onClick={() => setDrawerOpen(false)} />
+        </div>
+      )}
+
+      {/* Expired VIP Config Dialog */}
+      {activeModal === 'expired_vip' && (
+        <div className="absolute inset-0 z-40 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full bg-[#131B24] border border-[#FF3B30]/50 rounded-2xl p-4 space-y-3 shadow-2xl">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-full bg-[#FF3B30]/15 border border-[#FF3B30] flex items-center justify-center text-[#FF3B30] shrink-0">
+                <Clock className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-100">VIP Config Expired</h3>
+                <p className="text-[11px] text-slate-400 truncate max-w-[210px]">
+                  {expiredVipServer?.name || 'VIP Server'}
+                </p>
+              </div>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              This VIP config expired
+              {expiredVipServer?.expiresAt ? ` on ${expiredVipServer.expiresAt}` : ''}. Join our
+              Telegram support channel to renew your VIP access.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveModal(null);
+                  setExpiredVipServer(null);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200"
+              >
+                Close
+              </button>
+              <a
+                href="https://t.me/HiInternets"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => {
+                  setActiveModal(null);
+                  setExpiredVipServer(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#29B6F6] text-[#0B1015] text-xs font-extrabold"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Telegram Support
+              </a>
+            </div>
+          </div>
         </div>
       )}
 

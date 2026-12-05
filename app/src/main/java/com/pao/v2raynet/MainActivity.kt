@@ -289,7 +289,9 @@ fun PaoV2RayApp() {
 
     var bypassLan by remember { mutableStateOf(true) }
     var muxEnabled by remember { mutableStateOf(false) }
-    var wakeLockEnabled by remember { mutableStateOf(true) }
+    var wakeLockEnabled by remember { mutableStateOf(repository.isWakeLockEnabled()) }
+    var autoReconnectEnabled by remember { mutableStateOf(repository.isAutoReconnectEnabled()) }
+    var expiredVipDialogServer by remember { mutableStateOf<ServerNode?>(null) }
 
     var securityReport by remember { mutableStateOf(SecurityGuard.audit(context)) }
     var showSnifferWarningDialog by remember {
@@ -308,6 +310,7 @@ fun PaoV2RayApp() {
                     }
                 )
             }
+            return@LaunchedEffect
         } else if (initialAudit.detectedSniffers.isNotEmpty()) {
             showSnifferWarningDialog = true
             VpnRuntimeState.appendLog(
@@ -319,6 +322,29 @@ fun PaoV2RayApp() {
                     Intent(context, PaoVpnService::class.java).apply {
                         action = PaoVpnService.ACTION_STOP
                     }
+                )
+            }
+        }
+
+        // Silently check remote servers.json on launch and auto-update only if remote version changed
+        repository.autoSyncIfVersionChanged().onSuccess { syncRes ->
+            if (syncRes.updated) {
+                val bundle = syncRes.bundle
+                servers = bundle.servers
+                announcementVersion = bundle.version.ifBlank { ServerRepository.DEFAULT_VERSION }
+                announcementText = bundle.announcement
+                val syncedStamp = bundle.updatedAt.ifBlank { ServerRepository.formatSyncTimestamp() }
+                lastSyncedLabel = syncedStamp
+                val currentId = selectedServer?.id
+                val nextSelected = bundle.servers.firstOrNull { it.id == currentId }
+                    ?: bundle.servers.firstOrNull()
+                selectedServer = nextSelected
+                repository.setSelectedServerId(nextSelected?.id)
+                updateStatusMessage = "Auto-synced $syncedStamp (${bundle.servers.size} servers)"
+                Toast.makeText(context, "New servers updated!", Toast.LENGTH_SHORT).show()
+                VpnRuntimeState.appendLog(
+                    "OK",
+                    "Auto-synced servers (${bundle.version}): ${bundle.servers.size} node(s)"
                 )
             }
         }
@@ -396,8 +422,8 @@ fun PaoV2RayApp() {
         }
         val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
         if (expiry != null && ServerRepository.isDateExpired(expiry)) {
-            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
-            Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
+            VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+            expiredVipDialogServer = target
             return
         }
         isDisconnecting = false
@@ -407,6 +433,8 @@ fun PaoV2RayApp() {
                 putExtra(PaoVpnService.EXTRA_SERVER_JSON, gson.toJson(target))
                 putExtra(PaoVpnService.EXTRA_BYPASS_LAN, bypassLan)
                 putExtra(PaoVpnService.EXTRA_MUX_ENABLED, muxEnabled)
+                putExtra(PaoVpnService.EXTRA_WAKE_LOCK, wakeLockEnabled)
+                putExtra(PaoVpnService.EXTRA_AUTO_RECONNECT, autoReconnectEnabled)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -520,8 +548,8 @@ fun PaoV2RayApp() {
                 }
                 val expiry = target.expiresAt?.trim()?.takeIf { it.isNotBlank() }
                 if (expiry != null && ServerRepository.isDateExpired(expiry)) {
-                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry")
-                    Toast.makeText(context, "This VIP Config expired on $expiry", Toast.LENGTH_LONG).show()
+                    VpnRuntimeState.appendLog("WARN", "VIP Config expired on $expiry — connection blocked")
+                    expiredVipDialogServer = target
                     return
                 }
                 val prepareIntent = VpnService.prepare(context)
@@ -554,6 +582,16 @@ fun PaoV2RayApp() {
             PaoNavigationDrawerSheet(
                 isAdminMode = isAdminMode,
                 deviceId = deviceId,
+                autoReconnectEnabled = autoReconnectEnabled,
+                onAutoReconnectChange = { enabled ->
+                    autoReconnectEnabled = enabled
+                    repository.setAutoReconnectEnabled(enabled)
+                    Toast.makeText(
+                        context,
+                        if (enabled) "Auto-Reconnect enabled" else "Auto-Reconnect disabled",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
                 onSecretLogoTap = { registerSecretAdminTap() },
                 onSecretVersionTap = { registerSecretAdminTap() },
                 onImportVip = {
@@ -720,6 +758,18 @@ fun PaoV2RayApp() {
         }
     }
 
+    if (expiredVipDialogServer != null) {
+        VipExpiredDialog(
+            serverName = expiredVipDialogServer?.name.orEmpty(),
+            expiredDate = expiredVipDialogServer?.expiresAt.orEmpty(),
+            onOpenTelegram = {
+                expiredVipDialogServer = null
+                openExternalUrl("https://t.me/HiInternets")
+            },
+            onDismiss = { expiredVipDialogServer = null }
+        )
+    }
+
     if (showSnifferWarningDialog && securityReport.detectedSniffers.isNotEmpty()) {
         SnifferWarningDialog(
             report = securityReport,
@@ -855,7 +905,10 @@ fun PaoV2RayApp() {
             onUpdateNow = { performOnlineServerUpdate() },
             onBypassLanChange = { bypassLan = it },
             onMuxChange = { muxEnabled = it },
-            onWakeLockChange = { wakeLockEnabled = it },
+            onWakeLockChange = { enabled ->
+                wakeLockEnabled = enabled
+                repository.setWakeLockEnabled(enabled)
+            },
             onDismiss = { showSettingsDialog = false }
         )
     }
@@ -876,6 +929,8 @@ fun PaoV2RayApp() {
 fun PaoNavigationDrawerSheet(
     isAdminMode: Boolean,
     deviceId: String,
+    autoReconnectEnabled: Boolean,
+    onAutoReconnectChange: (Boolean) -> Unit,
     onSecretLogoTap: () -> Unit,
     onSecretVersionTap: () -> Unit,
     onImportVip: () -> Unit,
@@ -1045,13 +1100,20 @@ fun PaoNavigationDrawerSheet(
                     iconTint = CyanBadge,
                     onClick = onCheckUpdates
                 )
+                DrawerToggleRow(
+                    icon = Icons.Rounded.Refresh,
+                    title = "Auto-Reconnect",
+                    iconTint = accent,
+                    checked = autoReconnectEnabled,
+                    onCheckedChange = onAutoReconnectChange
+                )
 
                 Spacer(modifier = Modifier.height(10.dp))
                 DrawerSectionLabel("COMMUNITY & SUPPORT")
 
                 DrawerActionRow(
                     icon = Icons.AutoMirrored.Rounded.Send,
-                    title = "Telegram",
+                    title = "Join Telegram",
                     iconTint = Color(0xFF29B6F6),
                     badgeText = "@HiInternets",
                     badgeColor = TextSecondary,
@@ -1165,6 +1227,66 @@ private fun DrawerActionRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DrawerToggleRow(
+    icon: ImageVector,
+    title: String,
+    iconTint: Color,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onCheckedChange(!checked) },
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(iconTint.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = BgDeep,
+                    checkedTrackColor = iconTint,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = BgDeep
+                )
+            )
         }
     }
 }
@@ -4739,6 +4861,88 @@ fun SnifferWarningDialog(
                 border = BorderStroke(1.dp, DisconnectedRed.copy(alpha = 0.6f))
             ) {
                 Text("Exit App", color = DisconnectedRed, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+fun VipExpiredDialog(
+    serverName: String,
+    expiredDate: String,
+    onOpenTelegram: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        shape = RoundedCornerShape(20.dp),
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(DisconnectedRed.copy(alpha = 0.16f))
+                    .border(1.2.dp, DisconnectedRed, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = "VIP Config Expired",
+                    tint = DisconnectedRed,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        },
+        title = {
+            Text(
+                text = "VIP Config Expired",
+                color = TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.ExtraBold,
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (serverName.isNotBlank()) {
+                        "Your VIP config ($serverName) has expired${if (expiredDate.isNotBlank()) " on $expiredDate" else ""}."
+                    } else {
+                        "This VIP config has expired."
+                    },
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Text(
+                    text = "Join our Telegram channel or message support to renew your VIP access.",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onOpenTelegram,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF29B6F6),
+                    contentColor = BgDeep
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Telegram Support", fontWeight = FontWeight.ExtraBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = TextSecondary)
             }
         }
     )

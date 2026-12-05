@@ -63,6 +63,7 @@ class SlowDnsTunnelManager(private val vpnService: VpnService) {
 
     fun getTotalDownBytes(): Long = totalDownBytes.get()
     fun getTotalUpBytes(): Long = totalUpBytes.get()
+    fun isAlive(): Boolean = running.get() && (dnsttProcess?.isAlive == true)
 
     fun start(node: ServerNode) {
         stop()

@@ -16,6 +16,7 @@ import okhttp3.Request
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -57,8 +58,11 @@ enum class VpnProtocol(
 data class RemoteServerItem(
     val id: String? = null,
     val name: String = "Unnamed Server",
-    val countryCode: String = "sg",
+    val country: String? = null,
+    val countryCode: String = "",
     val countryName: String? = null,
+    val network: String? = null,
+    val config: String? = null,
     val protocol: String = "vless",
     val host: String = "",
     val port: Int = 443,
@@ -92,7 +96,9 @@ data class RemoteServerItem(
     val allowInsecure: Boolean = false,
     val info: String = "",
     val pingMs: Int = 0,
-    val isProtected: Boolean = false
+    val isProtected: Boolean = false,
+    val expiresAt: String? = null,
+    val lockedDeviceId: String? = null
 )
 
 data class RemoteServerResponse(
@@ -179,14 +185,10 @@ class ServerRepository(context: Context) {
         .followRedirects(true)
         .build()
 
-    fun getServerUpdateUrl(): String {
-        val saved = prefs.getString(KEY_UPDATE_URL, null)
-        return if (saved.isNullOrBlank()) DEFAULT_GITHUB_RAW_URL else saved
-    }
+    fun getServerUpdateUrl(): String = DEFAULT_GITHUB_RAW_URL
 
-    fun setServerUpdateUrl(url: String) {
-        val clean = url.trim().ifBlank { DEFAULT_GITHUB_RAW_URL }
-        prefs.edit().putString(KEY_UPDATE_URL, clean).apply()
+    fun setServerUpdateUrl(@Suppress("UNUSED_PARAMETER") url: String) {
+        prefs.edit().putString(KEY_UPDATE_URL, DEFAULT_GITHUB_RAW_URL).apply()
     }
 
     fun getSelectedServerId(): String? = prefs.getString(KEY_SELECTED_SERVER_ID, null)
@@ -312,10 +314,7 @@ class ServerRepository(context: Context) {
      */
     suspend fun fetchOnlineServers(customUrl: String? = null): Result<CachedServerBundle> =
         withContext(Dispatchers.IO) {
-            val targetUrl = (customUrl ?: getServerUpdateUrl()).trim()
-            if (targetUrl.isBlank()) {
-                return@withContext Result.failure(IllegalArgumentException("Subscription URL is empty"))
-            }
+            val targetUrl = customUrl?.trim()?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_RAW_URL
 
             try {
                 val request = Request.Builder()
@@ -378,9 +377,8 @@ class ServerRepository(context: Context) {
                         val resp = gson.fromJson(obj, RemoteServerResponse::class.java)
                         val mapped = resp?.servers.orEmpty()
                             .mapIndexedNotNull { idx, item ->
-                                val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                                 item.toServerNode(
-                                    fallbackId = "sub-${proto.jsonKey}-$idx",
+                                    fallbackId = "sub-$idx",
                                     isCustom = false
                                 )
                             }
@@ -400,9 +398,8 @@ class ServerRepository(context: Context) {
                     val items: List<RemoteServerItem>? = gson.fromJson(element, type)
                     val mapped = items.orEmpty()
                         .mapIndexedNotNull { idx, item ->
-                            val proto = VpnProtocol.fromJsonKey(item.protocol) ?: return@mapIndexedNotNull null
                             item.toServerNode(
-                                fallbackId = "sub-${proto.jsonKey}-$idx",
+                                fallbackId = "sub-$idx",
                                 isCustom = false
                             )
                         }
@@ -582,6 +579,35 @@ class ServerRepository(context: Context) {
         }
 
         private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
+            val rawConfig = config?.trim()?.takeIf { it.isNotBlank() }
+            if (rawConfig != null) {
+                val parsed = parseShareUri(rawConfig).getOrNull() ?: return null
+                val resolvedName = name.trim()
+                    .takeIf { it.isNotBlank() && it != "Unnamed Server" }
+                    ?: parsed.name
+                val resolvedCode = detectCountryCode(
+                    "${country.orEmpty()} $resolvedName",
+                    parsed.host,
+                    countryCode.ifBlank { parsed.countryCode }
+                )
+                val resolvedSub = network?.trim()?.takeIf { it.isNotBlank() }
+                    ?: info.trim().ifBlank { parsed.subtitle }
+                return parsed.copy(
+                    id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                    name = resolvedName,
+                    countryCode = resolvedCode,
+                    countryName = countryName?.takeIf { it.isNotBlank() }
+                        ?: resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
+                    subtitle = resolvedSub,
+                    pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
+                    isProtected = isProtected || parsed.isProtected,
+                    isCustom = isCustom,
+                    expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
+                    lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                        ?: parsed.lockedDeviceId
+                )
+            }
+
             val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
 
             if (proto == VpnProtocol.SLOWDNS) {
@@ -615,7 +641,9 @@ class ServerRepository(context: Context) {
                     subtitle = info.ifBlank { defaultSub },
                     pingMs = pingMs,
                     isProtected = isProtected,
-                    isCustom = isCustom
+                    isCustom = isCustom,
+                    expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
+                    lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
                 )
             }
 
@@ -667,7 +695,9 @@ class ServerRepository(context: Context) {
                 subtitle = info.ifBlank { defaultSub },
                 pingMs = pingMs,
                 isProtected = isProtected,
-                isCustom = isCustom
+                isCustom = isCustom,
+                expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() },
+                lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
             )
         }
 
@@ -732,6 +762,160 @@ class ServerRepository(context: Context) {
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
             return "$PAOVIP_PREFIX${Base64.encodeToString(combined, Base64.NO_WRAP)}"
+        }
+
+        private fun urlEncodeComponent(value: String): String {
+            return try {
+                URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+            } catch (_: Exception) {
+                value
+            }
+        }
+
+        fun exportStandardShareUri(node: ServerNode): String {
+            return when (node.protocol) {
+                VpnProtocol.VLESS -> {
+                    val params = mutableListOf<String>()
+                    params.add("encryption=${urlEncodeComponent(node.encryption?.takeIf { it.isNotBlank() } ?: "none")}")
+                    params.add("security=${urlEncodeComponent(node.security?.takeIf { it.isNotBlank() } ?: "none")}")
+                    params.add("type=${urlEncodeComponent(node.transport?.takeIf { it.isNotBlank() } ?: "tcp")}")
+                    node.wsHost?.takeIf { it.isNotBlank() }?.let { params.add("host=${urlEncodeComponent(it)}") }
+                    node.sni?.takeIf { it.isNotBlank() }?.let { params.add("sni=${urlEncodeComponent(it)}") }
+                    node.path?.takeIf { it.isNotBlank() }?.let { params.add("path=${urlEncodeComponent(it)}") }
+                    node.fingerprint?.takeIf { it.isNotBlank() }?.let { params.add("fp=${urlEncodeComponent(it)}") }
+                    node.publicKey?.takeIf { it.isNotBlank() }?.let { params.add("pbk=${urlEncodeComponent(it)}") }
+                    node.shortId?.takeIf { it.isNotBlank() }?.let { params.add("sid=${urlEncodeComponent(it)}") }
+                    node.flow?.takeIf { it.isNotBlank() }?.let { params.add("flow=${urlEncodeComponent(it)}") }
+                    node.alpn?.takeIf { it.isNotBlank() }?.let { params.add("alpn=${urlEncodeComponent(it)}") }
+                    if (node.allowInsecure) params.add("allowInsecure=1")
+                    "vless://${urlEncodeComponent(node.uuid.orEmpty())}@${node.host}:${node.port}?${params.joinToString("&")}#${urlEncodeComponent(node.name)}"
+                }
+                VpnProtocol.VMESS -> {
+                    val payloadMap = linkedMapOf<String, String>(
+                        "v" to "2",
+                        "ps" to node.name,
+                        "add" to node.host,
+                        "port" to node.port.toString(),
+                        "id" to node.uuid.orEmpty(),
+                        "aid" to node.alterId.toString(),
+                        "scy" to (node.vmessSecurity?.takeIf { it.isNotBlank() } ?: "auto"),
+                        "net" to (node.transport?.takeIf { it.isNotBlank() } ?: "tcp"),
+                        "type" to "none",
+                        "host" to node.wsHost.orEmpty(),
+                        "path" to node.path.orEmpty(),
+                        "tls" to if (node.security == "tls") "tls" else ""
+                    )
+                    node.sni?.takeIf { it.isNotBlank() }?.let { payloadMap["sni"] = it }
+                    node.fingerprint?.takeIf { it.isNotBlank() }?.let { payloadMap["fp"] = it }
+                    node.alpn?.takeIf { it.isNotBlank() }?.let { payloadMap["alpn"] = it }
+                    if (node.allowInsecure) payloadMap["allowInsecure"] = "1"
+                    val json = staticGson.toJson(payloadMap)
+                    val encoded = Base64.encodeToString(json.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    "vmess://$encoded"
+                }
+                VpnProtocol.SHADOWSOCKS -> {
+                    val method = node.cipher?.takeIf { it.isNotBlank() } ?: "aes-256-gcm"
+                    val rawPass = node.password.orEmpty()
+                    val cred = if (rawPass.contains(":") && rawPass.startsWith("$method:")) {
+                        rawPass
+                    } else {
+                        val secret = if (rawPass.contains(":")) rawPass.substringAfter(":") else rawPass
+                        "$method:$secret"
+                    }
+                    val encodedCred = Base64.encodeToString(
+                        cred.toByteArray(Charsets.UTF_8),
+                        Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+                    )
+                    "ss://$encodedCred@${node.host}:${node.port}#${urlEncodeComponent(node.name)}"
+                }
+                VpnProtocol.SSH -> {
+                    val user = urlEncodeComponent(node.username?.takeIf { it.isNotBlank() } ?: "root")
+                    val pass = urlEncodeComponent(node.password.orEmpty())
+                    val params = mutableListOf<String>()
+                    node.proxyHost?.takeIf { it.isNotBlank() }?.let { pHost ->
+                        val pPort = node.proxyPort ?: node.port
+                        params.add("proxy=${urlEncodeComponent("$pHost:$pPort")}")
+                    }
+                    node.sni?.takeIf { it.isNotBlank() }?.let { params.add("sni=${urlEncodeComponent(it)}") }
+                    node.security?.takeIf { it.isNotBlank() }?.let { params.add("security=${urlEncodeComponent(it)}") }
+                    node.transport?.takeIf { it.isNotBlank() }?.let { params.add("type=${urlEncodeComponent(it)}") }
+                    node.payload?.takeIf { it.isNotBlank() }?.let { params.add("payload=${urlEncodeComponent(it)}") }
+                    val query = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+                    "ssh://$user:$pass@${node.host}:${node.port}$query#${urlEncodeComponent(node.name)}"
+                }
+                VpnProtocol.SLOWDNS -> {
+                    val ns = node.nameserver?.takeIf { it.isNotBlank() } ?: node.host
+                    val resolver = node.dnsResolver?.takeIf { it.isNotBlank() } ?: "1.1.1.1:53"
+                    val mode = node.dnsMode?.takeIf { it.isNotBlank() } ?: "udp"
+                    val params = mutableListOf<String>()
+                    params.add("dns=${urlEncodeComponent(resolver)}")
+                    params.add("mode=${urlEncodeComponent(mode)}")
+                    node.publicKey?.takeIf { it.isNotBlank() }?.let { params.add("pubkey=${urlEncodeComponent(it)}") }
+                    node.username?.takeIf { it.isNotBlank() }?.let { params.add("user=${urlEncodeComponent(it)}") }
+                    node.password?.takeIf { it.isNotEmpty() }?.let { params.add("pass=${urlEncodeComponent(it)}") }
+                    "slowdns://${urlEncodeComponent(ns)}?${params.joinToString("&")}#${urlEncodeComponent(node.name)}"
+                }
+            }
+        }
+
+        fun exportConfigForDialog(
+            node: ServerNode,
+            locked: Boolean,
+            targetDeviceId: String? = null,
+            expiresAt: String? = null
+        ): String {
+            val cleanDevice = targetDeviceId?.trim()?.uppercase(Locale.US)?.ifBlank { null }
+            val cleanExpiry = expiresAt?.trim()?.ifBlank { null }
+            if (locked) {
+                return exportVipConfig(
+                    nodes = listOf(node),
+                    targetDeviceId = cleanDevice,
+                    expiresAt = cleanExpiry
+                )
+            }
+            if (cleanDevice == null && cleanExpiry == null) {
+                return exportStandardShareUri(node)
+            }
+            val resolvedCode = detectCountryCode(node.name, node.host, node.countryCode)
+            val unlockedItem = RemoteServerItem(
+                id = node.id,
+                name = node.name,
+                countryCode = resolvedCode,
+                countryName = resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
+                protocol = node.protocol.jsonKey,
+                host = node.host,
+                port = node.port,
+                uuid = node.uuid?.takeIf { it.isNotBlank() },
+                username = node.username?.takeIf { it.isNotBlank() },
+                password = node.password?.takeIf { it.isNotEmpty() },
+                proxyHost = node.proxyHost?.takeIf { it.isNotBlank() },
+                proxyPort = node.proxyPort,
+                payload = node.payload?.takeIf { it.isNotBlank() },
+                dnsResolver = node.dnsResolver?.takeIf { it.isNotBlank() },
+                dnsMode = node.dnsMode?.takeIf { it.isNotBlank() },
+                nameserver = node.nameserver?.takeIf { it.isNotBlank() },
+                sni = node.sni?.takeIf { it.isNotBlank() },
+                wsHost = node.wsHost?.takeIf { it.isNotBlank() },
+                path = node.path?.takeIf { it.isNotBlank() },
+                publicKey = node.publicKey?.takeIf { it.isNotBlank() },
+                transport = node.transport?.takeIf { it.isNotBlank() },
+                security = node.security?.takeIf { it.isNotBlank() },
+                flow = node.flow?.takeIf { it.isNotBlank() },
+                fingerprint = node.fingerprint?.takeIf { it.isNotBlank() },
+                shortId = node.shortId?.takeIf { it.isNotBlank() },
+                alpn = node.alpn?.takeIf { it.isNotBlank() },
+                alterId = node.alterId,
+                vmessSecurity = node.vmessSecurity?.takeIf { it.isNotBlank() },
+                encryption = node.encryption?.takeIf { it.isNotBlank() },
+                cipher = node.cipher?.takeIf { it.isNotBlank() },
+                allowInsecure = node.allowInsecure,
+                info = node.subtitle,
+                pingMs = node.pingMs,
+                isProtected = false,
+                expiresAt = cleanExpiry,
+                lockedDeviceId = cleanDevice
+            )
+            return prettyGson.toJson(unlockedItem)
         }
 
         fun importVipConfig(rawContent: String, currentDeviceId: String): Result<VipImportResult> {
@@ -833,8 +1017,8 @@ class ServerRepository(context: Context) {
                             )
                         }
                     }
-                    val protectedNodes = nodes.map { it.copy(isProtected = true, isCustom = true) }
-                    Result.success(VipImportResult(servers = protectedNodes))
+                    val importedNodes = nodes.map { it.copy(isCustom = true) }
+                    Result.success(VipImportResult(servers = importedNodes))
                 },
                 onFailure = { err -> Result.failure(err) }
             )

@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
-  Code,
   Copy,
   Download,
   Eye,
@@ -14,7 +14,6 @@ import {
   Fingerprint,
   FolderOpen,
   Globe,
-  Link2,
   Loader2,
   Lock,
   LockOpen,
@@ -27,6 +26,7 @@ import {
   Save,
   Send,
   Settings,
+  Share2,
   Shield,
   Signal,
   SlidersHorizontal,
@@ -45,9 +45,8 @@ import {
   ServerNode,
   VpnProtocol,
   detectCountryCode,
-  exportGitHubUpdateJson,
+  exportConfigForDialog,
   exportLockedConfig,
-  exportVipConfig,
   extractPortFromDnsResolver,
   formatBytes,
   formatSyncTimestamp,
@@ -65,7 +64,6 @@ import { CountryFlag } from './CountryFlag';
 type ActiveModal =
   | null
   | 'custom'
-  | 'update_url'
   | 'split'
   | 'settings'
   | 'update'
@@ -78,7 +76,6 @@ type CustomSheetTab = 'link_file' | 'manual';
 
 const STORAGE_KEY_BUNDLE = 'pao_v2ray_sub_bundle_v5';
 const STORAGE_KEY_CUSTOM = 'pao_v2ray_custom_servers_v3';
-const STORAGE_KEY_URL = 'pao_v2ray_update_url_v3';
 const STORAGE_KEY_SELECTED = 'pao_v2ray_selected_id_v1';
 
 const QUICK_PORTS = ['80', '443', '2052', '2086', '8080', '8443', '8880'];
@@ -198,14 +195,6 @@ export function PaoVpnPhonePreview() {
   const [lastSyncedLabel, setLastSyncedLabel] = useState<string>(
     initialRemote.updatedAt || 'Not synced'
   );
-  const [updateUrl, setUpdateUrl] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem(STORAGE_KEY_URL) || DEFAULT_UPDATE_URL;
-    } catch {
-      return DEFAULT_UPDATE_URL;
-    }
-  });
-  const [urlDraft, setUrlDraft] = useState<string>(updateUrl);
   const [isUpdating, setIsUpdating] = useState(false);
   const [updateFeedback, setUpdateFeedback] = useState<string | null>(null);
 
@@ -243,11 +232,11 @@ export function PaoVpnPhonePreview() {
   const [vipImportInput, setVipImportInput] = useState('');
   const [vipImportError, setVipImportError] = useState<string | null>(null);
 
-  const [vipExportAll, setVipExportAll] = useState(false);
+  const [exportTargetServer, setExportTargetServer] = useState<ServerNode | null>(null);
+  const [vipLockedConfig, setVipLockedConfig] = useState(false);
+  const [vipExpiryMode, setVipExpiryMode] = useState<'never' | '7d' | '15d' | '30d' | 'custom'>('never');
   const [vipTargetDeviceId, setVipTargetDeviceId] = useState('');
   const [vipExpiresAt, setVipExpiresAt] = useState('');
-  const [vipAdminNote, setVipAdminNote] = useState('');
-  const [vipExportStatus, setVipExportStatus] = useState<string | null>(null);
   const [vipExportError, setVipExportError] = useState<string | null>(null);
 
   // Add / Import / Edit Server 2-tab Bottom Sheet state
@@ -301,6 +290,7 @@ export function PaoVpnPhonePreview() {
   const toastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const vipFileInputRef = useRef<HTMLInputElement>(null);
+  const vipDateInputRef = useRef<HTMLInputElement>(null);
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const showToast = (msg: string) => {
@@ -320,20 +310,6 @@ export function PaoVpnPhonePreview() {
       // Fallback still displays toast
     }
     showToast(`Device ID copied: ${deviceId}`);
-  };
-
-  const handleCopyGitHubUpdateJson = async () => {
-    const json = exportGitHubUpdateJson(servers, announcementText, announcementVersion);
-    try {
-      await navigator.clipboard.writeText(json);
-      showToast(`Copied GitHub servers.json (${servers.length} server(s))`);
-    } catch {
-      setUriInput(json);
-      setCustomTab('link_file');
-      setActiveModal('custom');
-      setStatusNotice('Clipboard blocked — JSON placed in editor below');
-    }
-    appendLog('OK', `Exported GitHub servers.json (${servers.length} servers)`);
   };
 
   const handleSecretAdminTap = () => {
@@ -401,57 +377,88 @@ export function PaoVpnPhonePreview() {
     return d.toISOString().slice(0, 10);
   };
 
+  const openExportVipModal = (node?: ServerNode | null) => {
+    setExportTargetServer(node ?? selectedServer ?? servers[0] ?? null);
+    setVipLockedConfig(false);
+    setVipExpiryMode('never');
+    setVipExpiresAt('');
+    setVipTargetDeviceId('');
+    setVipExportError(null);
+    setActiveModal('export_vip');
+  };
+
+  const activeExportNode = exportTargetServer ?? selectedServer ?? servers[0] ?? null;
+
   const buildVipExportPayload = async (): Promise<string | null> => {
-    const targets = vipExportAll
-      ? servers
-      : selectedServer
-        ? [selectedServer]
-        : servers[0]
-          ? [servers[0]]
-          : [];
-    if (!targets.length) {
-      setVipExportError('No servers available to export');
+    const target = activeExportNode;
+    if (!target) {
+      setVipExportError('No server selected to export');
       return null;
     }
     try {
-      return await exportVipConfig(
-        targets,
+      return await exportConfigForDialog(
+        target,
+        vipLockedConfig,
         vipTargetDeviceId.trim() || undefined,
-        vipExpiresAt.trim() || undefined,
-        vipAdminNote.trim() || undefined
+        vipExpiresAt.trim() || undefined
       );
     } catch (err) {
-      setVipExportError(err instanceof Error ? err.message : 'Failed to encrypt VIP config');
+      setVipExportError(err instanceof Error ? err.message : 'Failed to export VIP config');
       return null;
     }
   };
 
-  const handleDownloadVipFile = async (ext: 'pao' | 'vip') => {
-    const encrypted = await buildVipExportPayload();
-    if (!encrypted) return;
-    const blob = new Blob([encrypted], { type: 'text/plain;charset=utf-8' });
+  const handleDownloadVipPaoFile = async () => {
+    const payload = await buildVipExportPayload();
+    if (!payload) return;
+    const baseName = (activeExportNode?.name || 'pao_vip_config')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'pao_vip_config';
+    const fileName = `${baseName}.pao`;
+    const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const urlName = `pao_vip_config.${ext}`;
     a.href = url;
-    a.download = urlName;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
     setVipExportError(null);
-    setVipExportStatus(`Exported AES-256-GCM ${urlName}`);
-    showToast(`Saved ${urlName}`);
+    showToast(`Saved ${fileName}`);
+    appendLog('OK', `Exported ${activeExportNode?.name || 'server'} to ${fileName}`);
   };
 
   const handleCopyVipPayload = async () => {
-    const encrypted = await buildVipExportPayload();
-    if (!encrypted) return;
+    const payload = await buildVipExportPayload();
+    if (!payload) return;
     try {
-      await navigator.clipboard.writeText(encrypted);
+      await navigator.clipboard.writeText(payload);
       setVipExportError(null);
-      setVipExportStatus('Copied AES-256-GCM VIP Config to clipboard');
-      showToast('Copied encrypted VIP Config');
+      showToast(vipLockedConfig ? 'Copied locked VIP config' : 'Copied share config');
     } catch {
-      setVipExportError('Clipboard write blocked by browser — download .pao or .vip instead');
+      setVipExportError('Clipboard write blocked — use Export File (.pao)');
+    }
+  };
+
+  const handleShareVipPayload = async () => {
+    const payload = await buildVipExportPayload();
+    if (!payload) return;
+    setVipExportError(null);
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({
+          title: `PAO VIP Config - ${activeExportNode?.name || 'Server'}`,
+          text: payload,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(payload);
+      showToast('Copied config for sharing');
+    } catch {
+      setVipExportError('Share sheet unavailable — use Export File (.pao)');
     }
   };
 
@@ -510,24 +517,12 @@ export function PaoVpnPhonePreview() {
     }
   };
 
-  const saveUpdateUrl = (nextUrl: string): string => {
-    const clean = nextUrl.trim() || DEFAULT_UPDATE_URL;
-    setUpdateUrl(clean);
-    setUrlDraft(clean);
-    try {
-      window.localStorage.setItem(STORAGE_KEY_URL, clean);
-    } catch {
-      // Ignore
-    }
-    return clean;
-  };
-
-  const handleOnlineUpdate = async (targetUrl: string) => {
+  const handleOnlineUpdate = async () => {
     if (isUpdating) return;
-    const cleanUrl = saveUpdateUrl(targetUrl);
+    const cleanUrl = DEFAULT_UPDATE_URL;
 
     setIsUpdating(true);
-    setUpdateFeedback('Fetching subscription feed...');
+    setUpdateFeedback('Fetching GitHub server list...');
     appendLog('INFO', `Fetching subscription: ${cleanUrl}`);
 
     try {
@@ -754,23 +749,17 @@ export function PaoVpnPhonePreview() {
     appendLog('OK', `Exported locked file: ${cleanName}.pao`);
   };
 
-  const handlePasteClipboard = async (target: 'uri' | 'url') => {
+  const handlePasteClipboard = async () => {
     try {
       const text = (await navigator.clipboard.readText()).trim();
       if (!text) {
-        if (target === 'uri') setFormError('Clipboard is empty');
+        setFormError('Clipboard is empty');
         return;
       }
-      if (target === 'uri') {
-        setUriInput(text);
-        setFormError(null);
-      } else {
-        setUrlDraft(text);
-      }
+      setUriInput(text);
+      setFormError(null);
     } catch {
-      if (target === 'uri') {
-        setFormError('Clipboard read blocked by browser — paste directly into box');
-      }
+      setFormError('Clipboard read blocked by browser — paste directly into box');
     }
   };
 
@@ -1194,7 +1183,7 @@ export function PaoVpnPhonePreview() {
         <button
           type="button"
           disabled={isUpdating}
-          onClick={() => void handleOnlineUpdate(updateUrl)}
+          onClick={() => void handleOnlineUpdate()}
           className={`px-3 py-1.5 rounded-full border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
             isAdminMode
               ? 'bg-[#FFB300]/14 border-[#FFB300]/55 text-[#FFB300] hover:bg-[#FFB300]/22'
@@ -1246,10 +1235,17 @@ export function PaoVpnPhonePreview() {
             </span>
           </div>
 
-          <button
-            type="button"
+          <div
+            role="button"
+            tabIndex={0}
             onClick={() => setServerListExpanded((v) => !v)}
-            className={`w-full rounded-2xl bg-[#131B24] px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors ${
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setServerListExpanded((v) => !v);
+              }
+            }}
+            className={`w-full rounded-2xl bg-[#131B24] px-3 py-2.5 flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
               serverListExpanded
                 ? 'border-[1.5px] border-[#00E676]/65'
                 : 'border border-[#1F2B38] hover:border-[#00E676]/40'
@@ -1297,6 +1293,19 @@ export function PaoVpnPhonePreview() {
                       : 'text-slate-400'
                   }`}
                 />
+                {(isAdminMode || !selectedServer.isProtected) && (
+                  <button
+                    type="button"
+                    aria-label="Share Config"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openExportVipModal(selectedServer);
+                    }}
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#22D3EE] hover:bg-[#1F2B38]"
+                  >
+                    <Share2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             )}
 
@@ -1307,30 +1316,20 @@ export function PaoVpnPhonePreview() {
                 <ChevronDown className="w-4 h-4 text-[#00E676]" />
               )}
             </div>
-          </button>
+          </div>
 
           {/* Inline Expand/Collapse Dropdown List (No fullscreen bottom sheet) */}
           {serverListExpanded && (
             <div className="mt-1.5 rounded-2xl bg-[#131B24] border border-[#1F2B38] p-2.5 shadow-xl">
               {isAdminMode && (
-                <div className="grid grid-cols-5 gap-1.5 mb-2">
-                  <button
-                    type="button"
-                    onClick={() => openCustomServerModal('link_file')}
-                    className="col-span-2 py-1.5 px-2 rounded-xl bg-[#FFB300]/14 border border-[#FFB300]/55 text-[#FFB300] text-[10px] font-bold flex items-center justify-center gap-1 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5 shrink-0" />
-                    <span>Add / Import</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyGitHubUpdateJson()}
-                    className="col-span-3 py-1.5 px-2 rounded-xl bg-[#FFB300]/18 border border-[#FFB300]/70 text-[#FFB300] text-[10px] font-extrabold flex items-center justify-center gap-1 whitespace-nowrap"
-                  >
-                    <Code className="w-3.5 h-3.5 shrink-0" />
-                    <span>Copy GitHub Update JSON</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => openCustomServerModal('link_file')}
+                  className="w-full mb-2 py-1.5 px-2 rounded-xl bg-[#FFB300]/14 border border-[#FFB300]/55 text-[#FFB300] text-[10px] font-bold flex items-center justify-center gap-1 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add / Import</span>
+                </button>
               )}
 
               <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-2">
@@ -1425,14 +1424,14 @@ export function PaoVpnPhonePreview() {
                             <div className="mt-1 flex items-center gap-1">
                               <button
                                 type="button"
-                                aria-label="Lock & Copy paolock://"
+                                aria-label="Export VIP Config"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  void handleCopyLockedNode(node);
+                                  openExportVipModal(node);
                                 }}
-                                className="p-0.5 rounded text-[#2979FF] hover:bg-[#1F2B38]"
+                                className="p-0.5 rounded text-[#22D3EE] hover:bg-[#1F2B38]"
                               >
-                                <Lock className="w-3 h-3" />
+                                <Share2 className="w-3 h-3" />
                               </button>
                               <button
                                 type="button"
@@ -1460,8 +1459,25 @@ export function PaoVpnPhonePreview() {
                               )}
                             </div>
                           ) : (
-                            isCurrent && (
-                              <CheckCircle2 className="mt-1 w-3.5 h-3.5 text-[#00E676]" />
+                            (!node.isProtected || isCurrent) && (
+                              <div className="mt-1 flex items-center gap-1">
+                                {!node.isProtected && (
+                                  <button
+                                    type="button"
+                                    aria-label="Share Config"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openExportVipModal(node);
+                                    }}
+                                    className="p-0.5 rounded text-[#22D3EE] hover:bg-[#1F2B38]"
+                                  >
+                                    <Share2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {isCurrent && (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#00E676]" />
+                                )}
+                              </div>
                             )
                           )}
                         </div>
@@ -1662,7 +1678,7 @@ export function PaoVpnPhonePreview() {
                   <div className="grid grid-cols-5 gap-2">
                     <button
                       type="button"
-                      onClick={() => handlePasteClipboard('uri')}
+                      onClick={() => handlePasteClipboard()}
                       className="col-span-2 py-2 rounded-xl border border-[#1F2B38] bg-[#131B24] hover:border-[#00B8D4] text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5"
                     >
                       <ClipboardPaste className="w-3.5 h-3.5 text-[#00B8D4]" />
@@ -2229,49 +2245,19 @@ export function PaoVpnPhonePreview() {
       {activeModal && activeModal !== 'custom' && (
         <div className="absolute inset-0 z-40 bg-black/75 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full rounded-2xl bg-[#131B24] border border-[#1F2B38] p-4 shadow-2xl max-h-[88%] flex flex-col">
-            {(activeModal === 'update' || activeModal === 'update_url') && (
+            {activeModal === 'update' && (
               <>
-                <h3 className="text-sm font-bold text-slate-50">
-                  {activeModal === 'update_url' ? 'Server Update URL' : 'Online Server Update'}
-                </h3>
+                <h3 className="text-sm font-bold text-slate-50">Online Server Update</h3>
                 <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-                  Paste or edit your JSON, Base64, or URI subscription URL. Custom imported servers stay preserved on update.
+                  Syncs all servers from the official PAO V2Ray NET GitHub feed while preserving your custom imported configs.
                 </p>
-
-                <label className="block mt-3 text-[10px] font-semibold text-slate-400">
-                  Subscription / Raw JSON URL
-                </label>
-                <input
-                  type="text"
-                  value={urlDraft}
-                  onChange={(e) => setUrlDraft(e.target.value)}
-                  className="mt-1 w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-[11px] font-mono text-slate-100"
-                />
-
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handlePasteClipboard('url')}
-                    className="px-2.5 py-1.5 rounded-lg border border-[#1F2B38] bg-[#0B1015] text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1.5 hover:border-[#00B8D4]"
-                  >
-                    <ClipboardPaste className="w-3.5 h-3.5 text-[#00B8D4]" />
-                    <span>Paste URL</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setUrlDraft(DEFAULT_UPDATE_URL)}
-                    className="px-2.5 py-1.5 rounded-lg border border-[#1F2B38] bg-[#0B1015] text-[11px] font-medium text-slate-300 hover:text-white"
-                  >
-                    Reset Default
-                  </button>
-                </div>
 
                 <div className="mt-3 min-h-[24px] flex items-center gap-2 text-xs font-mono">
                   {isUpdating ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin text-[#00E676] shrink-0" />
                       <span className="text-[#00E676]">
-                        Downloading &amp; parsing subscription...
+                        Downloading &amp; parsing server list...
                       </span>
                     </>
                   ) : (
@@ -2291,19 +2277,8 @@ export function PaoVpnPhonePreview() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      saveUpdateUrl(urlDraft);
-                      appendLog('INFO', 'Saved Server Update URL');
-                      setActiveModal(null);
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-bold border border-[#00B8D4]/60 text-[#00B8D4]"
-                  >
-                    Save URL
-                  </button>
-                  <button
-                    type="button"
                     disabled={isUpdating}
-                    onClick={() => handleOnlineUpdate(urlDraft)}
+                    onClick={() => void handleOnlineUpdate()}
                     className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#00E676] text-[#0B1015] disabled:opacity-50"
                   >
                     {isUpdating ? 'Updating...' : 'Update Now'}
@@ -2349,15 +2324,6 @@ export function PaoVpnPhonePreview() {
                 <h3 className="text-sm font-bold text-slate-50">
                   Xray Core &amp; Feed Settings
                 </h3>
-                <label className="block mt-3 text-[10px] font-semibold text-slate-400">
-                  Server Update URL (GitHub Raw)
-                </label>
-                <input
-                  type="text"
-                  value={urlDraft}
-                  onChange={(e) => setUrlDraft(e.target.value)}
-                  className="mt-1 w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#00E676] focus:outline-none px-3 py-2 text-[11px] font-mono text-slate-100"
-                />
                 {isAdminMode && (
                   <>
                     <label className="block mt-2.5 text-[10px] font-semibold text-[#FFB300]">
@@ -2371,28 +2337,19 @@ export function PaoVpnPhonePreview() {
                     />
                   </>
                 )}
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handlePasteClipboard('url')}
-                    className="px-2.5 py-1.5 rounded-lg border border-[#1F2B38] bg-[#0B1015] text-[11px] font-medium text-slate-200"
-                  >
-                    Paste URL
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isUpdating}
-                    onClick={() => {
-                      if (isAdminMode && announcementDraft.trim()) {
-                        setAnnouncementText(announcementDraft.trim());
-                      }
-                      void handleOnlineUpdate(urlDraft);
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#00B8D4] text-[#0B1015] text-[11px] font-bold disabled:opacity-50"
-                  >
-                    {isUpdating ? 'Updating...' : 'Update Now'}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  disabled={isUpdating}
+                  onClick={() => {
+                    if (isAdminMode && announcementDraft.trim()) {
+                      setAnnouncementText(announcementDraft.trim());
+                    }
+                    void handleOnlineUpdate();
+                  }}
+                  className="mt-2.5 w-full px-2.5 py-2 rounded-lg bg-[#00B8D4] text-[#0B1015] text-[11px] font-bold disabled:opacity-50"
+                >
+                  {isUpdating ? 'Syncing...' : 'Sync Servers Now'}
+                </button>
                 {updateFeedback && (
                   <div className="mt-2 text-[10px] font-mono text-[#00B8D4] truncate">
                     {updateFeedback}
@@ -2426,11 +2383,9 @@ export function PaoVpnPhonePreview() {
                   <button
                     type="button"
                     onClick={() => {
-                      saveUpdateUrl(urlDraft);
                       if (isAdminMode && announcementDraft.trim()) {
                         setAnnouncementText(announcementDraft.trim());
                       }
-                      appendLog('INFO', 'Saved Server Update URL');
                       setActiveModal(null);
                     }}
                     className="px-4 py-1.5 rounded-lg text-xs font-bold text-[#00E676]"
@@ -2592,159 +2547,214 @@ export function PaoVpnPhonePreview() {
               </>
             )}
 
-            {activeModal === 'export_vip' && isAdminMode && (
-              <div className="overflow-y-auto dark-scroll pr-0.5 space-y-2.5">
-                <div className="flex items-center gap-2">
-                  <Upload className="w-4 h-4 text-[#FFB300]" />
-                  <h3 className="text-sm font-extrabold text-slate-50">
-                    Export Encrypted VIP Config
+            {activeModal === 'export_vip' && (
+              <div className="overflow-y-auto dark-scroll pr-0.5 space-y-2.5 bg-[#0B121E] -m-4 p-4 rounded-2xl">
+                <div className="flex items-center gap-2.5">
+                  <Share2 className="w-4 h-4 text-[#22D3EE] shrink-0" />
+                  <h3 className="text-[15px] font-extrabold text-slate-50">
+                    Export VIP Config
                   </h3>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setVipExportAll(false)}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                      !vipExportAll
-                        ? 'bg-[#FFB300] text-[#0B1015]'
-                        : 'bg-[#0B1015] text-slate-400 border border-[#1F2B38]'
-                    }`}
-                  >
-                    Active Node
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVipExportAll(true)}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                      vipExportAll
-                        ? 'bg-[#FFB300] text-[#0B1015]'
-                        : 'bg-[#0B1015] text-slate-400 border border-[#1F2B38]'
-                    }`}
-                  >
-                    All ({servers.length})
-                  </button>
+
+                {/* Selected Server Info Card */}
+                <div className="rounded-xl bg-[#131D2E] border border-[#1F2B38] p-2.5">
+                  {activeExportNode ? (
+                    <div className="flex items-center gap-2.5">
+                      <CountryFlag
+                        countryCode={activeExportNode.countryCode}
+                        countryName={activeExportNode.countryName}
+                        serverName={activeExportNode.name}
+                        serverHost={activeExportNode.host}
+                        sizeClass="w-9 h-9"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-slate-100 truncate">
+                          {activeExportNode.name}
+                        </div>
+                        <div
+                          className={`text-[10px] font-semibold ${
+                            vipLockedConfig ? 'text-[#00E676]' : 'text-slate-400'
+                          }`}
+                        >
+                          {activeExportNode.badgeLabel} •{' '}
+                          {vipLockedConfig ? 'Locked Config' : 'Standard Config'}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-[#FF3B30]">
+                      No server available. Add or sync a server first.
+                    </div>
+                  )}
                 </div>
 
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
-                    Target Device ID Lock (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={vipTargetDeviceId}
-                    onChange={(e) => setVipTargetDeviceId(e.target.value.toUpperCase())}
-                    placeholder="PAO-XXXX-XXXX (blank = any device)"
-                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] font-mono text-slate-100"
-                  />
-                  <div className="mt-1.5 flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setVipTargetDeviceId('')}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
-                    >
-                      Any Device
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setVipTargetDeviceId(deviceId)}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#FFB300]/50 text-[#FFB300]"
-                    >
-                      Lock My ID
-                    </button>
+                {/* Lock Config Toggle Card */}
+                <label
+                  className={`block rounded-xl bg-[#131D2E] border p-2.5 cursor-pointer transition-colors ${
+                    vipLockedConfig ? 'border-[#00E676]/55' : 'border-[#1F2B38]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={vipLockedConfig}
+                      onChange={(e) => setVipLockedConfig(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded accent-[#00E676] cursor-pointer shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <Lock
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            vipLockedConfig ? 'text-[#00E676]' : 'text-[#22D3EE]'
+                          }`}
+                        />
+                        <span className="text-xs font-bold text-slate-100">
+                          Lock Config (ဖိုင်လော့ခ်ချမည်)
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[10px] leading-snug text-slate-400">
+                        {vipLockedConfig
+                          ? 'Exports a locked VIP config that hides server details and prevents copying.'
+                          : 'Exports an unlocked share link or file that can be viewed and edited.'}
+                      </p>
+                    </div>
                   </div>
-                </div>
+                </label>
 
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
-                    Expiration Date (Optional yyyy-MM-dd)
-                  </label>
+                {/* Expiration Date Card */}
+                <div className="rounded-xl bg-[#131D2E] border border-[#1F2B38] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5 text-[#22D3EE]" />
+                      <span className="text-[11px] font-bold text-slate-100">
+                        Expiration Date
+                      </span>
+                    </div>
+                    <span
+                      className={`text-[10px] font-semibold ${
+                        vipExpiresAt ? 'text-[#00E676]' : 'text-slate-400'
+                      }`}
+                    >
+                      {vipExpiresAt || 'No expiration'}
+                    </span>
+                  </div>
                   <input
-                    type="text"
+                    ref={vipDateInputRef}
+                    type="date"
                     value={vipExpiresAt}
-                    onChange={(e) => setVipExpiresAt(e.target.value)}
-                    placeholder="2026-12-31 (blank = never)"
-                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] font-mono text-slate-100"
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v) {
+                        setVipExpiresAt(v);
+                        setVipExpiryMode('custom');
+                      } else {
+                        setVipExpiresAt('');
+                        setVipExpiryMode('never');
+                      }
+                    }}
+                    className="sr-only"
+                    aria-label="Pick Expiration Date"
                   />
-                  <div className="mt-1.5 flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setVipExpiresAt(computeFutureDate(7))}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
-                    >
-                      +7d
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setVipExpiresAt(computeFutureDate(30))}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
-                    >
-                      +30d
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setVipExpiresAt('')}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#0B1015] border border-[#1F2B38] text-slate-300"
-                    >
-                      Never
-                    </button>
+                  <div className="flex items-center gap-1.5 overflow-x-auto dark-scroll pb-0.5">
+                    {(
+                      [
+                        ['never', 'Never', () => { setVipExpiryMode('never'); setVipExpiresAt(''); }],
+                        ['7d', '7 Days', () => { setVipExpiryMode('7d'); setVipExpiresAt(computeFutureDate(7)); }],
+                        ['15d', '15 Days', () => { setVipExpiryMode('15d'); setVipExpiresAt(computeFutureDate(15)); }],
+                        ['30d', '30 Days', () => { setVipExpiryMode('30d'); setVipExpiresAt(computeFutureDate(30)); }],
+                        [
+                          'custom',
+                          'Pick Date',
+                          () => {
+                            const input = vipDateInputRef.current;
+                            if (input && 'showPicker' in input && typeof input.showPicker === 'function') {
+                              input.showPicker();
+                            } else {
+                              input?.click();
+                            }
+                          },
+                        ],
+                      ] as const
+                    ).map(([key, label, onSelect]) => {
+                      const active = vipExpiryMode === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={onSelect}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold whitespace-nowrap border transition-colors ${
+                            active
+                              ? 'bg-[#00E676] border-[#00E676] text-[#0B121E]'
+                              : 'bg-[#0B121E] border-[#1F2B38] text-slate-300'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-400 mb-1">
-                    Admin Note (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={vipAdminNote}
-                    onChange={(e) => setVipAdminNote(e.target.value)}
-                    placeholder="e.g. VIP 30 Days • @HiInternets"
-                    className="w-full rounded-xl bg-[#0B1015] border border-[#1F2B38] focus:border-[#FFB300] focus:outline-none px-3 py-1.5 text-[11px] text-slate-100"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleDownloadVipFile('pao')}
-                    className="py-1.5 rounded-lg border border-[#FFB300]/60 bg-[#0B1015] text-[11px] font-bold text-[#FFB300]"
-                  >
-                    Save .pao
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDownloadVipFile('vip')}
-                    className="py-1.5 rounded-lg border border-[#FFB300]/60 bg-[#0B1015] text-[11px] font-bold text-[#FFB300]"
-                  >
-                    Save .vip
-                  </button>
-                </div>
-
-                {vipExportStatus && (
-                  <div className="text-[11px] font-semibold text-[#00E676]">
-                    {vipExportStatus}
+                {/* Hardware ID Input Box */}
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 rounded-xl bg-[#131D2E] border border-[#1F2B38] focus-within:border-[#22D3EE] px-2.5 py-2">
+                    <Fingerprint className="w-4 h-4 text-[#22D3EE] shrink-0" />
+                    <input
+                      type="text"
+                      value={vipTargetDeviceId}
+                      onChange={(e) => setVipTargetDeviceId(e.target.value.toUpperCase())}
+                      placeholder="Lock to Hardware ID (Optional)"
+                      className="w-full bg-transparent text-[11px] font-mono text-slate-100 placeholder:text-slate-500 placeholder:font-sans focus:outline-none"
+                    />
                   </div>
-                )}
+                  <p className="text-[10px] text-slate-500 px-0.5">
+                    Leave blank to allow any phone to import and connect.
+                  </p>
+                </div>
+
+                {/* Action Row 1: Copy + Share */}
+                <div className="grid grid-cols-2 gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyVipPayload()}
+                    className="py-2 rounded-xl border border-[#1F2B38] bg-[#131D2E] text-[11px] font-bold text-slate-100 flex items-center justify-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleShareVipPayload()}
+                    className="py-2 rounded-xl bg-[#00E676] text-[11px] font-extrabold text-[#0B121E] flex items-center justify-center gap-1.5"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Share</span>
+                  </button>
+                </div>
+
+                {/* Action Row 2: Export File (.pao) */}
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadVipPaoFile()}
+                  className="w-full py-2 rounded-xl border border-[#1F2B38] bg-[#131D2E] text-[11px] font-bold text-slate-100 flex items-center justify-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#22D3EE]" />
+                  <span>Export File (.pao)</span>
+                </button>
+
                 {vipExportError && (
                   <div className="text-[11px] font-semibold text-[#FF3B30]">
                     {vipExportError}
                   </div>
                 )}
 
-                <div className="pt-1 flex justify-end gap-2">
+                <div className="flex justify-end pt-0.5">
                   <button
                     type="button"
                     onClick={() => setActiveModal(null)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-400"
+                    className="px-3 py-1 rounded-lg text-xs font-semibold text-slate-400 hover:text-slate-200"
                   >
                     Close
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyVipPayload()}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-extrabold bg-[#FFB300] text-[#0B1015]"
-                  >
-                    Copy Encrypted
                   </button>
                 </div>
               </div>
@@ -2911,9 +2921,7 @@ export function PaoVpnPhonePreview() {
                       type="button"
                       onClick={() => {
                         setDrawerOpen(false);
-                        setVipExportError(null);
-                        setVipExportStatus(null);
-                        setActiveModal('export_vip');
+                        openExportVipModal(selectedServer);
                       }}
                       className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
                     >
@@ -2996,20 +3004,6 @@ export function PaoVpnPhonePreview() {
                   type="button"
                   onClick={() => {
                     setDrawerOpen(false);
-                    setUrlDraft(updateUrl);
-                    setActiveModal('update_url');
-                  }}
-                  className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
-                >
-                  <div className="w-8 h-8 rounded-lg bg-[#00B8D4]/12 text-[#00B8D4] flex items-center justify-center">
-                    <Link2 className="w-4 h-4" />
-                  </div>
-                  <span className="text-xs font-semibold text-slate-100">Server Update URL</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerOpen(false);
                     setActiveModal('split');
                   }}
                   className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
@@ -3023,7 +3017,6 @@ export function PaoVpnPhonePreview() {
                   type="button"
                   onClick={() => {
                     setDrawerOpen(false);
-                    setUrlDraft(updateUrl);
                     setAnnouncementDraft(announcementText);
                     setActiveModal('settings');
                   }}
@@ -3038,9 +3031,8 @@ export function PaoVpnPhonePreview() {
                   type="button"
                   onClick={() => {
                     setDrawerOpen(false);
-                    setUrlDraft(updateUrl);
                     setActiveModal('update');
-                    void handleOnlineUpdate(updateUrl);
+                    void handleOnlineUpdate();
                   }}
                   className="w-full px-2 py-2 rounded-xl flex items-center gap-3 text-left hover:bg-[#131B24] transition-colors"
                 >

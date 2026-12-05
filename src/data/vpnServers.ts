@@ -55,11 +55,14 @@ export interface RemoteServerConfigPayload {
   servers: Array<{
     id?: string;
     name: string;
-    countryCode: string;
+    country?: string;
+    countryCode?: string;
     countryName?: string;
-    protocol: string;
-    host: string;
-    port: number;
+    network?: string;
+    config?: string;
+    protocol?: string;
+    host?: string;
+    port?: number;
     uuid?: string;
     username?: string;
     password?: string;
@@ -96,6 +99,8 @@ export interface RemoteServerConfigPayload {
     info?: string;
     pingMs?: number;
     isProtected?: boolean;
+    expiresAt?: string;
+    lockedDeviceId?: string;
   }>;
 }
 
@@ -251,6 +256,35 @@ export function mapRemotePayloadToServers(
   isCustom = false
 ): ServerNode[] {
   return payload.servers.flatMap<ServerNode>((item, idx) => {
+    const rawConfig = item.config?.trim();
+    if (rawConfig) {
+      const parsed = parseShareUri(rawConfig);
+      if (!parsed.ok) return [];
+      const resolvedName = item.name?.trim() || parsed.node.name;
+      const code = detectCountryCode(
+        `${item.country || ''} ${resolvedName}`,
+        parsed.node.host,
+        item.countryCode || parsed.node.countryCode
+      );
+      const subtitleText = item.network?.trim() || item.info?.trim() || parsed.node.subtitle;
+      return [
+        {
+          ...parsed.node,
+          id: item.id || `${isCustom ? 'custom' : parsed.node.protocolKey}-${code || 'un'}-${Date.now()}-${idx}`,
+          name: resolvedName,
+          countryCode: code,
+          countryName: item.countryName || (code || 'UN').toUpperCase(),
+          subtitle: subtitleText,
+          info: subtitleText,
+          pingMs: item.pingMs ?? parsed.node.pingMs,
+          isProtected: item.isProtected ?? parsed.node.isProtected,
+          isCustom,
+          expiresAt: item.expiresAt?.trim() || parsed.node.expiresAt,
+          lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || parsed.node.lockedDeviceId,
+        },
+      ];
+    }
+
     const key = normalizeProtocolKey(item.protocol);
     if (!key) return [];
     const meta = PROTOCOL_META[key];
@@ -295,17 +329,21 @@ export function mapRemotePayloadToServers(
           info: subtitleText,
           isProtected: item.isProtected ?? false,
           isCustom,
+          expiresAt: item.expiresAt?.trim() || undefined,
+          lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
         },
       ];
     }
 
-    if (!item.host || !item.host.trim() || item.port < 1 || item.port > 65535) {
+    const host = (item.host || '').trim();
+    const port = Number(item.port);
+    if (!host || port < 1 || port > 65535) {
       return [];
     }
 
-    const validPort = Math.min(65535, Math.max(1, Number(item.port) || 443));
-    const resolvedName = item.name || `${meta.badgeLabel} ${item.host}`;
-    const code = detectCountryCode(resolvedName, item.host, item.countryCode);
+    const validPort = Math.min(65535, Math.max(1, port || 443));
+    const resolvedName = item.name || `${meta.badgeLabel} ${host}`;
+    const code = detectCountryCode(resolvedName, host, item.countryCode);
     const subtitleText =
       item.info ||
       (key === 'ssh' && item.proxyHost
@@ -323,7 +361,7 @@ export function mapRemotePayloadToServers(
         port: validPort,
         subtitle: subtitleText,
         pingMs: item.pingMs ?? 0,
-        host: item.host.trim(),
+        host,
         uuid: item.uuid?.trim(),
         username: item.username?.trim(),
         password: item.password,
@@ -348,6 +386,8 @@ export function mapRemotePayloadToServers(
         info: subtitleText,
         isProtected: item.isProtected ?? false,
         isCustom,
+        expiresAt: item.expiresAt?.trim() || undefined,
+        lockedDeviceId: item.lockedDeviceId?.trim().toUpperCase() || undefined,
       },
     ];
   });
@@ -509,6 +549,143 @@ export async function exportVipConfig(
   return `${PAOVIP_PREFIX}${btoa(bin)}`;
 }
 
+export function exportStandardShareUri(node: ServerNode): string {
+  const enc = (v: string) => encodeURIComponent(v);
+  switch (node.protocolKey) {
+    case 'vless': {
+      const p = new URLSearchParams();
+      p.set('encryption', node.encryption || 'none');
+      p.set('security', node.security || 'none');
+      p.set('type', node.transport || 'tcp');
+      if (node.wsHost) p.set('host', node.wsHost);
+      if (node.sni) p.set('sni', node.sni);
+      if (node.path) p.set('path', node.path);
+      if (node.fingerprint) p.set('fp', node.fingerprint);
+      if (node.publicKey) p.set('pbk', node.publicKey);
+      if (node.shortId) p.set('sid', node.shortId);
+      if (node.flow) p.set('flow', node.flow);
+      if (node.alpn) p.set('alpn', node.alpn);
+      if (node.allowInsecure) p.set('allowInsecure', '1');
+      return `vless://${enc(node.uuid || '')}@${node.host}:${node.port}?${p.toString()}#${enc(node.name)}`;
+    }
+    case 'vmess': {
+      const obj: Record<string, string> = {
+        v: '2',
+        ps: node.name,
+        add: node.host,
+        port: String(node.port),
+        id: node.uuid || '',
+        aid: String(node.alterId ?? 0),
+        scy: node.vmessSecurity || 'auto',
+        net: node.transport || 'tcp',
+        type: 'none',
+        host: node.wsHost || '',
+        path: node.path || '',
+        tls: node.security === 'tls' ? 'tls' : '',
+      };
+      if (node.sni) obj.sni = node.sni;
+      if (node.fingerprint) obj.fp = node.fingerprint;
+      if (node.alpn) obj.alpn = node.alpn;
+      if (node.allowInsecure) obj.allowInsecure = '1';
+      const bytes = new TextEncoder().encode(JSON.stringify(obj));
+      let bin = '';
+      bytes.forEach((b) => {
+        bin += String.fromCharCode(b);
+      });
+      return `vmess://${btoa(bin)}`;
+    }
+    case 'shadowsocks': {
+      const method = node.cipher || 'aes-256-gcm';
+      const rawPass = node.password || '';
+      const cred =
+        rawPass.includes(':') && rawPass.startsWith(`${method}:`)
+          ? rawPass
+          : `${method}:${rawPass.includes(':') ? rawPass.split(':').slice(1).join(':') : rawPass}`;
+      return `ss://${encodeBase64UrlUtf8(cred)}@${node.host}:${node.port}#${enc(node.name)}`;
+    }
+    case 'ssh': {
+      const user = enc(node.username || 'root');
+      const pass = enc(node.password || '');
+      const p = new URLSearchParams();
+      if (node.proxyHost) p.set('proxy', `${node.proxyHost}:${node.proxyPort || node.port}`);
+      if (node.sni) p.set('sni', node.sni);
+      if (node.security) p.set('security', node.security);
+      if (node.transport) p.set('type', node.transport);
+      if (node.payload) p.set('payload', node.payload);
+      const q = p.toString();
+      return `ssh://${user}:${pass}@${node.host}:${node.port}${q ? `?${q}` : ''}#${enc(node.name)}`;
+    }
+    case 'slowdns': {
+      const ns = node.nameserver || node.host;
+      const resolver = node.dnsResolver || '1.1.1.1:53';
+      const mode = node.dnsMode || 'udp';
+      const p = new URLSearchParams();
+      p.set('dns', resolver);
+      p.set('mode', mode);
+      if (node.publicKey) p.set('pubkey', node.publicKey);
+      if (node.username) p.set('user', node.username);
+      if (node.password) p.set('pass', node.password);
+      return `slowdns://${enc(ns)}?${p.toString()}#${enc(node.name)}`;
+    }
+  }
+}
+
+export async function exportConfigForDialog(
+  node: ServerNode,
+  locked: boolean,
+  targetDeviceId?: string,
+  expiresAt?: string
+): Promise<string> {
+  const cleanDevice = targetDeviceId?.trim().toUpperCase() || undefined;
+  const cleanExpiry = expiresAt?.trim() || undefined;
+  if (locked) {
+    return exportVipConfig([node], cleanDevice, cleanExpiry);
+  }
+  if (!cleanDevice && !cleanExpiry) {
+    return exportStandardShareUri(node);
+  }
+  const code = detectCountryCode(node.name, node.host, node.countryCode);
+  const item: RemoteServerConfigPayload['servers'][number] = {
+    id: node.id,
+    name: node.name,
+    countryCode: code,
+    countryName: (code || 'UN').toUpperCase(),
+    protocol: node.protocolKey,
+    host: node.host,
+    port: node.port,
+    ...(node.uuid ? { uuid: node.uuid } : {}),
+    ...(node.username ? { username: node.username } : {}),
+    ...(node.password ? { password: node.password } : {}),
+    ...(node.proxyHost ? { proxyHost: node.proxyHost } : {}),
+    ...(node.proxyPort ? { proxyPort: node.proxyPort } : {}),
+    ...(node.payload ? { payload: node.payload } : {}),
+    ...(node.dnsResolver ? { dnsResolver: node.dnsResolver } : {}),
+    ...(node.dnsMode ? { dnsMode: node.dnsMode } : {}),
+    ...(node.nameserver ? { nameserver: node.nameserver } : {}),
+    ...(node.sni ? { sni: node.sni } : {}),
+    ...(node.wsHost ? { wsHost: node.wsHost } : {}),
+    ...(node.path ? { path: node.path } : {}),
+    ...(node.publicKey ? { publicKey: node.publicKey } : {}),
+    ...(node.transport ? { transport: node.transport } : {}),
+    ...(node.security ? { security: node.security } : {}),
+    ...(node.flow ? { flow: node.flow } : {}),
+    ...(node.fingerprint ? { fingerprint: node.fingerprint } : {}),
+    ...(node.shortId ? { shortId: node.shortId } : {}),
+    ...(node.alpn ? { alpn: node.alpn } : {}),
+    ...(node.alterId ? { alterId: node.alterId } : {}),
+    ...(node.vmessSecurity ? { vmessSecurity: node.vmessSecurity } : {}),
+    ...(node.encryption ? { encryption: node.encryption } : {}),
+    ...(node.cipher ? { cipher: node.cipher } : {}),
+    ...(node.allowInsecure ? { allowInsecure: node.allowInsecure } : {}),
+    info: node.subtitle,
+    pingMs: node.pingMs,
+    isProtected: false,
+    ...(cleanExpiry ? { expiresAt: cleanExpiry } : {}),
+    ...(cleanDevice ? { lockedDeviceId: cleanDevice } : {}),
+  };
+  return JSON.stringify(item, null, 2);
+}
+
 export async function importVipConfig(
   rawContent: string,
   currentDeviceId: string
@@ -603,7 +780,7 @@ export async function importVipConfig(
   return {
     ok: true,
     result: {
-      servers: fallback.nodes.map((n) => ({ ...n, isProtected: true, isCustom: true })),
+      servers: fallback.nodes.map((n) => ({ ...n, isCustom: true })),
     },
   };
 }

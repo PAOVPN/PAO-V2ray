@@ -1,6 +1,7 @@
 package com.pao.v2raynet
 
 import android.app.Activity
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
@@ -57,9 +58,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -94,6 +97,8 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -248,7 +253,6 @@ fun PaoV2RayApp() {
             initialBundle.updatedAt.ifBlank { repository.getLastSyncedLabel() }
         )
     }
-    var serverUpdateUrl by remember { mutableStateOf(repository.getServerUpdateUrl()) }
 
     var isUpdatingServers by remember { mutableStateOf(false) }
     var updateStatusMessage by remember { mutableStateOf<String?>(null) }
@@ -265,13 +269,13 @@ fun PaoV2RayApp() {
     var showCustomServerDialog by remember { mutableStateOf(false) }
     var customDialogInitialTab by remember { mutableStateOf(0) } // 0 = Link/File, 1 = Manual Config
     var editingCustomServer by remember { mutableStateOf<ServerNode?>(null) }
-    var showServerUpdateUrlDialog by remember { mutableStateOf(false) }
     var showSplitTunnelDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showAdminUnlockDialog by remember { mutableStateOf(false) }
     var showImportVipDialog by remember { mutableStateOf(false) }
     var showExportVipDialog by remember { mutableStateOf(false) }
+    var exportTargetServer by remember { mutableStateOf<ServerNode?>(null) }
     var showDeveloperLogsDialog by remember { mutableStateOf(false) }
     var adminTapCount by remember { mutableStateOf(0) }
     var lastAdminTapMs by remember { mutableStateOf(0L) }
@@ -327,21 +331,6 @@ fun PaoV2RayApp() {
         }.onFailure {
             Toast.makeText(context, "No browser app found to open link", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    fun copyGitHubUpdateJsonToClipboard() {
-        val json = ServerRepository.exportGitHubUpdateJson(
-            servers = servers,
-            announcement = announcementText,
-            version = announcementVersion
-        )
-        clipboard.setText(AnnotatedString(json))
-        Toast.makeText(
-            context,
-            "Copied GitHub servers.json (${servers.size} server(s))",
-            Toast.LENGTH_SHORT
-        ).show()
-        VpnRuntimeState.appendLog("OK", "Exported GitHub servers.json (${servers.size} servers)")
     }
 
     fun startVpnService() {
@@ -404,8 +393,9 @@ fun PaoV2RayApp() {
         }
     }
 
-    fun performOnlineServerUpdate(urlToFetch: String = serverUpdateUrl, silentOnFailure: Boolean = false) {
+    fun performOnlineServerUpdate(silentOnFailure: Boolean = false) {
         if (isUpdatingServers) return
+        val urlToFetch = ServerRepository.DEFAULT_GITHUB_RAW_URL
         scope.launch {
             isUpdatingServers = true
             updateStatusMessage = "Fetching GitHub server list..."
@@ -413,8 +403,6 @@ fun PaoV2RayApp() {
 
             val result = repository.fetchOnlineServers(urlToFetch)
             result.onSuccess { bundle ->
-                repository.setServerUpdateUrl(urlToFetch)
-                serverUpdateUrl = repository.getServerUpdateUrl()
                 servers = bundle.servers
                 announcementVersion = bundle.version.ifBlank { ServerRepository.DEFAULT_VERSION }
                 announcementText = bundle.announcement
@@ -495,6 +483,7 @@ fun PaoV2RayApp() {
                 },
                 onExportVip = {
                     scope.launch { drawerState.close() }
+                    exportTargetServer = selectedServer ?: servers.firstOrNull()
                     showExportVipDialog = true
                 },
                 onCopyDeviceId = {
@@ -516,10 +505,6 @@ fun PaoV2RayApp() {
                 onSplitTunneling = {
                     scope.launch { drawerState.close() }
                     showSplitTunnelDialog = true
-                },
-                onServerUpdateUrl = {
-                    scope.launch { drawerState.close() }
-                    showServerUpdateUrlDialog = true
                 },
                 onCheckUpdates = {
                     scope.launch { drawerState.close() }
@@ -589,12 +574,9 @@ fun PaoV2RayApp() {
                         customDialogInitialTab = 0
                         showCustomServerDialog = true
                     },
-                    onCopyGitHubJson = { copyGitHubUpdateJsonToClipboard() },
-                    onExportLockedNode = { node ->
-                        val lockedUri = ServerRepository.exportLockedConfig(node)
-                        clipboard.setText(AnnotatedString(lockedUri))
-                        Toast.makeText(context, "Copied paolock:// for ${node.name}", Toast.LENGTH_SHORT).show()
-                        VpnRuntimeState.appendLog("OK", "Copied locked paolock:// config for ${node.name}")
+                    onExportServer = { node ->
+                        exportTargetServer = node
+                        showExportVipDialog = true
                     },
                     onEditServer = { node ->
                         editingCustomServer = node
@@ -721,11 +703,10 @@ fun PaoV2RayApp() {
         )
     }
 
-    if (showExportVipDialog && isAdminMode) {
+    if (showExportVipDialog) {
         ExportVipConfigDialog(
             servers = servers,
-            selectedServer = selectedServer,
-            currentDeviceId = deviceId,
+            targetServer = exportTargetServer ?: selectedServer ?: servers.firstOrNull(),
             onDismiss = { showExportVipDialog = false }
         )
     }
@@ -738,23 +719,6 @@ fun PaoV2RayApp() {
         )
     }
 
-    if (showServerUpdateUrlDialog) {
-        OnlineUpdateDialog(
-            title = "Server Update URL",
-            currentUrl = serverUpdateUrl,
-            isUpdating = isUpdatingServers,
-            statusMessage = updateStatusMessage,
-            nodeCount = servers.size,
-            onSaveUrlOnly = { newUrl ->
-                repository.setServerUpdateUrl(newUrl)
-                serverUpdateUrl = repository.getServerUpdateUrl()
-                VpnRuntimeState.appendLog("INFO", "Saved Server Update URL")
-            },
-            onFetchNow = { customUrl -> performOnlineServerUpdate(customUrl) },
-            onDismiss = { showServerUpdateUrlDialog = false }
-        )
-    }
-
     if (showSplitTunnelDialog) {
         SplitTunnelingDialog(onDismiss = { showSplitTunnelDialog = false })
     }
@@ -762,24 +726,18 @@ fun PaoV2RayApp() {
     if (showSettingsDialog) {
         SettingsDialog(
             isAdminMode = isAdminMode,
-            updateUrl = serverUpdateUrl,
             announcementText = announcementText,
             isUpdating = isUpdatingServers,
             updateStatusMessage = updateStatusMessage,
             bypassLan = bypassLan,
             muxEnabled = muxEnabled,
             wakeLockEnabled = wakeLockEnabled,
-            onUpdateUrlSave = { newUrl ->
-                repository.setServerUpdateUrl(newUrl)
-                serverUpdateUrl = repository.getServerUpdateUrl()
-                VpnRuntimeState.appendLog("INFO", "Saved Server Update URL")
-            },
             onAnnouncementSave = { nextAnnouncement ->
                 if (nextAnnouncement.isNotBlank()) {
                     announcementText = nextAnnouncement.trim()
                 }
             },
-            onUpdateNow = { customUrl -> performOnlineServerUpdate(customUrl) },
+            onUpdateNow = { performOnlineServerUpdate() },
             onBypassLanChange = { bypassLan = it },
             onMuxChange = { muxEnabled = it },
             onWakeLockChange = { wakeLockEnabled = it },
@@ -790,15 +748,10 @@ fun PaoV2RayApp() {
     if (showUpdateDialog) {
         OnlineUpdateDialog(
             title = "Online Server Update",
-            currentUrl = serverUpdateUrl,
             isUpdating = isUpdatingServers,
             statusMessage = updateStatusMessage,
             nodeCount = servers.size,
-            onSaveUrlOnly = { newUrl ->
-                repository.setServerUpdateUrl(newUrl)
-                serverUpdateUrl = repository.getServerUpdateUrl()
-            },
-            onFetchNow = { customUrl -> performOnlineServerUpdate(customUrl) },
+            onFetchNow = { performOnlineServerUpdate() },
             onDismiss = { showUpdateDialog = false }
         )
     }
@@ -818,7 +771,6 @@ fun PaoNavigationDrawerSheet(
     onLockAdminMode: () -> Unit,
     onSettings: () -> Unit,
     onSplitTunneling: () -> Unit,
-    onServerUpdateUrl: () -> Unit,
     onCheckUpdates: () -> Unit,
     onOpenTelegram: () -> Unit,
     onOpenFacebook: () -> Unit
@@ -960,12 +912,6 @@ fun PaoNavigationDrawerSheet(
                 Spacer(modifier = Modifier.height(10.dp))
                 DrawerSectionLabel("APP & UPDATES")
 
-                DrawerActionRow(
-                    icon = Icons.Rounded.Link,
-                    title = "Server Update URL",
-                    iconTint = CyanBadge,
-                    onClick = onServerUpdateUrl
-                )
                 DrawerActionRow(
                     icon = Icons.Rounded.Tune,
                     title = "Split Tunneling",
@@ -1339,8 +1285,7 @@ fun ServerNodeSelectorSection(
     isExpanded: Boolean,
     onToggleExpand: () -> Unit,
     onAddServer: () -> Unit,
-    onCopyGitHubJson: () -> Unit,
-    onExportLockedNode: (ServerNode) -> Unit,
+    onExportServer: (ServerNode) -> Unit,
     onEditServer: (ServerNode) -> Unit,
     onDeleteServer: (ServerNode) -> Unit,
     onSelectServer: (ServerNode) -> Unit
@@ -1491,6 +1436,20 @@ fun ServerNodeSelectorSection(
                         tint = signalColor,
                         modifier = Modifier.size(16.dp)
                     )
+                    if (isAdminMode || !selectedServer.isProtected) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        IconButton(
+                            onClick = { onExportServer(selectedServer) },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "Share Config",
+                                tint = Color(0xFF22D3EE),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(6.dp))
@@ -1536,73 +1495,35 @@ fun ServerNodeSelectorSection(
                 ) {
                     // Admin Server Manager Controls (Visible only in Admin Mode)
                     if (isAdminMode) {
-                        Row(
+                        Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onAddServer),
+                            shape = RoundedCornerShape(10.dp),
+                            color = AdminGold.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.5f))
                         ) {
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable(onClick = onAddServer),
-                                shape = RoundedCornerShape(10.dp),
-                                color = AdminGold.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.5f))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = "Add Server",
-                                        tint = AdminGold,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Add / Import",
-                                        color = AdminGold,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1.3f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable(onClick = onCopyGitHubJson),
-                                shape = RoundedCornerShape(10.dp),
-                                color = AdminGold.copy(alpha = 0.18f),
-                                border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.7f))
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Code,
-                                        contentDescription = "Copy GitHub Update JSON",
-                                        tint = AdminGold,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Copy GitHub Update JSON",
-                                        color = AdminGold,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "Add Server",
+                                    tint = AdminGold,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Add / Import",
+                                    color = AdminGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
@@ -1757,13 +1678,13 @@ fun ServerNodeSelectorSection(
                                                 Spacer(modifier = Modifier.height(4.dp))
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     IconButton(
-                                                        onClick = { onExportLockedNode(node) },
+                                                        onClick = { onExportServer(node) },
                                                         modifier = Modifier.size(24.dp)
                                                     ) {
                                                         Icon(
-                                                            imageVector = Icons.Rounded.Lock,
-                                                            contentDescription = "Export Locked",
-                                                            tint = LockBlue,
+                                                            imageVector = Icons.Default.Share,
+                                                            contentDescription = "Export VIP Config",
+                                                            tint = Color(0xFF22D3EE),
                                                             modifier = Modifier.size(13.dp)
                                                         )
                                                     }
@@ -1792,14 +1713,34 @@ fun ServerNodeSelectorSection(
                                                         }
                                                     }
                                                 }
-                                            } else if (isSelected) {
-                                                Spacer(modifier = Modifier.height(3.dp))
-                                                Icon(
-                                                    imageVector = Icons.Rounded.CheckCircle,
-                                                    contentDescription = "Selected",
-                                                    tint = NeonGreen,
-                                                    modifier = Modifier.size(14.dp)
-                                                )
+                                            } else if (!node.isProtected || isSelected) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    if (!node.isProtected) {
+                                                        IconButton(
+                                                            onClick = { onExportServer(node) },
+                                                            modifier = Modifier.size(24.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Share,
+                                                                contentDescription = "Share Config",
+                                                                tint = Color(0xFF22D3EE),
+                                                                modifier = Modifier.size(13.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (isSelected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = "Selected",
+                                                            tint = NeonGreen,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2113,17 +2054,12 @@ private fun FilterChipButton(
 @Composable
 fun OnlineUpdateDialog(
     title: String = "Online Server Update",
-    currentUrl: String,
     isUpdating: Boolean,
     statusMessage: String?,
     nodeCount: Int,
-    onSaveUrlOnly: (String) -> Unit,
-    onFetchNow: (String) -> Unit,
+    onFetchNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
-    var urlInput by remember(currentUrl) { mutableStateOf(currentUrl) }
-
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CardSurface,
@@ -2133,53 +2069,9 @@ fun OnlineUpdateDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Paste or edit your JSON, Base64, or URI subscription URL. Custom imported servers stay preserved on update.",
+                    text = "Syncs all servers from the official PAO V2Ray NET GitHub feed while preserving your custom imported configs.",
                     fontSize = 12.sp
                 )
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    label = { Text("Subscription / Raw JSON URL", color = TextSecondary, fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonGreen,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val clip = clipboard.getText()?.text?.trim()
-                            if (!clip.isNullOrBlank()) {
-                                urlInput = clip
-                            }
-                        },
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = null,
-                            tint = CyanBadge,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Paste URL", color = TextPrimary, fontSize = 11.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { urlInput = ServerRepository.DEFAULT_GITHUB_RAW_URL },
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Reset Default", color = TextSecondary, fontSize = 11.sp)
-                    }
-                }
                 if (isUpdating) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2190,7 +2082,7 @@ fun OnlineUpdateDialog(
                             color = NeonGreen,
                             strokeWidth = 2.dp
                         )
-                        Text("Downloading & parsing subscription...", color = NeonGreen, fontSize = 12.sp)
+                        Text("Downloading & parsing server list...", color = NeonGreen, fontSize = 12.sp)
                     }
                 } else {
                     Text(
@@ -2203,26 +2095,12 @@ fun OnlineUpdateDialog(
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(
-                    onClick = {
-                        onSaveUrlOnly(urlInput)
-                        onDismiss()
-                    },
-                    enabled = !isUpdating
-                ) {
-                    Text("Save URL", color = CyanBadge, fontWeight = FontWeight.Bold)
-                }
-                Button(
-                    onClick = {
-                        onSaveUrlOnly(urlInput)
-                        onFetchNow(urlInput)
-                    },
-                    enabled = !isUpdating,
-                    colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
-                ) {
-                    Text("Update Now", fontWeight = FontWeight.Bold)
-                }
+            Button(
+                onClick = onFetchNow,
+                enabled = !isUpdating,
+                colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDeep)
+            ) {
+                Text("Update Now", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -3517,23 +3395,19 @@ fun SplitTunnelingDialog(onDismiss: () -> Unit) {
 @Composable
 fun SettingsDialog(
     isAdminMode: Boolean,
-    updateUrl: String,
     announcementText: String,
     isUpdating: Boolean,
     updateStatusMessage: String?,
     bypassLan: Boolean,
     muxEnabled: Boolean,
     wakeLockEnabled: Boolean,
-    onUpdateUrlSave: (String) -> Unit,
     onAnnouncementSave: (String) -> Unit,
-    onUpdateNow: (String) -> Unit,
+    onUpdateNow: () -> Unit,
     onBypassLanChange: (Boolean) -> Unit,
     onMuxChange: (Boolean) -> Unit,
     onWakeLockChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
-    var urlDraft by remember(updateUrl) { mutableStateOf(updateUrl) }
     var announcementDraft by remember(announcementText) { mutableStateOf(announcementText) }
 
     AlertDialog(
@@ -3547,19 +3421,6 @@ fun SettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it },
-                    label = { Text("Server Update URL (GitHub Raw)", color = TextSecondary, fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonGreen,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
                 if (isAdminMode) {
                     OutlinedTextField(
                         value = announcementDraft,
@@ -3575,38 +3436,20 @@ fun SettingsDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Button(
+                    onClick = {
+                        if (isAdminMode) onAnnouncementSave(announcementDraft)
+                        onUpdateNow()
+                    },
+                    enabled = !isUpdating,
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanBadge, contentColor = BgDeep),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            val clip = clipboard.getText()?.text?.trim()
-                            if (!clip.isNullOrBlank()) {
-                                urlDraft = clip
-                            }
-                        },
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Paste URL", color = TextPrimary, fontSize = 11.sp)
-                    }
-                    Button(
-                        onClick = {
-                            onUpdateUrlSave(urlDraft)
-                            if (isAdminMode) onAnnouncementSave(announcementDraft)
-                            onUpdateNow(urlDraft)
-                        },
-                        enabled = !isUpdating,
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanBadge, contentColor = BgDeep),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = if (isUpdating) "Updating..." else "Update Now",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Text(
+                        text = if (isUpdating) "Syncing..." else "Sync Servers Now",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 if (!updateStatusMessage.isNullOrBlank()) {
                     Text(
@@ -3624,7 +3467,6 @@ fun SettingsDialog(
         },
         confirmButton = {
             TextButton(onClick = {
-                onUpdateUrlSave(urlDraft)
                 if (isAdminMode) onAnnouncementSave(announcementDraft)
                 onDismiss()
             }) {
@@ -3917,18 +3759,22 @@ fun ImportVipConfigDialog(
 @Composable
 fun ExportVipConfigDialog(
     servers: List<ServerNode>,
-    selectedServer: ServerNode?,
-    currentDeviceId: String,
+    targetServer: ServerNode?,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var exportAll by remember { mutableStateOf(false) }
-    var targetDeviceId by remember { mutableStateOf("") }
-    var expiresAt by remember { mutableStateOf("") }
-    var adminNote by remember { mutableStateOf("") }
+    val nodeToExport = targetServer ?: servers.firstOrNull()
+
+    val dialogBg = Color(0xFF0B121E)
+    val cardBg = Color(0xFF131D2E)
+    val shareCyan = Color(0xFF22D3EE)
+
+    var isLockedConfig by remember(nodeToExport?.id) { mutableStateOf(false) }
+    var expiryMode by remember(nodeToExport?.id) { mutableStateOf("never") }
+    var expiresAt by remember(nodeToExport?.id) { mutableStateOf("") }
+    var hardwareId by remember(nodeToExport?.id) { mutableStateOf("") }
     var pendingPayload by remember { mutableStateOf<String?>(null) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     fun computeFutureDate(days: Int): String {
@@ -3937,21 +3783,45 @@ fun ExportVipConfigDialog(
         return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
     }
 
-    fun buildEncryptedPayload(): String? {
-        val nodesToExport = if (exportAll) servers else listOfNotNull(selectedServer ?: servers.firstOrNull())
-        if (nodesToExport.isEmpty()) {
-            errorMsg = "No servers available to export"
+    fun openAndroidDatePicker() {
+        val cal = Calendar.getInstance()
+        if (expiresAt.isNotBlank()) {
+            runCatching {
+                val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(expiresAt)
+                if (parsed != null) cal.time = parsed
+            }
+        }
+        DatePickerDialog(
+            context,
+            { _, year, month, dayOfMonth ->
+                val pickedCal = Calendar.getInstance().apply {
+                    set(year, month, dayOfMonth)
+                }
+                expiresAt = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(pickedCal.time)
+                expiryMode = "custom"
+                errorMsg = null
+            },
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH),
+            cal.get(Calendar.DAY_OF_MONTH)
+        ).show()
+    }
+
+    fun buildExportPayload(): String? {
+        val target = nodeToExport
+        if (target == null) {
+            errorMsg = "No server selected to export"
             return null
         }
         return runCatching {
-            ServerRepository.exportVipConfig(
-                nodes = nodesToExport,
-                targetDeviceId = targetDeviceId.trim().ifBlank { null },
-                expiresAt = expiresAt.trim().ifBlank { null },
-                adminNote = adminNote.trim().ifBlank { null }
+            ServerRepository.exportConfigForDialog(
+                node = target,
+                locked = isLockedConfig,
+                targetDeviceId = hardwareId.trim().ifBlank { null },
+                expiresAt = expiresAt.trim().ifBlank { null }
             )
         }.onFailure { err ->
-            errorMsg = err.localizedMessage ?: "Failed to encrypt VIP config"
+            errorMsg = err.localizedMessage ?: "Failed to export VIP config"
         }.getOrNull()
     }
 
@@ -3965,168 +3835,395 @@ fun ExportVipConfigDialog(
                     os.write(payload.toByteArray(Charsets.UTF_8))
                 }
             }.onSuccess {
-                statusMessage = "Saved AES-256-GCM VIP Config file"
                 errorMsg = null
-                Toast.makeText(context, "VIP Config file saved", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Saved .pao VIP config file", Toast.LENGTH_SHORT).show()
+                VpnRuntimeState.appendLog("OK", "Exported ${nodeToExport?.name ?: "server"} to .pao file")
             }.onFailure {
-                errorMsg = "Could not write VIP Config file"
+                errorMsg = "Could not write .pao config file"
             }
         }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = DrawerBg,
+        containerColor = dialogBg,
         titleContentColor = TextPrimary,
         textContentColor = TextSecondary,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Rounded.UploadFile,
+                    imageVector = Icons.Default.Share,
                     contentDescription = null,
-                    tint = AdminGold,
+                    tint = shareCyan,
                     modifier = Modifier.size(20.dp)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Export Encrypted VIP Config", fontWeight = FontWeight.ExtraBold)
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Export VIP Config",
+                    color = TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
             }
         },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = "Scope",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChipButton(
-                        label = "Active Node",
-                        selected = !exportAll,
-                        onClick = { exportAll = false }
+                // Selected Server Info Card
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (nodeToExport != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CountryFlagBadge(
+                                serverName = nodeToExport.name,
+                                serverHost = nodeToExport.host,
+                                explicitCode = nodeToExport.countryCode,
+                                sizeDp = 38
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = nodeToExport.name,
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${nodeToExport.protocol.shortBadge} • ${if (isLockedConfig) "Locked Config" else "Standard Config"}",
+                                    color = if (isLockedConfig) NeonGreen else TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No server available. Add or sync a server first.",
+                            color = DisconnectedRed,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                // Lock Config Toggle Card
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = cardBg,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isLockedConfig) NeonGreen.copy(alpha = 0.55f) else BorderSubtle
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { isLockedConfig = !isLockedConfig }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Checkbox(
+                            checked = isLockedConfig,
+                            onCheckedChange = { isLockedConfig = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = NeonGreen,
+                                uncheckedColor = TextSecondary,
+                                checkmarkColor = dialogBg
+                            ),
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    tint = if (isLockedConfig) NeonGreen else shareCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Lock Config (ဖိုင်လော့ခ်ချမည်)",
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (isLockedConfig) {
+                                    "Exports a locked VIP config that hides server details and prevents copying."
+                                } else {
+                                    "Exports an unlocked share link or file that can be viewed and edited."
+                                },
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+
+                // Expiration Date Card
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CalendarMonth,
+                                    contentDescription = null,
+                                    tint = shareCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Expiration Date",
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(
+                                text = if (expiresAt.isBlank()) "No expiration" else expiresAt,
+                                color = if (expiresAt.isBlank()) TextSecondary else NeonGreen,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val chips = listOf(
+                                Triple("never", "Never") {
+                                    expiryMode = "never"
+                                    expiresAt = ""
+                                },
+                                Triple("7d", "7 Days") {
+                                    expiryMode = "7d"
+                                    expiresAt = computeFutureDate(7)
+                                },
+                                Triple("15d", "15 Days") {
+                                    expiryMode = "15d"
+                                    expiresAt = computeFutureDate(15)
+                                },
+                                Triple("30d", "30 Days") {
+                                    expiryMode = "30d"
+                                    expiresAt = computeFutureDate(30)
+                                },
+                                Triple("custom", "Pick Date") {
+                                    openAndroidDatePicker()
+                                }
+                            )
+                            chips.forEach { (key, label, onSelect) ->
+                                val selected = expiryMode == key
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (selected) NeonGreen else dialogBg,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) NeonGreen else BorderSubtle
+                                    ),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { onSelect() }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) dialogBg else TextSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Hardware ID Input Box
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    OutlinedTextField(
+                        value = hardwareId,
+                        onValueChange = { hardwareId = it.uppercase() },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Fingerprint,
+                                contentDescription = null,
+                                tint = shareCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                text = "Lock to Hardware ID (Optional)",
+                                color = TextMuted,
+                                fontSize = 12.sp
+                            )
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = cardBg,
+                            unfocusedContainerColor = cardBg,
+                            focusedBorderColor = shareCyan,
+                            unfocusedBorderColor = BorderSubtle,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        ),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    FilterChipButton(
-                        label = "All (${servers.size})",
-                        selected = exportAll,
-                        onClick = { exportAll = true }
+                    Text(
+                        text = "Leave blank to allow any phone to import and connect.",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     )
                 }
 
-                OutlinedTextField(
-                    value = targetDeviceId,
-                    onValueChange = { targetDeviceId = it.uppercase() },
-                    label = { Text("Target Device ID Lock (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                    placeholder = { Text("PAO-XXXX-XXXX (blank = any device)", color = TextMuted, fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AdminGold,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChipButton(
-                        label = "Any Device",
-                        selected = targetDeviceId.isBlank(),
-                        onClick = { targetDeviceId = "" }
-                    )
-                    FilterChipButton(
-                        label = "Lock My ID",
-                        selected = targetDeviceId == currentDeviceId,
-                        onClick = { targetDeviceId = currentDeviceId }
-                    )
-                }
-
-                OutlinedTextField(
-                    value = expiresAt,
-                    onValueChange = { expiresAt = it },
-                    label = { Text("Expiration Date (Optional yyyy-MM-dd)", color = TextSecondary, fontSize = 11.sp) },
-                    placeholder = { Text("2026-12-31 (blank = no expiry)", color = TextMuted, fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AdminGold,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChipButton(
-                        label = "+7d",
-                        selected = false,
-                        onClick = { expiresAt = computeFutureDate(7) }
-                    )
-                    FilterChipButton(
-                        label = "+30d",
-                        selected = false,
-                        onClick = { expiresAt = computeFutureDate(30) }
-                    )
-                    FilterChipButton(
-                        label = "Never",
-                        selected = expiresAt.isBlank(),
-                        onClick = { expiresAt = "" }
-                    )
-                }
-
-                OutlinedTextField(
-                    value = adminNote,
-                    onValueChange = { adminNote = it },
-                    label = { Text("Admin Note (Optional)", color = TextSecondary, fontSize = 11.sp) },
-                    placeholder = { Text("e.g. VIP 30 Days • @HiInternets", color = TextMuted, fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AdminGold,
-                        unfocusedBorderColor = BorderSubtle,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    ),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
+                // Action Row 1: Copy (outlined) + Share (solid #00E676)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
-                            val encrypted = buildEncryptedPayload() ?: return@OutlinedButton
-                            pendingPayload = encrypted
-                            saveFileLauncher.launch("pao_vip_config.pao")
+                            val payload = buildExportPayload() ?: return@OutlinedButton
+                            clipboard.setText(AnnotatedString(payload))
+                            errorMsg = null
+                            Toast.makeText(
+                                context,
+                                if (isLockedConfig) "Copied locked VIP config" else "Copied share config",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         },
-                        border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.7f)),
-                        modifier = Modifier.weight(1f)
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, BorderSubtle),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = cardBg,
+                            contentColor = TextPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
                     ) {
-                        Text("Save .pao", color = AdminGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Copy", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
-                    OutlinedButton(
+
+                    Button(
                         onClick = {
-                            val encrypted = buildEncryptedPayload() ?: return@OutlinedButton
-                            pendingPayload = encrypted
-                            saveFileLauncher.launch("pao_vip_config.vip")
+                            val payload = buildExportPayload() ?: return@Button
+                            errorMsg = null
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(
+                                    Intent.EXTRA_SUBJECT,
+                                    "PAO VIP Config - ${nodeToExport?.name ?: "Server"}"
+                                )
+                                putExtra(Intent.EXTRA_TEXT, payload)
+                            }
+                            runCatching {
+                                context.startActivity(
+                                    Intent.createChooser(sendIntent, "Share VIP Config")
+                                )
+                            }.onFailure {
+                                clipboard.setText(AnnotatedString(payload))
+                                Toast.makeText(
+                                    context,
+                                    "Copied to clipboard (share unavailable)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         },
-                        border = BorderStroke(1.dp, AdminGold.copy(alpha = 0.7f)),
-                        modifier = Modifier.weight(1f)
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonGreen,
+                            contentColor = dialogBg
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
                     ) {
-                        Text("Save .vip", color = AdminGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Share", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
 
-                if (!statusMessage.isNullOrBlank()) {
-                    Text(
-                        text = statusMessage!!,
-                        color = NeonGreen,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                // Action Row 2: Full-width Export File (.pao)
+                OutlinedButton(
+                    onClick = {
+                        val payload = buildExportPayload() ?: return@OutlinedButton
+                        pendingPayload = payload
+                        val baseName = (nodeToExport?.name ?: "pao_vip_config")
+                            .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                            .trim('_')
+                            .ifBlank { "pao_vip_config" }
+                        saveFileLauncher.launch("$baseName.pao")
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, BorderSubtle),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = cardBg,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = shareCyan,
+                        modifier = Modifier.size(16.dp)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Export File (.pao)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
+
                 if (!errorMsg.isNullOrBlank()) {
                     Text(
                         text = errorMsg!!,
@@ -4138,22 +4235,8 @@ fun ExportVipConfigDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    val encrypted = buildEncryptedPayload() ?: return@Button
-                    clipboard.setText(AnnotatedString(encrypted))
-                    statusMessage = "Copied AES-256-GCM VIP Config to clipboard"
-                    errorMsg = null
-                    Toast.makeText(context, "Copied encrypted VIP Config", Toast.LENGTH_SHORT).show()
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = AdminGold, contentColor = BgDeep)
-            ) {
-                Text("Copy Encrypted", fontWeight = FontWeight.ExtraBold)
-            }
-        },
-        dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Close", color = TextSecondary)
+                Text("Close", color = TextSecondary, fontWeight = FontWeight.SemiBold)
             }
         }
     )

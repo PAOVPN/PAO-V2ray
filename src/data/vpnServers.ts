@@ -251,6 +251,81 @@ export function isSupportedProtocol(value?: string): value is VpnProtocol {
   );
 }
 
+export async function mapRemotePayloadToServersAsync(
+  payload: RemoteServerConfigPayload,
+  isCustom = false,
+  currentDeviceId = ''
+): Promise<{ nodes: ServerNode[]; lastError?: string }> {
+  const nodes: ServerNode[] = [];
+  let lastError: string | undefined;
+
+  for (let idx = 0; idx < payload.servers.length; idx++) {
+    const item = payload.servers[idx];
+    const rawConfig = item.config?.trim();
+    if (rawConfig && /^paovip(1:|\/\/)/i.test(rawConfig)) {
+      const vipRes = await importVipConfig(rawConfig, currentDeviceId);
+      if (!vipRes.ok) {
+        lastError = vipRes.error;
+        continue;
+      }
+      const itemExpiry = item.expiresAt?.trim() || undefined;
+      if (itemExpiry && isDateExpired(itemExpiry)) {
+        lastError = `This VIP Config expired on ${itemExpiry}`;
+        continue;
+      }
+      const itemLockedDevice = item.lockedDeviceId?.trim().toUpperCase() || undefined;
+      if (itemLockedDevice && itemLockedDevice !== currentDeviceId.trim().toUpperCase()) {
+        lastError = `This VIP Config is locked to Device ID ${itemLockedDevice} (Your ID: ${currentDeviceId})`;
+        continue;
+      }
+      vipRes.result.servers.forEach((vipNode, vipIdx) => {
+        const resolvedName =
+          item.name?.trim() && item.name.trim() !== 'Unnamed Server'
+            ? item.name.trim()
+            : vipNode.name;
+        const code = detectCountryCode(
+          `${item.country || ''} ${resolvedName}`,
+          vipNode.host,
+          item.countryCode || vipNode.countryCode
+        );
+        const subtitleText = item.network?.trim() || item.info?.trim() || vipNode.subtitle;
+        const baseId =
+          item.id ||
+          `${isCustom ? 'custom' : vipNode.protocolKey}-${code || 'un'}-${Date.now()}-${idx}`;
+        const nodeId = vipRes.result.servers.length === 1 ? baseId : `${baseId}-${vipIdx}`;
+        nodes.push({
+          ...vipNode,
+          id: nodeId,
+          name: resolvedName,
+          countryCode: code,
+          countryName: item.countryName || (code || 'UN').toUpperCase(),
+          subtitle: subtitleText,
+          info: subtitleText,
+          pingMs: item.pingMs ?? vipNode.pingMs,
+          isProtected: true,
+          isCustom,
+          expiresAt: itemExpiry || vipNode.expiresAt,
+          lockedDeviceId: itemLockedDevice || vipNode.lockedDeviceId,
+        });
+      });
+      continue;
+    }
+
+    const mappedSingle = mapRemotePayloadToServers(
+      {
+        version: payload.version,
+        announcement: payload.announcement,
+        updatedAt: payload.updatedAt,
+        servers: [item],
+      },
+      isCustom
+    );
+    nodes.push(...mappedSingle);
+  }
+
+  return { nodes, lastError };
+}
+
 export function mapRemotePayloadToServers(
   payload: RemoteServerConfigPayload,
   isCustom = false
@@ -731,15 +806,27 @@ export async function importVipConfig(
 
       const note = envelope.adminNote?.trim() || undefined;
       const stamp = Date.now();
-      const imported = (envelope.servers || []).map((n, idx) => ({
-        ...n,
-        id: `vip-${stamp}-${idx}`,
-        isProtected: true,
-        isCustom: true,
-        expiresAt: expiry || n.expiresAt,
-        adminNote: note || n.adminNote,
-        lockedDeviceId: targetId || n.lockedDeviceId,
-      }));
+      const imported: ServerNode[] = [];
+      (envelope.servers || []).forEach((n, idx) => {
+        const protoKey = normalizeProtocolKey(n.protocolKey || n.protocol);
+        if (!protoKey) return;
+        const meta = PROTOCOL_META[protoKey];
+        const sub = n.subtitle || n.info || `${meta.protocol} • :${n.port}`;
+        imported.push({
+          ...n,
+          id: `vip-${stamp}-${idx}`,
+          protocol: meta.protocol,
+          protocolKey: protoKey,
+          badgeLabel: n.badgeLabel || meta.badgeLabel,
+          subtitle: sub,
+          info: n.info || sub,
+          isProtected: true,
+          isCustom: true,
+          expiresAt: expiry || n.expiresAt,
+          adminNote: note || n.adminNote,
+          lockedDeviceId: targetId || n.lockedDeviceId,
+        });
+      });
 
       if (!imported.length) {
         return { ok: false, error: 'VIP Config contains 0 valid servers' };
@@ -1581,6 +1668,232 @@ export function exportGitHubUpdateJson(
     }),
   };
   return JSON.stringify(payload, null, 2);
+}
+
+export async function importConfigTextAsync(
+  rawContent: string,
+  markAsCustom = true,
+  idPrefix = 'custom',
+  currentDeviceId = ''
+): Promise<{ ok: true; nodes: ServerNode[] } | { ok: false; error: string }> {
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Configuration input or file is empty' };
+  }
+
+  if (/^paovip(1:|\/\/)/i.test(trimmed) && !trimmed.includes('\n')) {
+    const vip = await importVipConfig(trimmed, currentDeviceId);
+    if (!vip.ok) return vip;
+    return {
+      ok: true,
+      nodes: vip.result.servers.map((n, idx) => ({
+        ...n,
+        id: `${idPrefix}-${Date.now()}-${idx}`,
+        isProtected: true,
+        isCustom: markAsCustom,
+      })),
+    };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        const res = await mapRemotePayloadToServersAsync(
+          {
+            version: 'v1',
+            announcement: DEFAULT_ANNOUNCEMENT,
+            updatedAt: '',
+            servers: parsed as RemoteServerConfigPayload['servers'],
+          },
+          markAsCustom,
+          currentDeviceId
+        );
+        if (res.nodes.length > 0) return { ok: true, nodes: res.nodes };
+        if (res.lastError) return { ok: false, error: res.lastError };
+      } else if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Record<string, unknown>;
+        if (Array.isArray(obj.servers)) {
+          const res = await mapRemotePayloadToServersAsync(
+            obj as unknown as RemoteServerConfigPayload,
+            markAsCustom,
+            currentDeviceId
+          );
+          if (res.nodes.length > 0) return { ok: true, nodes: res.nodes };
+          if (res.lastError) return { ok: false, error: res.lastError };
+        } else if (
+          (typeof obj.host === 'string' && obj.host.trim()) ||
+          (typeof obj.config === 'string' && obj.config.trim())
+        ) {
+          const res = await mapRemotePayloadToServersAsync(
+            {
+              version: 'v1',
+              announcement: DEFAULT_ANNOUNCEMENT,
+              updatedAt: '',
+              servers: [obj as unknown as RemoteServerConfigPayload['servers'][number]],
+            },
+            markAsCustom,
+            currentDeviceId
+          );
+          if (res.nodes.length > 0) return { ok: true, nodes: res.nodes };
+          if (res.lastError) return { ok: false, error: res.lastError };
+        }
+      }
+    } catch {
+      // Fallback to URI / Base64 parsing
+    }
+  }
+
+  let normalizedText = trimmed;
+  if (!trimmed.includes('://') && !/^paovip1:/i.test(trimmed)) {
+    try {
+      const decoded = decodeBase64Flexible(trimmed.replace(/\s+/g, ''));
+      if (decoded.includes('://') || /^paovip1:/i.test(decoded.trim())) {
+        normalizedText = decoded;
+      }
+    } catch {
+      // Leave raw text as-is
+    }
+  }
+
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
+
+  const nodes: ServerNode[] = [];
+  let lastError = '';
+  const stamp = Date.now();
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    if (/^paovip(1:|\/\/)/i.test(line)) {
+      const vipRes = await importVipConfig(line, currentDeviceId);
+      if (vipRes.ok) {
+        vipRes.result.servers.forEach((n, vipIdx) => {
+          nodes.push({
+            ...n,
+            id: `${idPrefix}-${stamp}-${idx}-${vipIdx}`,
+            isProtected: true,
+            isCustom: markAsCustom,
+          });
+        });
+      } else {
+        lastError = vipRes.error;
+      }
+    } else {
+      const res = parseShareUri(line);
+      if (res.ok) {
+        nodes.push({
+          ...res.node,
+          id: `${idPrefix}-${stamp}-${idx}`,
+          isCustom: markAsCustom,
+        });
+      } else {
+        lastError = res.error;
+      }
+    }
+  }
+
+  if (nodes.length > 0) {
+    return { ok: true, nodes };
+  }
+
+  return {
+    ok: false,
+    error:
+      lastError ||
+      'No valid vless://, vmess://, ss://, ssh://, slowdns://, paolock://, or PAOVIP1: config found',
+  };
+}
+
+export async function parseSubscriptionPayloadAsync(
+  rawBody: string,
+  currentDeviceId = ''
+): Promise<
+  | { ok: true; version: string; announcement: string; updatedAt: string; servers: ServerNode[] }
+  | { ok: false; error: string }
+> {
+  const trimmed = rawBody.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Subscription response is empty' };
+  }
+
+  if (/^paovip(1:|\/\/)/i.test(trimmed)) {
+    const vip = await importVipConfig(trimmed, currentDeviceId);
+    if (!vip.ok) return vip;
+    return {
+      ok: true,
+      version: DEFAULT_VERSION,
+      announcement: `Synced ${vip.result.servers.length} VIP server(s) from subscription`,
+      updatedAt: formatSyncTimestamp(),
+      servers: vip.result.servers.map((n) => ({ ...n, isCustom: false, isProtected: true })),
+    };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        const res = await mapRemotePayloadToServersAsync(
+          {
+            version: DEFAULT_VERSION,
+            announcement: '',
+            updatedAt: '',
+            servers: parsed as RemoteServerConfigPayload['servers'],
+          },
+          false,
+          currentDeviceId
+        );
+        if (res.nodes.length === 0) {
+          return {
+            ok: false,
+            error: res.lastError || 'Subscription JSON contains 0 supported servers',
+          };
+        }
+        return {
+          ok: true,
+          version: DEFAULT_VERSION,
+          announcement: `Synced ${res.nodes.length} servers from JSON subscription`,
+          updatedAt: formatSyncTimestamp(),
+          servers: res.nodes,
+        };
+      }
+      if (parsed && typeof parsed === 'object') {
+        const payload = parsed as RemoteServerConfigPayload;
+        if (Array.isArray(payload.servers)) {
+          const res = await mapRemotePayloadToServersAsync(payload, false, currentDeviceId);
+          if (res.nodes.length === 0) {
+            return {
+              ok: false,
+              error: res.lastError || 'Subscription returned 0 supported servers',
+            };
+          }
+          return {
+            ok: true,
+            version: payload.version?.trim() || DEFAULT_VERSION,
+            announcement:
+              payload.announcement?.trim() || `Synced ${res.nodes.length} servers from subscription`,
+            updatedAt: payload.updatedAt?.trim() || formatSyncTimestamp(),
+            servers: res.nodes,
+          };
+        }
+      }
+    } catch {
+      // Fallback to URI/Base64 parsing
+    }
+  }
+
+  const imported = await importConfigTextAsync(trimmed, false, 'sub', currentDeviceId);
+  if (!imported.ok) {
+    return { ok: false, error: imported.error };
+  }
+  return {
+    ok: true,
+    version: DEFAULT_VERSION,
+    announcement: `Synced ${imported.nodes.length} servers from subscription feed`,
+    updatedAt: formatSyncTimestamp(),
+    servers: imported.nodes,
+  };
 }
 
 export function parseSubscriptionPayload(

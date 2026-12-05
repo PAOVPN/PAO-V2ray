@@ -2239,7 +2239,10 @@ fun AddImportServerBottomSheet(
                 val content = context.contentResolver.openInputStream(uri)?.use { stream ->
                     stream.bufferedReader(Charsets.UTF_8).readText()
                 }.orEmpty()
-                val imported = ServerRepository.importConfigText(content)
+                val imported = ServerRepository.importConfigText(
+                    content,
+                    currentDeviceId = DeviceIdManager.getDeviceId(context)
+                )
                 imported.onSuccess { list ->
                     onSaveServers(list)
                 }.onFailure { err ->
@@ -2437,7 +2440,10 @@ fun AddImportServerBottomSheet(
 
                             Button(
                                 onClick = {
-                                    val imported = ServerRepository.importConfigText(linkInput)
+                                    val imported = ServerRepository.importConfigText(
+                                        linkInput,
+                                        currentDeviceId = DeviceIdManager.getDeviceId(context)
+                                    )
                                     imported.onSuccess { list ->
                                         onSaveServers(list)
                                     }.onFailure { err ->

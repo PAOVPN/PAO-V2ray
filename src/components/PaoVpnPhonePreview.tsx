@@ -51,12 +51,12 @@ import {
   formatBytes,
   formatSyncTimestamp,
   getOrCreateWebDeviceId,
-  importConfigText,
+  importConfigTextAsync,
   importVipConfig,
   isDateExpired,
   isSupportedProtocol,
   normalizeSlowDnsMode,
-  parseSubscriptionPayload,
+  parseSubscriptionPayloadAsync,
   verifyAdminPassword,
 } from '../data/vpnServers';
 import { CountryFlag } from './CountryFlag';
@@ -531,7 +531,7 @@ export function PaoVpnPhonePreview() {
         throw new Error(`HTTP ${response.status}`);
       }
       const rawText = await response.text();
-      const parsed = parseSubscriptionPayload(rawText);
+      const parsed = await parseSubscriptionPayloadAsync(rawText, deviceId);
       if (!parsed.ok) {
         throw new Error(parsed.error);
       }
@@ -708,7 +708,7 @@ export function PaoVpnPhonePreview() {
     if (!file) return;
     try {
       const text = await file.text();
-      const imported = importConfigText(text);
+      const imported = await importConfigTextAsync(text, true, 'custom', deviceId);
       if (!imported.ok) {
         setFormError(imported.error);
         return;
@@ -1686,8 +1686,8 @@ export function PaoVpnPhonePreview() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        const res = importConfigText(uriInput);
+                      onClick={async () => {
+                        const res = await importConfigTextAsync(uriInput, true, 'custom', deviceId);
                         if (!res.ok) {
                           setFormError(res.error);
                           return;

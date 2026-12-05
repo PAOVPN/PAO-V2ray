@@ -3591,6 +3591,7 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
+import com.pao.v2raynet.core.DeviceIdManager
 import com.pao.v2raynet.core.SlowDnsTunnelManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -3761,6 +3762,9 @@ class ServerRepository(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val gson = Gson()
+    private val deviceId: String by lazy {
+        DeviceIdManager.getDeviceId(context.applicationContext ?: context)
+    }
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -3950,6 +3954,20 @@ class ServerRepository(context: Context) {
     private fun parseSubscriptionPayload(rawBody: String): Result<CachedServerBundle> {
         val trimmed = rawBody.trim()
 
+        // 0. Direct PAOVIP1: / paovip:// encrypted VIP payload
+        if (trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true) ||
+            trimmed.startsWith(PAOVIP_URI_PREFIX, ignoreCase = true)
+        ) {
+            return importVipConfig(trimmed, deviceId).map { vip ->
+                CachedServerBundle(
+                    version = DEFAULT_VERSION,
+                    announcement = "Synced \${vip.servers.size} VIP server(s) from subscription",
+                    servers = vip.servers.map { it.copy(isCustom = false, isProtected = true) },
+                    updatedAt = ""
+                )
+            }
+        }
+
         // 1. JSON format (RemoteServerResponse object or JSON array)
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             try {
@@ -3958,13 +3976,20 @@ class ServerRepository(context: Context) {
                     val obj = element.asJsonObject
                     if (obj.has("servers") && obj.get("servers").isJsonArray) {
                         val resp = gson.fromJson(obj, RemoteServerResponse::class.java)
+                        var lastVipError: Throwable? = null
                         val mapped = resp?.servers.orEmpty()
-                            .mapIndexedNotNull { idx, item ->
-                                item.toServerNode(
+                            .flatMapIndexed { idx, item ->
+                                val res = item.toServerNodes(
                                     fallbackId = "sub-$idx",
-                                    isCustom = false
+                                    isCustom = false,
+                                    currentDeviceId = deviceId
                                 )
+                                res.onFailure { lastVipError = it }
+                                res.getOrDefault(emptyList())
                             }
+                        if (mapped.isEmpty() && lastVipError != null) {
+                            return Result.failure(lastVipError!!)
+                        }
                         return Result.success(
                             CachedServerBundle(
                                 version = resp?.version?.ifBlank { "SYNC" } ?: "SYNC",
@@ -3979,13 +4004,20 @@ class ServerRepository(context: Context) {
                 } else if (element.isJsonArray) {
                     val type = object : TypeToken<List<RemoteServerItem>>() {}.type
                     val items: List<RemoteServerItem>? = gson.fromJson(element, type)
+                    var lastVipError: Throwable? = null
                     val mapped = items.orEmpty()
-                        .mapIndexedNotNull { idx, item ->
-                            item.toServerNode(
+                        .flatMapIndexed { idx, item ->
+                            val res = item.toServerNodes(
                                 fallbackId = "sub-$idx",
-                                isCustom = false
+                                isCustom = false,
+                                currentDeviceId = deviceId
                             )
+                            res.onFailure { lastVipError = it }
+                            res.getOrDefault(emptyList())
                         }
+                    if (mapped.isEmpty() && lastVipError != null) {
+                        return Result.failure(lastVipError!!)
+                    }
                     return Result.success(
                         CachedServerBundle(
                             version = "SYNC",
@@ -4000,7 +4032,12 @@ class ServerRepository(context: Context) {
         }
 
         // 2. Plain URI list or Base64-encoded subscription text
-        val imported = importConfigText(trimmed, markAsCustom = false, idPrefix = "sub")
+        val imported = importConfigText(
+            trimmed,
+            markAsCustom = false,
+            idPrefix = "sub",
+            currentDeviceId = deviceId
+        )
         return imported.map { nodes ->
             CachedServerBundle(
                 version = "SUB",
@@ -4161,10 +4198,66 @@ class ServerRepository(context: Context) {
             }
         }
 
-        private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
+        private fun RemoteServerItem.toServerNodes(
+            fallbackId: String,
+            isCustom: Boolean,
+            currentDeviceId: String = ""
+        ): Result<List<ServerNode>> {
             val rawConfig = config?.trim()?.takeIf { it.isNotBlank() }
             if (rawConfig != null) {
-                val parsed = parseShareUri(rawConfig).getOrNull() ?: return null
+                if (rawConfig.startsWith(PAOVIP_PREFIX, ignoreCase = true) ||
+                    rawConfig.startsWith(PAOVIP_URI_PREFIX, ignoreCase = true)
+                ) {
+                    val vipResult = importVipConfig(rawConfig, currentDeviceId)
+                    return vipResult.mapCatching { imported ->
+                        val baseId = id?.takeIf { it.isNotBlank() } ?: fallbackId
+                        val itemExpiry = expiresAt?.trim()?.takeIf { it.isNotBlank() }
+                        if (itemExpiry != null && isDateExpired(itemExpiry)) {
+                            throw IllegalStateException("This VIP Config expired on $itemExpiry")
+                        }
+                        val itemLockedDevice = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                        if (itemLockedDevice != null &&
+                            !itemLockedDevice.equals(currentDeviceId.trim(), ignoreCase = true)
+                        ) {
+                            throw IllegalStateException(
+                                "This VIP Config is locked to Device ID $itemLockedDevice (Your ID: $currentDeviceId)"
+                            )
+                        }
+                        imported.servers.mapIndexed { vipIdx, vipNode ->
+                            val resolvedName = name.trim()
+                                .takeIf { it.isNotBlank() && it != "Unnamed Server" }
+                                ?: vipNode.name
+                            val resolvedCode = detectCountryCode(
+                                "\${country.orEmpty()} $resolvedName",
+                                vipNode.host,
+                                countryCode.ifBlank { vipNode.countryCode }
+                            )
+                            val resolvedSub = network?.trim()?.takeIf { it.isNotBlank() }
+                                ?: info.trim().ifBlank { vipNode.subtitle }
+                            val nodeId = if (imported.servers.size == 1) {
+                                baseId
+                            } else {
+                                "$baseId-$vipIdx"
+                            }
+                            vipNode.copy(
+                                id = nodeId,
+                                name = resolvedName,
+                                countryCode = resolvedCode,
+                                countryName = countryName?.takeIf { it.isNotBlank() }
+                                    ?: resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
+                                subtitle = resolvedSub,
+                                pingMs = if (pingMs > 0) pingMs else vipNode.pingMs,
+                                isProtected = true,
+                                isCustom = isCustom,
+                                expiresAt = itemExpiry ?: vipNode.expiresAt,
+                                lockedDeviceId = itemLockedDevice ?: vipNode.lockedDeviceId
+                            )
+                        }
+                    }
+                }
+
+                val parsedRes = parseShareUri(rawConfig)
+                val parsed = parsedRes.getOrElse { return Result.failure(it) }
                 val resolvedName = name.trim()
                     .takeIf { it.isNotBlank() && it != "Unnamed Server" }
                     ?: parsed.name
@@ -4175,21 +4268,35 @@ class ServerRepository(context: Context) {
                 )
                 val resolvedSub = network?.trim()?.takeIf { it.isNotBlank() }
                     ?: info.trim().ifBlank { parsed.subtitle }
-                return parsed.copy(
-                    id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
-                    name = resolvedName,
-                    countryCode = resolvedCode,
-                    countryName = countryName?.takeIf { it.isNotBlank() }
-                        ?: resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
-                    subtitle = resolvedSub,
-                    pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
-                    isProtected = isProtected || parsed.isProtected,
-                    isCustom = isCustom,
-                    expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
-                    lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
-                        ?: parsed.lockedDeviceId
+                return Result.success(
+                    listOf(
+                        parsed.copy(
+                            id = id?.takeIf { it.isNotBlank() } ?: fallbackId,
+                            name = resolvedName,
+                            countryCode = resolvedCode,
+                            countryName = countryName?.takeIf { it.isNotBlank() }
+                                ?: resolvedCode.ifBlank { "UN" }.uppercase(Locale.US),
+                            subtitle = resolvedSub,
+                            pingMs = if (pingMs > 0) pingMs else parsed.pingMs,
+                            isProtected = isProtected || parsed.isProtected,
+                            isCustom = isCustom,
+                            expiresAt = expiresAt?.trim()?.takeIf { it.isNotBlank() } ?: parsed.expiresAt,
+                            lockedDeviceId = lockedDeviceId?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                                ?: parsed.lockedDeviceId
+                        )
+                    )
                 )
             }
+
+            val single = toLegacyServerNode(fallbackId, isCustom)
+                ?: return Result.failure(IllegalArgumentException("Invalid server entry"))
+            return Result.success(listOf(single))
+        }
+
+        private fun RemoteServerItem.toServerNode(fallbackId: String, isCustom: Boolean): ServerNode? =
+            toServerNodes(fallbackId, isCustom).getOrNull()?.firstOrNull()
+
+        private fun RemoteServerItem.toLegacyServerNode(fallbackId: String, isCustom: Boolean): ServerNode? {
 
             val proto = VpnProtocol.fromJsonKey(protocol) ?: return null
 
@@ -4668,7 +4775,8 @@ class ServerRepository(context: Context) {
         fun importConfigText(
             rawContent: String,
             markAsCustom: Boolean = true,
-            idPrefix: String = "custom"
+            idPrefix: String = "custom",
+            currentDeviceId: String = ""
         ): Result<List<ServerNode>> {
             val trimmed = rawContent.trim()
             if (trimmed.isBlank()) {
@@ -4680,49 +4788,68 @@ class ServerRepository(context: Context) {
                 try {
                     val element = JsonParser.parseString(trimmed)
                     val imported = mutableListOf<ServerNode>()
+                    var lastJsonError: Throwable? = null
                     if (element.isJsonObject) {
                         val obj = element.asJsonObject
                         if (obj.has("servers") && obj.get("servers").isJsonArray) {
                             val resp = staticGson.fromJson(obj, RemoteServerResponse::class.java)
                             resp?.servers?.forEachIndexed { idx, item ->
-                                item.toServerNode(
+                                item.toServerNodes(
                                     fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
-                                    isCustom = markAsCustom
-                                )?.let { imported.add(it) }
+                                    isCustom = markAsCustom,
+                                    currentDeviceId = currentDeviceId
+                                ).onSuccess { imported.addAll(it) }
+                                    .onFailure { lastJsonError = it }
                             }
-                        } else if (obj.has("protocol")) {
+                        } else if (obj.has("protocol") || obj.has("config")) {
                             val item = staticGson.fromJson(obj, RemoteServerItem::class.java)
-                            item?.toServerNode("$idPrefix-\${System.currentTimeMillis()}", isCustom = markAsCustom)
-                                ?.let { imported.add(it) }
+                            item?.toServerNodes(
+                                fallbackId = "$idPrefix-\${System.currentTimeMillis()}",
+                                isCustom = markAsCustom,
+                                currentDeviceId = currentDeviceId
+                            )?.onSuccess { imported.addAll(it) }
+                                ?.onFailure { lastJsonError = it }
                         }
                     } else if (element.isJsonArray) {
                         val type = object : TypeToken<List<RemoteServerItem>>() {}.type
                         val list: List<RemoteServerItem>? = staticGson.fromJson(element, type)
                         list?.forEachIndexed { idx, item ->
-                            item.toServerNode(
+                            item.toServerNodes(
                                 fallbackId = "$idPrefix-\${System.currentTimeMillis()}-$idx",
-                                isCustom = markAsCustom
-                            )?.let { imported.add(it) }
+                                isCustom = markAsCustom,
+                                currentDeviceId = currentDeviceId
+                            ).onSuccess { imported.addAll(it) }
+                                .onFailure { lastJsonError = it }
                         }
                     }
                     if (imported.isNotEmpty()) {
                         return Result.success(imported)
                     }
+                    if (lastJsonError != null) {
+                        return Result.failure(lastJsonError!!)
+                    }
                 } catch (_: Exception) {
                 }
             }
 
-            // 2. If payload looks like Base64-encoded subscription text (no "://"), decode it first
-            val normalizedText = if (!trimmed.contains("://")) {
+            // 2. If payload looks like Base64-encoded subscription text (no "://" and not PAOVIP1:), decode it first
+            val normalizedText = if (
+                !trimmed.contains("://") &&
+                !trimmed.startsWith(PAOVIP_PREFIX, ignoreCase = true)
+            ) {
                 runCatching {
                     val decoded = decodeBase64Flexible(trimmed.replace("\\\\s+".toRegex(), ""))
-                    if (decoded.contains("://")) decoded else trimmed
+                    if (decoded.contains("://") || decoded.trim().startsWith(PAOVIP_PREFIX, ignoreCase = true)) {
+                        decoded
+                    } else {
+                        trimmed
+                    }
                 }.getOrDefault(trimmed)
             } else {
                 trimmed
             }
 
-            // 3. Multi-line or single-line URI list
+            // 3. Multi-line or single-line URI / PAOVIP1 list
             val lines = normalizedText.lines()
                 .map { it.trim() }
                 .filter { line ->
@@ -4733,16 +4860,34 @@ class ServerRepository(context: Context) {
             var lastError: Throwable? = null
             val stamp = System.currentTimeMillis()
             lines.forEachIndexed { idx, line ->
-                parseShareUri(line)
-                    .onSuccess { node ->
-                        parsedNodes.add(
-                            node.copy(
-                                id = "$idPrefix-$stamp-$idx",
-                                isCustom = markAsCustom
+                if (line.startsWith(PAOVIP_PREFIX, ignoreCase = true) ||
+                    line.startsWith(PAOVIP_URI_PREFIX, ignoreCase = true)
+                ) {
+                    importVipConfig(line, currentDeviceId)
+                        .onSuccess { vipRes ->
+                            vipRes.servers.forEachIndexed { vipIdx, vipNode ->
+                                parsedNodes.add(
+                                    vipNode.copy(
+                                        id = "$idPrefix-$stamp-$idx-$vipIdx",
+                                        isProtected = true,
+                                        isCustom = markAsCustom
+                                    )
+                                )
+                            }
+                        }
+                        .onFailure { err -> lastError = err }
+                } else {
+                    parseShareUri(line)
+                        .onSuccess { node ->
+                            parsedNodes.add(
+                                node.copy(
+                                    id = "$idPrefix-$stamp-$idx",
+                                    isCustom = markAsCustom
+                                )
                             )
-                        )
-                    }
-                    .onFailure { err -> lastError = err }
+                        }
+                        .onFailure { err -> lastError = err }
+                }
             }
 
             if (parsedNodes.isNotEmpty()) {
@@ -4750,7 +4895,7 @@ class ServerRepository(context: Context) {
             }
 
             return Result.failure(
-                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, or paolock:// config found")
+                lastError ?: IllegalArgumentException("No valid vless://, vmess://, ss://, ssh://, slowdns://, paolock://, or PAOVIP1: config found")
             )
         }
 
@@ -7680,7 +7825,10 @@ fun AddImportServerBottomSheet(
                 val content = context.contentResolver.openInputStream(uri)?.use { stream ->
                     stream.bufferedReader(Charsets.UTF_8).readText()
                 }.orEmpty()
-                val imported = ServerRepository.importConfigText(content)
+                val imported = ServerRepository.importConfigText(
+                    content,
+                    currentDeviceId = DeviceIdManager.getDeviceId(context)
+                )
                 imported.onSuccess { list ->
                     onSaveServers(list)
                 }.onFailure { err ->
@@ -7878,7 +8026,10 @@ fun AddImportServerBottomSheet(
 
                             Button(
                                 onClick = {
-                                    val imported = ServerRepository.importConfigText(linkInput)
+                                    val imported = ServerRepository.importConfigText(
+                                        linkInput,
+                                        currentDeviceId = DeviceIdManager.getDeviceId(context)
+                                    )
                                     imported.onSuccess { list ->
                                         onSaveServers(list)
                                     }.onFailure { err ->

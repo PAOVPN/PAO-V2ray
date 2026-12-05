@@ -1,13 +1,14 @@
 {
-  "version": "v4",
+  "version": "v1",
   "announcement": "Google Dns Bypass StarLink Old Bypass StarLink New Bypass Dtac Game package DtacTrue Twitter package Update လုပ်ပြီးပါပြီ",
   "updatedAt": "2026-12-05",
   "servers": [
     {
       "country": "Thailand 🇹🇭",
-      "name": "TH Server 01",
-      "network": "Google DnsBypass",
-      "config": "vless://7a0b07a7-55a5-44e3-836a-251d0ff01c82@debugaccess.wetv.vip:80?path=%2Ftikvpn-sv6%2F&security=none&encryption=none&host=d27g7kjkk3cw22.cloudfront.net&type=ws#Dtac%20Wetv%20%F0%9F%87%B9%F0%9F%87%AD%20package"
+      "name": "Dtac Wetv 🇹🇭 package",
+      "network": "Dtac Wetv • Protected VIP",
+      "isProtected": true,
+      "config": "PAOVIP1:4+YijL6XXac+4Uong6AYwiSMnO834IRdMlpngVWY8xzwXX0cWHCw5TiVIXwbUTTCEcf+ZYAVSO+vDXtLhnhYArO1H6VLOmpPB0IQljUrTdut97EH22rrbMrAl2E3HyddXzoDal8mYq2s/cK/6K1s87VeyjCniPX4kmH67EivCvAfHA8nQ1GK5TszCeuEMP9tCewLXKovKzssRijSNHGey5fRUly172BjGmIVW27oc8i6x3gvEI0b10u24b1aB+wuBPNkvy77iFe7O4l8f+i2r7Sf5LAwIkr7uhkUNkqLpBCCSXNPM1kzsSt7cl6/w4l7ISZJZJA6ytVcW6sOyzgyrCwBwXsf42AWfyswrfdOFvrf0KueUJr6u2E5G72I875VriFNdepE+QYepQ3de7CY78w1SR40EeFmAtRuSR0I+/0mwOb6jzlBFjJN838bCJHS9snuCUQINqx6dLc5ww3e4HVjsLhnbdAFBpsMKChMjyr73Jr2mm5zb9RJ8+LkEz4S44hil+cqeIC++Df8TBrqliisCAQqdbBi1skitTHjItrwbSYw2PXHzu6DjaT9WYPFs1rZuWq8vHlOlw3RGG2k28uA5vumeXu3yYesRad5Cea7QsiswKdG6+1icxvyX9+GxdqEilfeRMhJiuvVdcX8S5pWxd4OeOcVFIoUylJjNM8iKjagQWYQ6vUqnBjQgSai4FmwktaArPPGIu+htMeMbmtyhiI2phEgYH93IQcD5mG7lTYnY7fXKu9LdFiNkfOTsg=="
     }
   ]
 }

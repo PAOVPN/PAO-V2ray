@@ -167,6 +167,12 @@ data class VipImportResult(
     val adminNote: String? = null
 )
 
+data class VipCountdownStatus(
+    val text: String,
+    val isExpired: Boolean,
+    val isExpiringSoon: Boolean
+)
+
 data class CachedServerBundle(
     val version: String,
     val announcement: String,
@@ -1131,10 +1137,17 @@ class ServerRepository(context: Context) {
             )
         }
 
-        fun isDateExpired(rawDate: String): Boolean {
+        fun parseExpiryMillis(rawDate: String): Long? {
             val clean = rawDate.trim()
-            if (clean.isBlank()) return false
-            val formats = listOf("yyyy-MM-dd HH:mm", "yyyy-MM-dd", "yyyy/MM/dd")
+            if (clean.isBlank()) return null
+            val formats = listOf(
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd HH:mm",
+                "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm",
+                "yyyy-MM-dd",
+                "yyyy/MM/dd"
+            )
             for (pattern in formats) {
                 try {
                     val sdf = SimpleDateFormat(pattern, Locale.US).apply { isLenient = false }
@@ -1148,11 +1161,45 @@ class ServerRepository(context: Context) {
                             set(Calendar.MILLISECOND, 999)
                         }
                     }
-                    return System.currentTimeMillis() > cal.timeInMillis
+                    return cal.timeInMillis
                 } catch (_: Exception) {
                 }
             }
-            return false
+            return null
+        }
+
+        fun isDateExpired(rawDate: String): Boolean {
+            val millis = parseExpiryMillis(rawDate) ?: return false
+            return System.currentTimeMillis() > millis
+        }
+
+        fun formatVipExpirationCountdown(
+            rawDate: String?,
+            nowMillis: Long = System.currentTimeMillis()
+        ): VipCountdownStatus? {
+            val clean = rawDate?.trim()?.takeIf { it.isNotBlank() } ?: return null
+            val targetMs = parseExpiryMillis(clean) ?: return VipCountdownStatus(
+                text = "VIP Expires on: $clean",
+                isExpired = false,
+                isExpiringSoon = false
+            )
+            val diff = targetMs - nowMillis
+            if (diff <= 0L) {
+                return VipCountdownStatus(
+                    text = "VIP Expired ($clean)",
+                    isExpired = true,
+                    isExpiringSoon = true
+                )
+            }
+            val totalMinutes = (diff / 60_000L).coerceAtLeast(1L)
+            val days = totalMinutes / (24L * 60L)
+            val hours = (totalMinutes % (24L * 60L)) / 60L
+            val minutes = totalMinutes % 60L
+            return VipCountdownStatus(
+                text = "VIP Expires in: ${days}d ${hours}h ${minutes}m",
+                isExpired = false,
+                isExpiringSoon = diff < 24L * 3_600_000L
+            )
         }
 
         private fun decodeLockedConfig(raw: String): Result<ServerNode> {

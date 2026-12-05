@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -50,6 +51,7 @@ import {
   extractPortFromDnsResolver,
   formatBytes,
   formatSyncTimestamp,
+  formatVipExpirationCountdown,
   getOrCreateWebDeviceId,
   importConfigTextAsync,
   importVipConfig,
@@ -161,10 +163,394 @@ function loadInitialRemoteBundle(customCount: number): CachedRemoteBundle {
 }
 
 function maskedServerSubtitle(node: ServerNode): string {
-  const base =
-    node.protocol === 'SlowDNS' ? 'SlowDNS • Protected Config' : 'V2Ray • Protected';
-  const expiry = node.expiresAt?.trim();
-  return expiry ? `${base} • Exp: ${expiry}` : base;
+  return node.protocol === 'SlowDNS'
+    ? 'SlowDNS • Protected Config'
+    : 'V2Ray • Protected';
+}
+
+function smoothStep01(x: number): number {
+  const c = Math.max(0, Math.min(1, x));
+  return c * c * (3 - 2 * c);
+}
+
+function lerpNum(a: number, b: number, f: number): number {
+  const t = Math.max(0, Math.min(1, f));
+  return a + (b - a) * t;
+}
+
+function RomanticProposalSceneCard() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let animId = 0;
+    const startTime = performance.now();
+    const CYCLE_MS = 7200;
+
+    const drawHeart = (x: number, y: number, r: number, color: string, alpha: number) => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      const topY = y - r * 0.2;
+      const bottomY = y + r * 0.9;
+      ctx.moveTo(x, bottomY);
+      ctx.bezierCurveTo(x - r * 1.2, y + r * 0.25, x - r * 1.05, y - r * 0.85, x, topY);
+      ctx.bezierCurveTo(x + r * 1.05, y - r * 0.85, x + r * 1.2, y + r * 0.25, x, bottomY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+
+    const renderFrame = (now: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(1, rect.width);
+      const h = Math.max(1, rect.height);
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      const t = ((now - startTime) % CYCLE_MS) / CYCLE_MS;
+      const groundY = h * 0.84;
+      const fadeInAlpha = Math.min(1, t / 0.07);
+      const fadeOutAlpha = Math.min(1, (1 - t) / 0.1);
+      const sceneAlpha = Math.max(0, Math.min(1, fadeInAlpha * fadeOutAlpha));
+
+      const walkRaw = Math.max(0, Math.min(1, (t - 0.04) / 0.38));
+      const walkProgress = smoothStep01(walkRaw);
+      const kneelRaw = Math.max(0, Math.min(1, (t - 0.42) / 0.14));
+      const kneelProgress = smoothStep01(kneelRaw);
+      const proposeRaw = Math.max(0, Math.min(1, (t - 0.5) / 0.38));
+      const isProposing = proposeRaw > 0;
+
+      // Backdrop & ambient green/teal aura
+      const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
+      bgGrad.addColorStop(0, '#111921');
+      bgGrad.addColorStop(1, '#0D141B');
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, w, h);
+
+      const aura = ctx.createRadialGradient(w * 0.55, h * 0.54, 0, w * 0.55, h * 0.54, w * 0.38);
+      aura.addColorStop(0, `rgba(0, 230, 118, ${0.1 + 0.08 * kneelProgress})`);
+      aura.addColorStop(0.55, 'rgba(0, 184, 212, 0.05)');
+      aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, w, h);
+
+      // Twinkling sky dots
+      const stars: Array<[number, number, number]> = [
+        [0.1, 0.22, 0.0],
+        [0.24, 0.16, 1.3],
+        [0.38, 0.24, 2.5],
+        [0.54, 0.15, 3.8],
+        [0.78, 0.2, 4.9],
+        [0.9, 0.28, 5.7],
+      ];
+      stars.forEach(([sx, sy, ph]) => {
+        const tw = 0.25 + 0.45 * ((Math.sin(t * 2 * Math.PI + ph) + 1) * 0.5);
+        ctx.fillStyle = `rgba(0, 184, 212, ${tw * 0.55})`;
+        ctx.beginPath();
+        ctx.arc(w * sx, h * sy, h * 0.015, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Horizon line
+      const lineGrad = ctx.createLinearGradient(w * 0.08, groundY, w * 0.92, groundY);
+      lineGrad.addColorStop(0, 'rgba(0,230,118,0)');
+      lineGrad.addColorStop(0.25, 'rgba(0,230,118,0.45)');
+      lineGrad.addColorStop(0.5, 'rgba(0,184,212,0.55)');
+      lineGrad.addColorStop(0.75, 'rgba(0,230,118,0.45)');
+      lineGrad.addColorStop(1, 'rgba(0,230,118,0)');
+      ctx.strokeStyle = lineGrad;
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(w * 0.08, groundY);
+      ctx.lineTo(w * 0.92, groundY);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.globalAlpha = sceneAlpha;
+
+      // Girl on right facing left
+      const girlX = w * 0.67;
+      const girlBounce = isProposing
+        ? Math.max(0, Math.sin(proposeRaw * 3 * Math.PI)) * h * 0.022
+        : Math.sin(t * 4 * Math.PI) * h * 0.008;
+      const girlHipY = groundY - h * 0.22 - girlBounce;
+      const girlShoulderY = girlHipY - h * 0.18;
+      const girlHeadY = girlShoulderY - h * 0.105;
+
+      ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(girlX, groundY, h * 0.11, h * 0.02, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Girl legs
+      ctx.strokeStyle = '#F6D5B8';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(girlX - h * 0.03, girlHipY + h * 0.04);
+      ctx.lineTo(girlX - h * 0.035, groundY - h * 0.015);
+      ctx.moveTo(girlX + h * 0.03, girlHipY + h * 0.04);
+      ctx.lineTo(girlX + h * 0.035, groundY - h * 0.015);
+      ctx.stroke();
+
+      ctx.fillStyle = '#14B8A6';
+      ctx.beginPath();
+      ctx.arc(girlX - h * 0.04, groundY - h * 0.012, h * 0.022, 0, Math.PI * 2);
+      ctx.arc(girlX + h * 0.03, groundY - h * 0.012, h * 0.022, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Girl dress
+      const dressGrad = ctx.createLinearGradient(girlX, girlShoulderY, girlX, girlHipY + h * 0.08);
+      dressGrad.addColorStop(0, '#2DD4BF');
+      dressGrad.addColorStop(1, '#14B8A6');
+      ctx.fillStyle = dressGrad;
+      ctx.beginPath();
+      ctx.moveTo(girlX - h * 0.045, girlShoulderY + h * 0.01);
+      ctx.lineTo(girlX + h * 0.045, girlShoulderY + h * 0.01);
+      ctx.lineTo(girlX + h * 0.115, girlHipY + h * 0.08);
+      ctx.lineTo(girlX - h * 0.115, girlHipY + h * 0.08);
+      ctx.closePath();
+      ctx.fill();
+
+      // Girl hair & head
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.arc(girlX + h * 0.02, girlHeadY + h * 0.01, h * 0.095, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(girlX + h * 0.045, girlHeadY + h * 0.08, h * 0.068, h * 0.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#F6D5B8';
+      ctx.beginPath();
+      ctx.arc(girlX, girlHeadY, h * 0.078, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.arc(girlX, girlHeadY - h * 0.015, h * 0.082, Math.PI, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#00E676';
+      ctx.beginPath();
+      ctx.arc(girlX + h * 0.045, girlHeadY - h * 0.055, h * 0.02, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0F172A';
+      ctx.beginPath();
+      ctx.arc(girlX - h * 0.036, girlHeadY - h * 0.005, h * 0.013, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (kneelProgress > 0.3) {
+        ctx.fillStyle = `rgba(255, 107, 139, ${0.55 * kneelProgress})`;
+        ctx.beginPath();
+        ctx.arc(girlX - h * 0.022, girlHeadY + h * 0.026, h * 0.02, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Girl arm
+      const girlHandX = lerpNum(girlX - h * 0.055, girlX - h * 0.068, kneelProgress);
+      const girlHandY = lerpNum(girlHipY + h * 0.01, girlShoulderY + h * 0.005, kneelProgress);
+      ctx.strokeStyle = '#F6D5B8';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(girlX - h * 0.025, girlShoulderY + h * 0.025);
+      ctx.lineTo(girlHandX, girlHandY);
+      ctx.stroke();
+
+      // Boy walking & kneeling
+      const boyX = lerpNum(w * 0.18, w * 0.44, walkProgress);
+      const walkActive = walkRaw >= 0.01 && walkRaw <= 0.98 ? 1 - kneelProgress : 0;
+      const strideAngle = Math.sin(walkRaw * 8 * Math.PI);
+      const walkBob = Math.max(0, Math.cos(walkRaw * 8 * Math.PI)) * h * 0.018 * walkActive;
+
+      const boyStandHipY = groundY - h * 0.23 - walkBob;
+      const boyKneelHipY = groundY - h * 0.115;
+      const boyHipY = lerpNum(boyStandHipY, boyKneelHipY, kneelProgress);
+      const boyShoulderX = boyX + kneelProgress * (h * 0.03);
+      const boyShoulderY = boyHipY - h * 0.185;
+      const boyHeadX = boyShoulderX + kneelProgress * (h * 0.015);
+      const boyHeadY = boyShoulderY - h * 0.105;
+
+      ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
+      ctx.beginPath();
+      ctx.ellipse(boyX, groundY, h * 0.12, h * 0.02, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const walkStrideX = strideAngle * h * 0.075 * walkActive;
+      const backKneeX = lerpNum(boyX - walkStrideX * 0.5, boyX - h * 0.02, kneelProgress);
+      const backKneeY = lerpNum((boyHipY + groundY) * 0.5, groundY - h * 0.018, kneelProgress);
+      const backFootX = lerpNum(boyX - walkStrideX, boyX - h * 0.135, kneelProgress);
+      const backFootY = groundY - h * 0.014;
+
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(boyX, boyHipY);
+      ctx.lineTo(backKneeX, backKneeY);
+      ctx.lineTo(backFootX, backFootY);
+      ctx.stroke();
+
+      const frontKneeX = lerpNum(boyX + walkStrideX * 0.5, boyX + h * 0.105, kneelProgress);
+      const frontKneeY = lerpNum((boyHipY + groundY) * 0.5, boyHipY - h * 0.01, kneelProgress);
+      const frontFootX = lerpNum(boyX + walkStrideX, boyX + h * 0.115, kneelProgress);
+      const frontFootY = groundY - h * 0.014;
+      ctx.beginPath();
+      ctx.moveTo(boyX, boyHipY);
+      ctx.lineTo(frontKneeX, frontKneeY);
+      ctx.lineTo(frontFootX, frontFootY);
+      ctx.stroke();
+
+      ctx.fillStyle = '#E2E8F0';
+      ctx.beginPath();
+      ctx.arc(backFootX, backFootY, h * 0.022, 0, Math.PI * 2);
+      ctx.arc(frontFootX, frontFootY, h * 0.022, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Boy hoodie torso
+      const jacketGrad = ctx.createLinearGradient(boyShoulderX, boyShoulderY, boyX, boyHipY);
+      jacketGrad.addColorStop(0, '#00E676');
+      jacketGrad.addColorStop(1, '#00C853');
+      ctx.strokeStyle = jacketGrad;
+      ctx.lineWidth = 9.5;
+      ctx.beginPath();
+      ctx.moveTo(boyShoulderX, boyShoulderY + h * 0.01);
+      ctx.lineTo(boyX, boyHipY + h * 0.01);
+      ctx.stroke();
+
+      // Boy head
+      ctx.fillStyle = '#F6D5B8';
+      ctx.beginPath();
+      ctx.arc(boyHeadX, boyHeadY, h * 0.078, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.arc(boyHeadX, boyHeadY - h * 0.018, h * 0.084, Math.PI, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(boyHeadX + h * 0.042, boyHeadY - h * 0.062, h * 0.032, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0F172A';
+      ctx.beginPath();
+      ctx.arc(boyHeadX + h * 0.036, boyHeadY - h * 0.004, h * 0.013, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Boy arm & ring box
+      const armSwingX = -strideAngle * h * 0.06 * walkActive;
+      const boyHandX = lerpNum(boyShoulderX + armSwingX + h * 0.035, boyShoulderX + h * 0.21, kneelProgress);
+      const boyHandY = lerpNum(boyHipY + h * 0.015, boyShoulderY + h * 0.025, kneelProgress);
+      ctx.strokeStyle = '#00E676';
+      ctx.lineWidth = 3.0;
+      ctx.beginPath();
+      ctx.moveTo(boyShoulderX + h * 0.02, boyShoulderY + h * 0.025);
+      ctx.lineTo(boyHandX, boyHandY);
+      ctx.stroke();
+
+      ctx.fillStyle = '#F6D5B8';
+      ctx.beginPath();
+      ctx.arc(boyHandX, boyHandY, h * 0.02, 0, Math.PI * 2);
+      ctx.fill();
+
+      const boxAlpha = Math.max(0, Math.min(1, (kneelProgress - 0.2) / 0.8));
+      if (boxAlpha > 0.01) {
+        const bx = boyHandX + h * 0.03;
+        const by = boyHandY - h * 0.025;
+        const pulse = 0.75 + 0.25 * Math.sin(t * 10 * Math.PI);
+        const boxGlow = ctx.createRadialGradient(bx, by, 0, bx, by, h * 0.14);
+        boxGlow.addColorStop(0, `rgba(0, 230, 118, ${0.45 * boxAlpha * pulse})`);
+        boxGlow.addColorStop(0.55, `rgba(0, 184, 212, ${0.22 * boxAlpha})`);
+        boxGlow.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = boxGlow;
+        ctx.beginPath();
+        ctx.arc(bx, by, h * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+
+        const bw = h * 0.072;
+        const bh = h * 0.048;
+        ctx.save();
+        ctx.globalAlpha = sceneAlpha * boxAlpha;
+        ctx.fillStyle = '#0F172A';
+        ctx.strokeStyle = 'rgba(0, 230, 118, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx - bw * 0.5, by - bh * 0.35, bw, bh, 3);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.strokeStyle = '#1E293B';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.moveTo(bx - bw * 0.45, by - bh * 0.35);
+        ctx.lineTo(bx - bw * 0.65, by - bh * 0.95);
+        ctx.stroke();
+
+        const sx = bx;
+        const sy = by - bh * 0.55;
+        ctx.fillStyle = '#A7F3D0';
+        ctx.beginPath();
+        ctx.arc(sx, sy, h * 0.022 * (0.85 + 0.25 * pulse), 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = `rgba(255, 255, 255, ${0.9 * pulse})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(sx - h * 0.042, sy);
+        ctx.lineTo(sx + h * 0.042, sy);
+        ctx.moveTo(sx, sy - h * 0.042);
+        ctx.lineTo(sx, sy + h * 0.042);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Floating Hearts
+      if (isProposing) {
+        const specs: Array<[number, number, number, string]> = [
+          [-0.06, 0.0, 0.055, '#FF5C8A'],
+          [0.04, 0.14, 0.046, '#FF85A1'],
+          [0.0, 0.28, 0.062, '#00E676'],
+          [-0.03, 0.44, 0.044, '#FF5C8A'],
+          [0.07, 0.58, 0.05, '#00B8D4'],
+        ];
+        const originX = (boyHandX + girlX) * 0.5;
+        const originY = girlHeadY - h * 0.02;
+        specs.forEach(([xOff, delay, sizeFactor, color], idx) => {
+          const lp = Math.max(0, Math.min(1, (proposeRaw - delay) / (1 - delay)));
+          if (lp > 0 && lp < 1) {
+            const hAlpha = Math.sin(lp * Math.PI) * sceneAlpha;
+            const riseY = originY - lp * (h * 0.4);
+            const swayX = originX + w * xOff + Math.sin(lp * 2.5 * Math.PI + idx) * (h * 0.05);
+            drawHeart(swayX, riseY, h * sizeFactor * (0.75 + 0.35 * Math.sin(lp * Math.PI)), color, hAlpha);
+          }
+        });
+      }
+
+      ctx.restore();
+      animId = window.requestAnimationFrame(renderFrame);
+    };
+
+    animId = window.requestAnimationFrame(renderFrame);
+    return () => window.cancelAnimationFrame(animId);
+  }, []);
+
+  return (
+    <div className="mt-2.5 w-full h-[94px] rounded-2xl bg-[#111921] border border-[#00E676]/30 overflow-hidden shadow-inner">
+      <canvas ref={canvasRef} className="w-full h-full block" />
+    </div>
+  );
 }
 
 export function PaoVpnPhonePreview() {
@@ -218,6 +604,7 @@ export function PaoVpnPhonePreview() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isAdminMode, setIsAdminMode] = useState(false);
   const [deviceId] = useState<string>(() => getOrCreateWebDeviceId());
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [protocolFilter, setProtocolFilter] = useState<'All' | VpnProtocol>('All');
@@ -292,6 +679,15 @@ export function PaoVpnPhonePreview() {
   const vipFileInputRef = useRef<HTMLInputElement>(null);
   const vipDateInputRef = useRef<HTMLInputElement>(null);
   const payloadTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!selectedServer?.expiresAt?.trim()) return;
+    setNowTick(Date.now());
+    const id = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [selectedServer?.expiresAt]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -1488,11 +1884,32 @@ export function PaoVpnPhonePreview() {
               </div>
             </div>
           )}
+          {/* VIP Expiration Banner (directly below Server Node card) */}
+          {(() => {
+            const vipCountdown = formatVipExpirationCountdown(selectedServer?.expiresAt, nowTick);
+            if (!vipCountdown) return null;
+            const bannerColor = vipCountdown.isExpired ? '#FF3B30' : '#00E676';
+            const bgColor = vipCountdown.isExpired ? '#280D11' : '#0A2417';
+            return (
+              <div
+                className="mt-2.5 w-full rounded-xl px-3.5 py-2 flex items-center justify-center gap-2 text-center"
+                style={{
+                  backgroundColor: bgColor,
+                  border: `1.25px solid ${bannerColor}D9`,
+                  boxShadow: `0 0 12px ${bannerColor}40`,
+                  color: bannerColor,
+                }}
+              >
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[11px] font-bold truncate">{vipCountdown.text}</span>
+              </div>
+            );
+          })()}
         </div>
 
         {/* 4. Center Power Button */}
-        <div className="flex-1 flex flex-col items-center justify-center min-h-[225px] py-3">
-          <div className="relative w-44 h-44 flex items-center justify-center">
+        <div className="flex-1 flex flex-col items-center justify-center py-1.5">
+          <div className="relative w-36 h-36 flex items-center justify-center">
             <div
               className="absolute inset-0 rounded-full transition-all duration-300"
               style={{
@@ -1501,39 +1918,39 @@ export function PaoVpnPhonePreview() {
             />
 
             <div
-              className={`absolute inset-3 rounded-full transition-colors duration-300 ${
+              className={`absolute inset-2.5 rounded-full transition-colors duration-300 ${
                 connectionState === 'CONNECTING' ? 'animate-spin' : ''
               }`}
               style={{
                 border:
                   connectionState === 'CONNECTING'
-                    ? `4px solid ${accentHex}33`
-                    : `4px solid ${accentHex}`,
+                    ? `3.5px solid ${accentHex}33`
+                    : `3.5px solid ${accentHex}`,
                 borderTopColor: accentHex,
-                boxShadow: `0 0 24px ${accentHex}44`,
+                boxShadow: `0 0 22px ${accentHex}44`,
               }}
             />
 
             <button
               type="button"
               onClick={handleTogglePower}
-              className="relative w-[124px] h-[124px] rounded-full bg-[#131B24] flex flex-col items-center justify-center transition-transform active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E676]"
+              className="relative w-[106px] h-[106px] rounded-full bg-[#131B24] flex flex-col items-center justify-center transition-transform active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00E676]"
               style={{
                 border: `1.5px solid ${accentHex}88`,
               }}
             >
               <Power
-                className="w-10 h-10 transition-colors duration-300"
+                className="w-8 h-8 transition-colors duration-300"
                 style={{ color: accentHex }}
               />
-              <span className="mt-1.5 text-[11px] font-extrabold tracking-widest text-slate-100">
+              <span className="mt-1 text-[10px] font-extrabold tracking-widest text-slate-100">
                 {innerPowerText}
               </span>
             </button>
           </div>
 
           <span
-            className="mt-2 px-3.5 py-1 rounded-full text-[11px] font-bold transition-colors duration-300"
+            className="mt-1.5 px-3 py-0.5 rounded-full text-[10.5px] font-bold transition-colors duration-300"
             style={{
               color: accentHex,
               backgroundColor: `${accentHex}22`,
@@ -1542,9 +1959,11 @@ export function PaoVpnPhonePreview() {
           >
             {statusPillText}
           </span>
-          <p className="mt-1.5 text-[11px] text-slate-400 text-center truncate max-w-full px-2">
+          <p className="mt-1 text-[10.5px] text-slate-400 text-center truncate max-w-full px-2">
             {powerCaption}
           </p>
+
+          <RomanticProposalSceneCard />
         </div>
       </div>
 

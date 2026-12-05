@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -84,6 +85,7 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SignalCellularAlt
@@ -135,10 +137,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -168,12 +175,16 @@ import com.pao.v2raynet.data.ServerRepository
 import com.pao.v2raynet.data.VipImportResult
 import com.pao.v2raynet.data.VpnProtocol
 import com.pao.v2raynet.service.PaoVpnService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.sin
 
 private val BgDeep = Color(0xFF0B1015)
 private val DrawerBg = Color(0xFF0D1520)
@@ -615,7 +626,13 @@ fun PaoV2RayApp() {
                     }
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                val activeExpiry = selectedServer?.expiresAt?.trim()?.takeIf { it.isNotBlank() }
+                if (activeExpiry != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    VipExpirationBanner(expiresAt = activeExpiry)
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 PowerButtonSection(
                     tunnelState = tunnelState,
@@ -624,7 +641,11 @@ fun PaoV2RayApp() {
                     onClick = { toggleVpnConnection() }
                 )
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                RomanticProposalSceneCard()
+
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -1266,13 +1287,64 @@ private fun CountryFlagBadge(
 }
 
 private fun maskedNodeSubtitle(server: ServerNode): String {
-    val base = if (server.protocol == VpnProtocol.SLOWDNS) {
+    return if (server.protocol == VpnProtocol.SLOWDNS) {
         "SlowDNS • Protected Config"
     } else {
         "V2Ray • Protected"
     }
-    val expiry = server.expiresAt?.trim()?.takeIf { it.isNotBlank() }
-    return if (expiry != null) "$base • Exp: $expiry" else base
+}
+
+@Composable
+fun VipExpirationBanner(expiresAt: String) {
+    var nowMillis by remember(expiresAt) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(expiresAt) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(15_000L)
+        }
+    }
+    val status = ServerRepository.formatVipExpirationCountdown(expiresAt, nowMillis) ?: return
+    val accentColor = if (status.isExpired) DisconnectedRed else NeonGreen
+    val containerColor = if (status.isExpired) Color(0xFF280D11) else Color(0xFF0A2417)
+    val bannerShape = RoundedCornerShape(14.dp)
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = 8.dp,
+                shape = bannerShape,
+                ambientColor = accentColor.copy(alpha = 0.65f),
+                spotColor = accentColor.copy(alpha = 0.65f)
+            ),
+        shape = bannerShape,
+        color = containerColor,
+        border = BorderStroke(1.25.dp, accentColor.copy(alpha = 0.85f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Schedule,
+                contentDescription = "VIP Expiration",
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = status.text,
+                color = accentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
 }
 
 @Composable
@@ -1820,12 +1892,12 @@ fun PowerButtonSection(
         verticalArrangement = Arrangement.Center
     ) {
         Box(
-            modifier = Modifier.size(196.dp),
+            modifier = Modifier.size(172.dp),
             contentAlignment = Alignment.Center
         ) {
             Canvas(
                 modifier = Modifier
-                    .size(196.dp)
+                    .size(172.dp)
                     .scale(pulseScale)
             ) {
                 drawCircle(
@@ -1843,12 +1915,12 @@ fun PowerButtonSection(
 
             Canvas(
                 modifier = Modifier
-                    .size(164.dp)
+                    .size(146.dp)
                     .rotate(if (tunnelState == TunnelState.CONNECTING || isDisconnecting) sweepRotation else 0f)
             ) {
                 drawCircle(
                     color = accentColor.copy(alpha = 0.25f),
-                    style = Stroke(width = 6.dp.toPx())
+                    style = Stroke(width = 5.dp.toPx())
                 )
                 if (tunnelState == TunnelState.CONNECTING || isDisconnecting) {
                     drawArc(
@@ -1856,19 +1928,19 @@ fun PowerButtonSection(
                         startAngle = -90f,
                         sweepAngle = 110f,
                         useCenter = false,
-                        style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
+                        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round)
                     )
                 } else {
                     drawCircle(
                         color = accentColor,
-                        style = Stroke(width = 4.dp.toPx())
+                        style = Stroke(width = 3.5.dp.toPx())
                     )
                 }
             }
 
             Surface(
                 modifier = Modifier
-                    .size(138.dp)
+                    .size(122.dp)
                     .scale(buttonScale)
                     .clip(CircleShape)
                     .clickable(onClick = onClick),
@@ -1885,13 +1957,13 @@ fun PowerButtonSection(
                         imageVector = Icons.Rounded.PowerSettingsNew,
                         contentDescription = "Power Toggle",
                         tint = accentColor,
-                        modifier = Modifier.size(42.dp)
+                        modifier = Modifier.size(38.dp)
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(5.dp))
                     Text(
                         text = innerLabel,
                         color = TextPrimary,
-                        fontSize = if (innerLabel.length > 10) 10.sp else 12.sp,
+                        fontSize = if (innerLabel.length > 10) 9.5.sp else 11.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.9.sp
                     )
@@ -1899,34 +1971,474 @@ fun PowerButtonSection(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
                 .background(accentColor.copy(alpha = 0.14f))
                 .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(50))
-                .padding(horizontal = 14.dp, vertical = 5.dp)
+                .padding(horizontal = 14.dp, vertical = 4.dp)
         ) {
             Text(
                 text = statusPillText,
                 color = accentColor,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold
             )
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(5.dp))
 
         Text(
             text = captionText,
             color = TextSecondary,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             textAlign = TextAlign.Center,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+@Composable
+fun RomanticProposalSceneCard() {
+    val infiniteTransition = rememberInfiniteTransition(label = "ProposalLoop")
+    val t by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 7200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ProposalTimeline"
+    )
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(98.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF111921),
+        border = BorderStroke(
+            width = 1.dp,
+            brush = Brush.horizontalGradient(
+                colors = listOf(
+                    NeonGreen.copy(alpha = 0.28f),
+                    CyanBadge.copy(alpha = 0.36f),
+                    NeonGreen.copy(alpha = 0.28f)
+                )
+            )
+        )
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val groundY = h * 0.84f
+
+            // Smooth cross-fade at loop edges so restart feels seamless
+            val fadeInAlpha = (t / 0.07f).coerceIn(0f, 1f)
+            val fadeOutAlpha = ((1f - t) / 0.10f).coerceIn(0f, 1f)
+            val sceneAlpha = (fadeInAlpha * fadeOutAlpha).coerceIn(0f, 1f)
+
+            // Walk: 0.04..0.42 | Kneel: 0.42..0.56 | Propose + Hearts: 0.50..0.90
+            val walkRaw = ((t - 0.04f) / 0.38f).coerceIn(0f, 1f)
+            val walkProgress = smoothStep01(walkRaw)
+            val kneelRaw = ((t - 0.42f) / 0.14f).coerceIn(0f, 1f)
+            val kneelProgress = smoothStep01(kneelRaw)
+            val proposeRaw = ((t - 0.50f) / 0.38f).coerceIn(0f, 1f)
+            val isProposing = proposeRaw > 0f
+
+            // Ambient dark gradient & subtle teal/green aura behind couple
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color(0xFF111921), Color(0xFF0D141B))
+                )
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        NeonGreen.copy(alpha = 0.10f + 0.08f * kneelProgress),
+                        CyanBadge.copy(alpha = 0.05f),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.55f, h * 0.54f),
+                    radius = w * 0.38f
+                ),
+                center = Offset(w * 0.55f, h * 0.54f),
+                radius = w * 0.38f
+            )
+
+            // Soft twinkling sky dots
+            val starCoords = listOf(
+                Triple(0.10f, 0.22f, 0.0f),
+                Triple(0.24f, 0.16f, 1.3f),
+                Triple(0.38f, 0.24f, 2.5f),
+                Triple(0.54f, 0.15f, 3.8f),
+                Triple(0.78f, 0.20f, 4.9f),
+                Triple(0.90f, 0.28f, 5.7f)
+            )
+            starCoords.forEach { (sx, sy, phase) ->
+                val twinkle = 0.25f + 0.45f * ((sin(t * 2f * PI.toFloat() + phase) + 1f) * 0.5f)
+                drawCircle(
+                    color = CyanBadge.copy(alpha = twinkle * 0.55f),
+                    radius = h * 0.014f,
+                    center = Offset(w * sx, h * sy)
+                )
+            }
+
+            // Glowing horizon ground line
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        NeonGreen.copy(alpha = 0.45f),
+                        CyanBadge.copy(alpha = 0.55f),
+                        NeonGreen.copy(alpha = 0.45f),
+                        Color.Transparent
+                    )
+                ),
+                start = Offset(w * 0.08f, groundY),
+                end = Offset(w * 0.92f, groundY),
+                strokeWidth = 1.6.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+
+            // Girl standing gracefully on the right (facing left)
+            val girlX = w * 0.67f
+            val girlBounce = if (isProposing) {
+                sin(proposeRaw * 3f * PI.toFloat()).coerceAtLeast(0f) * h * 0.022f
+            } else {
+                sin(t * 4f * PI.toFloat()) * h * 0.008f
+            }
+            val girlHipY = groundY - h * 0.22f - girlBounce
+            val girlShoulderY = girlHipY - h * 0.18f
+            val girlHeadY = girlShoulderY - h * 0.105f
+            val skinColor = Color(0xFFF6D5B8).copy(alpha = sceneAlpha)
+            val hairDark = Color(0xFF1E293B).copy(alpha = sceneAlpha)
+            val dressTeal = Color(0xFF14B8A6).copy(alpha = sceneAlpha)
+            val dressMint = Color(0xFF2DD4BF).copy(alpha = sceneAlpha)
+
+            // Girl ground shadow
+            drawOval(
+                color = NeonGreen.copy(alpha = 0.14f * sceneAlpha),
+                topLeft = Offset(girlX - h * 0.11f, groundY - h * 0.02f),
+                size = Size(h * 0.22f, h * 0.04f)
+            )
+
+            // Girl legs & shoes
+            val legStroke = 2.6.dp.toPx()
+            drawLine(
+                color = skinColor,
+                start = Offset(girlX - h * 0.03f, girlHipY + h * 0.04f),
+                end = Offset(girlX - h * 0.035f, groundY - h * 0.015f),
+                strokeWidth = legStroke,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = skinColor,
+                start = Offset(girlX + h * 0.03f, girlHipY + h * 0.04f),
+                end = Offset(girlX + h * 0.035f, groundY - h * 0.015f),
+                strokeWidth = legStroke,
+                cap = StrokeCap.Round
+            )
+            drawCircle(color = dressTeal, radius = h * 0.022f, center = Offset(girlX - h * 0.04f, groundY - h * 0.012f))
+            drawCircle(color = dressTeal, radius = h * 0.022f, center = Offset(girlX + h * 0.03f, groundY - h * 0.012f))
+
+            // Girl A-line dress
+            val dressPath = Path().apply {
+                moveTo(girlX - h * 0.045f, girlShoulderY + h * 0.01f)
+                lineTo(girlX + h * 0.045f, girlShoulderY + h * 0.01f)
+                lineTo(girlX + h * 0.115f, girlHipY + h * 0.08f)
+                lineTo(girlX - h * 0.115f, girlHipY + h * 0.08f)
+                close()
+            }
+            drawPath(
+                path = dressPath,
+                brush = Brush.verticalGradient(listOf(dressMint, dressTeal))
+            )
+
+            // Girl hair back + head + hair clip
+            drawCircle(
+                color = hairDark,
+                radius = h * 0.095f,
+                center = Offset(girlX + h * 0.02f, girlHeadY + h * 0.01f)
+            )
+            drawOval(
+                color = hairDark,
+                topLeft = Offset(girlX - h * 0.02f, girlHeadY - h * 0.02f),
+                size = Size(h * 0.135f, h * 0.20f)
+            )
+            drawCircle(
+                color = skinColor,
+                radius = h * 0.078f,
+                center = Offset(girlX, girlHeadY)
+            )
+            // Hair bangs + teal ribbon clip
+            drawArc(
+                color = hairDark,
+                startAngle = 190f,
+                sweepAngle = 175f,
+                useCenter = true,
+                topLeft = Offset(girlX - h * 0.082f, girlHeadY - h * 0.085f),
+                size = Size(h * 0.165f, h * 0.14f)
+            )
+            drawCircle(
+                color = NeonGreen.copy(alpha = sceneAlpha),
+                radius = h * 0.020f,
+                center = Offset(girlX + h * 0.045f, girlHeadY - h * 0.055f)
+            )
+            // Cute eye facing left + happy blush when proposed
+            drawCircle(
+                color = Color(0xFF0F172A).copy(alpha = sceneAlpha),
+                radius = h * 0.013f,
+                center = Offset(girlX - h * 0.036f, girlHeadY - h * 0.005f)
+            )
+            if (kneelProgress > 0.3f) {
+                drawCircle(
+                    color = Color(0xFFFF6B8B).copy(alpha = 0.55f * kneelProgress * sceneAlpha),
+                    radius = h * 0.020f,
+                    center = Offset(girlX - h * 0.022f, girlHeadY + h * 0.026f)
+                )
+            }
+
+            // Girl arm (raises gently toward heart/mouth during proposal)
+            val girlHandX = lerpFloat(girlX - h * 0.055f, girlX - h * 0.068f, kneelProgress)
+            val girlHandY = lerpFloat(girlHipY + h * 0.01f, girlShoulderY + h * 0.005f, kneelProgress)
+            drawLine(
+                color = skinColor,
+                start = Offset(girlX - h * 0.025f, girlShoulderY + h * 0.025f),
+                end = Offset(girlHandX, girlHandY),
+                strokeWidth = 2.4.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+
+            // Boy walking from left -> kneeling to propose
+            val boyX = lerpFloat(w * 0.18f, w * 0.44f, walkProgress)
+            val walkActive = if (walkRaw in 0.01f..0.98f) (1f - kneelProgress) else 0f
+            val strideAngle = sin(walkRaw * 4f * 2f * PI.toFloat())
+            val walkBob = cos(walkRaw * 8f * PI.toFloat()).coerceAtLeast(0f) * h * 0.018f * walkActive
+
+            val boyStandHipY = groundY - h * 0.23f - walkBob
+            val boyKneelHipY = groundY - h * 0.115f
+            val boyHipY = lerpFloat(boyStandHipY, boyKneelHipY, kneelProgress)
+            val boyShoulderX = boyX + kneelProgress * (h * 0.03f)
+            val boyShoulderY = boyHipY - h * 0.185f
+            val boyHeadX = boyShoulderX + kneelProgress * (h * 0.015f)
+            val boyHeadY = boyShoulderY - h * 0.105f
+
+            val jacketGreen = Color(0xFF00C853).copy(alpha = sceneAlpha)
+            val jacketBright = Color(0xFF00E676).copy(alpha = sceneAlpha)
+            val pantsColor = Color(0xFF334155).copy(alpha = sceneAlpha)
+            val shoeColor = Color(0xFFE2E8F0).copy(alpha = sceneAlpha)
+
+            // Boy ground shadow
+            drawOval(
+                color = NeonGreen.copy(alpha = 0.14f * sceneAlpha),
+                topLeft = Offset(boyX - h * 0.12f, groundY - h * 0.02f),
+                size = Size(h * 0.24f, h * 0.04f)
+            )
+
+            // Boy legs (walk stride -> kneel on one knee)
+            val walkStrideX = strideAngle * h * 0.075f * walkActive
+            // Back leg (kneels down to ground)
+            val backKneeX = lerpFloat(boyX - walkStrideX * 0.5f, boyX - h * 0.02f, kneelProgress)
+            val backKneeY = lerpFloat((boyHipY + groundY) * 0.5f, groundY - h * 0.018f, kneelProgress)
+            val backFootX = lerpFloat(boyX - walkStrideX, boyX - h * 0.135f, kneelProgress)
+            val backFootY = groundY - h * 0.014f
+            drawLine(pantsColor, Offset(boyX, boyHipY), Offset(backKneeX, backKneeY), strokeWidth = 3.2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(pantsColor, Offset(backKneeX, backKneeY), Offset(backFootX, backFootY), strokeWidth = 3.0.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(shoeColor, radius = h * 0.022f, center = Offset(backFootX, backFootY))
+
+            // Front leg (steps forward at 90 deg)
+            val frontKneeX = lerpFloat(boyX + walkStrideX * 0.5f, boyX + h * 0.105f, kneelProgress)
+            val frontKneeY = lerpFloat((boyHipY + groundY) * 0.5f, boyHipY - h * 0.01f, kneelProgress)
+            val frontFootX = lerpFloat(boyX + walkStrideX, boyX + h * 0.115f, kneelProgress)
+            val frontFootY = groundY - h * 0.014f
+            drawLine(pantsColor, Offset(boyX, boyHipY), Offset(frontKneeX, frontKneeY), strokeWidth = 3.2.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(pantsColor, Offset(frontKneeX, frontKneeY), Offset(frontFootX, frontFootY), strokeWidth = 3.0.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(shoeColor, radius = h * 0.022f, center = Offset(frontFootX, frontFootY))
+
+            // Boy torso (emerald hoodie jacket)
+            drawLine(
+                brush = Brush.verticalGradient(listOf(jacketBright, jacketGreen)),
+                start = Offset(boyShoulderX, boyShoulderY + h * 0.01f),
+                end = Offset(boyX, boyHipY + h * 0.01f),
+                strokeWidth = 9.5.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+
+            // Boy head + hair tuft + eye facing right
+            drawCircle(
+                color = skinColor,
+                radius = h * 0.078f,
+                center = Offset(boyHeadX, boyHeadY)
+            )
+            drawArc(
+                color = hairDark,
+                startAngle = 175f,
+                sweepAngle = 185f,
+                useCenter = true,
+                topLeft = Offset(boyHeadX - h * 0.084f, boyHeadY - h * 0.088f),
+                size = Size(h * 0.168f, h * 0.13f)
+            )
+            // Cute front hair swoop
+            drawCircle(
+                color = hairDark,
+                radius = h * 0.032f,
+                center = Offset(boyHeadX + h * 0.042f, boyHeadY - h * 0.062f)
+            )
+            drawCircle(
+                color = Color(0xFF0F172A).copy(alpha = sceneAlpha),
+                radius = h * 0.013f,
+                center = Offset(boyHeadX + h * 0.036f, boyHeadY - h * 0.004f)
+            )
+
+            // Boy arm holding out glowing ring box
+            val armSwingX = -strideAngle * h * 0.06f * walkActive
+            val boyHandX = lerpFloat(boyShoulderX + armSwingX + h * 0.035f, boyShoulderX + h * 0.21f, kneelProgress)
+            val boyHandY = lerpFloat(boyHipY + h * 0.015f, boyShoulderY + h * 0.025f, kneelProgress)
+            drawLine(
+                color = jacketBright,
+                start = Offset(boyShoulderX + h * 0.02f, boyShoulderY + h * 0.025f),
+                end = Offset(boyHandX, boyHandY),
+                strokeWidth = 3.0.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = skinColor,
+                radius = h * 0.020f,
+                center = Offset(boyHandX, boyHandY)
+            )
+
+            // Glowing Ring Box + Diamond Sparkle when kneeling / proposing
+            val boxAlpha = ((kneelProgress - 0.20f) / 0.80f).coerceIn(0f, 1f) * sceneAlpha
+            if (boxAlpha > 0.01f) {
+                val boxCenter = Offset(boyHandX + h * 0.03f, boyHandY - h * 0.025f)
+                val pulse = 0.75f + 0.25f * sin(t * 10f * PI.toFloat())
+                // Glowing emerald/cyan halo around ring box
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            NeonGreen.copy(alpha = 0.45f * boxAlpha * pulse),
+                            CyanBadge.copy(alpha = 0.22f * boxAlpha),
+                            Color.Transparent
+                        ),
+                        center = boxCenter,
+                        radius = h * 0.14f
+                    ),
+                    center = boxCenter,
+                    radius = h * 0.14f
+                )
+                // Ring box base
+                val bw = h * 0.072f
+                val bh = h * 0.048f
+                drawRoundRect(
+                    color = Color(0xFF0F172A).copy(alpha = boxAlpha),
+                    topLeft = Offset(boxCenter.x - bw * 0.5f, boxCenter.y - bh * 0.35f),
+                    size = Size(bw, bh),
+                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                )
+                drawRoundRect(
+                    color = NeonGreen.copy(alpha = 0.7f * boxAlpha),
+                    topLeft = Offset(boxCenter.x - bw * 0.5f, boxCenter.y - bh * 0.35f),
+                    size = Size(bw, bh),
+                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+                // Open ring box lid tilted back
+                drawLine(
+                    color = Color(0xFF1E293B).copy(alpha = boxAlpha),
+                    start = Offset(boxCenter.x - bw * 0.45f, boxCenter.y - bh * 0.35f),
+                    end = Offset(boxCenter.x - bw * 0.65f, boxCenter.y - bh * 0.95f),
+                    strokeWidth = 2.4.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                // Glowing ring & diamond sparkle
+                val sparkleCenter = Offset(boxCenter.x, boxCenter.y - bh * 0.55f)
+                drawCircle(
+                    color = Color(0xFFA7F3D0).copy(alpha = boxAlpha),
+                    radius = h * 0.022f * (0.85f + 0.25f * pulse),
+                    center = sparkleCenter
+                )
+                drawLine(
+                    color = Color.White.copy(alpha = 0.9f * boxAlpha * pulse),
+                    start = Offset(sparkleCenter.x - h * 0.042f, sparkleCenter.y),
+                    end = Offset(sparkleCenter.x + h * 0.042f, sparkleCenter.y),
+                    strokeWidth = 1.1.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = Color.White.copy(alpha = 0.9f * boxAlpha * pulse),
+                    start = Offset(sparkleCenter.x, sparkleCenter.y - h * 0.042f),
+                    end = Offset(sparkleCenter.x, sparkleCenter.y + h * 0.042f),
+                    strokeWidth = 1.1.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Floating Hearts rising smoothly during proposal
+            if (isProposing) {
+                val heartSpecs = listOf(
+                    HeartParticleSpec(xOffset = -0.06f, delay = 0.00f, sizeFactor = 0.055f, color = Color(0xFFFF5C8A)),
+                    HeartParticleSpec(xOffset = 0.04f, delay = 0.14f, sizeFactor = 0.046f, color = Color(0xFFFF85A1)),
+                    HeartParticleSpec(xOffset = 0.00f, delay = 0.28f, sizeFactor = 0.062f, color = NeonGreen),
+                    HeartParticleSpec(xOffset = -0.03f, delay = 0.44f, sizeFactor = 0.044f, color = Color(0xFFFF5C8A)),
+                    HeartParticleSpec(xOffset = 0.07f, delay = 0.58f, sizeFactor = 0.050f, color = CyanBadge)
+                )
+                val originX = (boyHandX + girlX) * 0.5f
+                val originY = girlHeadY - h * 0.02f
+                heartSpecs.forEachIndexed { idx, spec ->
+                    val localProgress = ((proposeRaw - spec.delay) / (1f - spec.delay)).coerceIn(0f, 1f)
+                    if (localProgress > 0f && localProgress < 1f) {
+                        val hAlpha = sin(localProgress * PI.toFloat()).coerceIn(0f, 1f) * sceneAlpha
+                        val riseY = originY - localProgress * (h * 0.40f)
+                        val swayX = originX + w * spec.xOffset + sin(localProgress * 2.5f * PI.toFloat() + idx) * (h * 0.05f)
+                        drawCuteHeart(
+                            center = Offset(swayX, riseY),
+                            radius = h * spec.sizeFactor * (0.75f + 0.35f * sin(localProgress * PI.toFloat())),
+                            color = spec.color.copy(alpha = hAlpha)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class HeartParticleSpec(
+    val xOffset: Float,
+    val delay: Float,
+    val sizeFactor: Float,
+    val color: Color
+)
+
+private fun smoothStep01(x: Float): Float {
+    val c = x.coerceIn(0f, 1f)
+    return c * c * (3f - 2f * c)
+}
+
+private fun lerpFloat(start: Float, stop: Float, fraction: Float): Float =
+    start + (stop - start) * fraction.coerceIn(0f, 1f)
+
+private fun DrawScope.drawCuteHeart(center: Offset, radius: Float, color: Color) {
+    val path = Path().apply {
+        val topY = center.y - radius * 0.2f
+        val bottomY = center.y + radius * 0.9f
+        moveTo(center.x, bottomY)
+        cubicTo(
+            center.x - radius * 1.2f, center.y + radius * 0.25f,
+            center.x - radius * 1.05f, center.y - radius * 0.85f,
+            center.x, topY
+        )
+        cubicTo(
+            center.x + radius * 1.05f, center.y - radius * 0.85f,
+            center.x + radius * 1.2f, center.y + radius * 0.25f,
+            center.x, bottomY
+        )
+        close()
+    }
+    drawPath(path = path, color = color)
 }
 
 @Composable

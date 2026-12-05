@@ -544,15 +544,60 @@ export async function verifyAdminPassword(candidate: string): Promise<boolean> {
   return diff === 0;
 }
 
-export function isDateExpired(rawDate?: string): boolean {
+export interface VipCountdownStatus {
+  text: string;
+  isExpired: boolean;
+  isExpiringSoon: boolean;
+}
+
+export function parseExpiryMillis(rawDate?: string): number | null {
   const clean = (rawDate || '').trim();
-  if (!clean) return false;
-  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(clean)
-    ? `${clean}T23:59:59.999`
-    : clean.replace(' ', 'T');
+  if (!clean) return null;
+  const slashNorm = clean.replace(/\//g, '-');
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(slashNorm)
+    ? `${slashNorm}T23:59:59.999`
+    : slashNorm.replace(' ', 'T');
   const parsed = Date.parse(normalized);
-  if (Number.isNaN(parsed)) return false;
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function isDateExpired(rawDate?: string): boolean {
+  const parsed = parseExpiryMillis(rawDate);
+  if (parsed === null) return false;
   return Date.now() > parsed;
+}
+
+export function formatVipExpirationCountdown(
+  rawDate?: string,
+  nowMillis: number = Date.now()
+): VipCountdownStatus | null {
+  const clean = (rawDate || '').trim();
+  if (!clean) return null;
+  const targetMs = parseExpiryMillis(clean);
+  if (targetMs === null) {
+    return {
+      text: `VIP Expires on: ${clean}`,
+      isExpired: false,
+      isExpiringSoon: false,
+    };
+  }
+  const diff = targetMs - nowMillis;
+  if (diff <= 0) {
+    return {
+      text: `VIP Expired (${clean})`,
+      isExpired: true,
+      isExpiringSoon: true,
+    };
+  }
+  const totalMinutes = Math.max(1, Math.floor(diff / 60_000));
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  return {
+    text: `VIP Expires in: ${days}d ${hours}h ${minutes}m`,
+    isExpired: false,
+    isExpiringSoon: diff < 24 * 3_600_000,
+  };
 }
 
 async function deriveVipAesKey(usage: 'encrypt' | 'decrypt'): Promise<CryptoKey> {
